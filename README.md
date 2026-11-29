@@ -2,6 +2,8 @@
 
 A lightweight Windows desktop game clipping tool built with **Tauri v2**, **Rust**, and **React + TypeScript + Tailwind CSS**.
 
+> **Co-op Project & AI Assistants:** Multiple contributors work together on Clipmaid. Please work on feature branches and open Pull Requests rather than pushing directly to `main`. If you use an AI coding assistant, see [`AGENTS.md`](./AGENTS.md) for architecture details, workflow rules, and verification commands.
+
 ## Architecture
 
 - **Single Windows Desktop App**: Bundled via Tauri v2 (Rust backend + WebView2 UI) into a single `.exe` / NSIS installer.
