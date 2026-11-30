@@ -17,6 +17,7 @@ Clipmaid is a **collaborative co-op project** actively worked on by multiple peo
 - **Sync before starting work:** Fetch `origin` and base new branches on the latest `origin/main` to avoid merge conflicts.
 - **Keep PRs focused and reviewable:** Include a clear summary and verification steps in the PR description so collaborators can review quickly.
 - **Do not commit secrets, local configs, or large binaries:** Platform sidecar binaries (such as `ffmpeg.exe`) belong in `src-tauri/binaries/` (gitignored) or automated download/build steps—never committed to Git.
+- **Never commit mock data, test fixtures, or demo content to GitHub:** Only production-ready code without hardcoded demo clips, fake users/friends, fake telemetry, or placeholder stats may be committed or pushed. Real backend state and clean empty states must be used in committed code.
 - **Respect existing architecture decisions:** Before introducing new frameworks, switching package managers, or making major structural changes, discuss/confirm with the user first.
 
 ## 3. Tech Stack & Architecture

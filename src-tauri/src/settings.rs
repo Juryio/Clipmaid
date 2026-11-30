@@ -1,0 +1,250 @@
+//! Persistent JSON storage for Clipmaid settings and per-clip user metadata.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClipmaidSettings {
+    pub clips_folder: String,
+    pub max_storage_gb: f64,
+    pub auto_delete_days: u32,
+    pub format: String,
+    pub resolution: String,
+    pub fps: u32,
+    pub encoder: String,
+    pub auto_clip_enabled: bool,
+    pub hotkey: String,
+    pub replay_buffer_seconds: u32,
+}
+
+impl Default for ClipmaidSettings {
+    fn default() -> Self {
+        Self {
+            clips_folder: default_clips_folder(),
+            max_storage_gb: 250.0,
+            auto_delete_days: 30,
+            format: "MP4 (AV1)".to_string(),
+            resolution: "1440p".to_string(),
+            fps: 60,
+            encoder: "NVENC AV1".to_string(),
+            auto_clip_enabled: true,
+            hotkey: "F8 / Alt+C".to_string(),
+            replay_buffer_seconds: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ClipUserMetadata {
+    pub title: Option<String>,
+    pub game: Option<String>,
+    pub category: Option<String>,
+    pub is_favorite: bool,
+    pub trim_start_sec: Option<u32>,
+    pub trim_end_sec: Option<u32>,
+    pub badges: Vec<String>,
+}
+
+pub type MetadataStore = HashMap<String, ClipUserMetadata>;
+
+pub fn default_clips_folder() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let candidate = PathBuf::from(profile).join("Videos").join("Clipmaid");
+            return candidate.to_string_lossy().replace('\\', "/");
+        }
+        "C:/Users/Public/Videos/Clipmaid".to_string()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let candidate = PathBuf::from(home).join("Videos").join("Clipmaid");
+            return candidate.to_string_lossy().to_string();
+        }
+        "/tmp/clipmaid-clips".to_string()
+    }
+}
+
+/// Returns the platform-appropriate directory for Clipmaid configuration files.
+pub fn config_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("Clipmaid");
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile).join("AppData").join("Roaming").join("Clipmaid");
+        }
+        PathBuf::from(".").join(".clipmaid")
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("clipmaid");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".config").join("clipmaid");
+        }
+        std::env::temp_dir().join("clipmaid-config")
+    }
+}
+
+/// Normalizes a clip file path into a consistent map key across slashes and platforms.
+pub fn normalize_metadata_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    {
+        raw.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw
+    }
+}
+
+fn settings_file_path_in(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
+}
+
+fn metadata_file_path_in(dir: &Path) -> PathBuf {
+    dir.join("metadata.json")
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create config directory '{}': {e}", parent.display()))?;
+    }
+
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("Failed to serialize JSON for '{}': {e}", path.display()))?;
+
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json.as_bytes())
+        .map_err(|e| format!("Failed to write temp config '{}': {e}", tmp_path.display()))?;
+
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+
+    fs::rename(&tmp_path, path)
+        .map_err(|e| format!("Failed to finalize config '{}': {e}", path.display()))?;
+
+    Ok(())
+}
+
+pub fn load_settings_from(dir: &Path) -> ClipmaidSettings {
+    let path = settings_file_path_in(dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return ClipmaidSettings::default();
+    };
+    serde_json::from_str::<ClipmaidSettings>(&raw).unwrap_or_default()
+}
+
+pub fn save_settings_to(dir: &Path, settings: &ClipmaidSettings) -> Result<(), String> {
+    write_json_atomic(&settings_file_path_in(dir), settings)
+}
+
+pub fn load_metadata_from(dir: &Path) -> MetadataStore {
+    let path = metadata_file_path_in(dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return MetadataStore::new();
+    };
+    serde_json::from_str::<MetadataStore>(&raw).unwrap_or_default()
+}
+
+pub fn save_metadata_to(dir: &Path, metadata: &MetadataStore) -> Result<(), String> {
+    write_json_atomic(&metadata_file_path_in(dir), metadata)
+}
+
+pub fn load_settings() -> ClipmaidSettings {
+    load_settings_from(&config_dir())
+}
+
+pub fn save_settings(settings: &ClipmaidSettings) -> Result<(), String> {
+    save_settings_to(&config_dir(), settings)
+}
+
+pub fn load_metadata() -> MetadataStore {
+    load_metadata_from(&config_dir())
+}
+
+pub fn save_metadata(metadata: &MetadataStore) -> Result<(), String> {
+    save_metadata_to(&config_dir(), metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(suffix: &str) -> PathBuf {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("clipmaid_settings_test_{pid}_{suffix}"));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn default_settings_have_expected_values() {
+        let settings = ClipmaidSettings::default();
+        assert!(!settings.clips_folder.is_empty());
+        assert_eq!(settings.fps, 60);
+        assert_eq!(settings.replay_buffer_seconds, 60);
+        assert!(settings.auto_clip_enabled);
+    }
+
+    #[test]
+    fn settings_roundtrip_in_temp_dir() {
+        let dir = unique_test_dir("settings");
+        let custom = ClipmaidSettings {
+            clips_folder: "D:/Captures/Games".to_string(),
+            max_storage_gb: 500.0,
+            auto_delete_days: 14,
+            format: "MP4 (H.265)".to_string(),
+            resolution: "1080p".to_string(),
+            fps: 120,
+            encoder: "NVENC HEVC".to_string(),
+            auto_clip_enabled: false,
+            hotkey: "F9".to_string(),
+            replay_buffer_seconds: 90,
+        };
+
+        save_settings_to(&dir, &custom).expect("save_settings_to should succeed");
+        let loaded = load_settings_from(&dir);
+        assert_eq!(loaded, custom);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_store_roundtrip_in_temp_dir() {
+        let dir = unique_test_dir("meta");
+        let mut store = MetadataStore::new();
+        store.insert(
+            normalize_metadata_key(Path::new("D:\\Clips\\match.mp4")),
+            ClipUserMetadata {
+                title: Some("Clutch Play".to_string()),
+                game: Some("Valorant".to_string()),
+                category: Some("gaming".to_string()),
+                is_favorite: true,
+                trim_start_sec: Some(5),
+                trim_end_sec: Some(25),
+                badges: vec!["F8".to_string()],
+            },
+        );
+
+        save_metadata_to(&dir, &store).expect("save_metadata_to should succeed");
+        let loaded = load_metadata_from(&dir);
+        assert_eq!(loaded, store);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
