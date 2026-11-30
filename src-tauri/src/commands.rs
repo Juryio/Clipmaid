@@ -1,6 +1,16 @@
-use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{capture, ffmpeg};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::capture::{self, CaptureStatus, ReplayBufferManager};
+use crate::ffmpeg::{self, ExportResult, TrimExportParams};
+use crate::settings::{self, ClipUserMetadata, ClipmaidSettings, MetadataStore};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
@@ -9,16 +19,793 @@ pub struct AppInfo {
     pub platform: String,
     pub capture_backend: String,
     pub ffmpeg_available: bool,
+    pub ffprobe_available: bool,
+    pub available_encoders: Vec<String>,
+}
+
+pub struct AppState {
+    pub settings: Arc<Mutex<ClipmaidSettings>>,
+    pub metadata: Arc<Mutex<MetadataStore>>,
+    pub capture: Arc<Mutex<ReplayBufferManager>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            settings: Arc::new(Mutex::new(settings::load_settings())),
+            metadata: Arc::new(Mutex::new(settings::load_metadata())),
+            capture: Arc::new(Mutex::new(ReplayBufferManager::new())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageStats {
+    pub folder: String,
+    pub used_bytes: u64,
+    pub max_bytes: u64,
+    pub clip_count: usize,
+    pub folder_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipRecord {
+    pub id: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub thumbnail_path: Option<String>,
+    pub title: String,
+    pub game: String,
+    pub category: String,
+    pub size_bytes: u64,
+    pub modified_epoch_secs: u64,
+    pub duration_sec: u32,
+    pub width: u32,
+    pub height: u32,
+    pub resolution: String,
+    pub fps: u32,
+    pub audio_tracks: usize,
+    pub is_favorite: bool,
+    pub trim_start_sec: u32,
+    pub trim_end_sec: u32,
+    pub badges: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateClipMetadataRequest {
+    pub file_path: String,
+    pub title: Option<String>,
+    pub game: Option<String>,
+    pub is_favorite: Option<bool>,
+    pub trim_start_sec: Option<u32>,
+    pub trim_end_sec: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrimExportRequest {
+    pub file_path: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub preset: String,
+    pub game_volume_pct: u32,
+    pub mic_volume_pct: u32,
+    pub mic_muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanupResult {
+    pub deleted_count: usize,
+    pub freed_bytes: u64,
+}
+
+fn is_supported_video_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "webm" | "mov"))
+        .unwrap_or(false)
+}
+
+fn format_resolution_label(width: u32, height: u32) -> String {
+    if height > 0 {
+        format!("{height}p")
+    } else if width > 0 {
+        format!("{width}w")
+    } else {
+        "—".to_string()
+    }
+}
+
+fn collect_video_files(clips_dir: &Path) -> Vec<(PathBuf, bool)> {
+    let mut files = Vec::new();
+    if !clips_dir.exists() {
+        return files;
+    }
+
+    if let Ok(entries) = fs::read_dir(clips_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_supported_video_file(&path) {
+                files.push((path, false));
+            }
+        }
+    }
+
+    let exports_dir = clips_dir.join("exports");
+    if exports_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&exports_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && is_supported_video_file(&path) {
+                    files.push((path, true));
+                }
+            }
+        }
+    }
+
+    files
+}
+
+fn is_path_within_folder(candidate: &Path, folder: &Path) -> bool {
+    let Ok(canon_folder) = fs::canonicalize(folder) else {
+        return false;
+    };
+    let Ok(canon_candidate) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_candidate.starts_with(&canon_folder)
+}
+
+fn remove_cached_thumbnails_for(video_path: &Path, thumb_dir: &Path) {
+    let exact = ffmpeg::cached_thumbnail_path(video_path, thumb_dir);
+    let _ = fs::remove_file(exact);
+
+    if let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) {
+        let prefix = format!("{stem}_");
+        if let Ok(entries) = fs::read_dir(thumb_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with(&prefix) && name.ends_with(".jpg") {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_clip_record(
+    path: &Path,
+    is_export: bool,
+    thumb_dir: &Path,
+    probe_enabled: bool,
+    ffmpeg_enabled: bool,
+    meta_store: &MetadataStore,
+) -> Option<ClipRecord> {
+    let file_meta = fs::metadata(path).ok()?;
+    let modified_epoch_secs = file_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    let default_title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Clip")
+        .to_string();
+    let file_path = path.to_string_lossy().to_string();
+
+    let key = settings::normalize_metadata_key(path);
+    let user_meta = meta_store.get(&key);
+
+    let probe = if probe_enabled {
+        ffmpeg::probe_video(path).ok()
+    } else {
+        None
+    };
+
+    let duration_sec = probe
+        .as_ref()
+        .map(|p| p.duration_sec.round().max(0.0) as u32)
+        .unwrap_or(0);
+    let width = probe.as_ref().map(|p| p.width).unwrap_or(0);
+    let height = probe.as_ref().map(|p| p.height).unwrap_or(0);
+    let fps = probe.as_ref().map(|p| p.fps).unwrap_or(0);
+    let audio_tracks = probe.as_ref().map(|p| p.audio_tracks).unwrap_or(0);
+
+    let thumbnail_path = if ffmpeg_enabled {
+        let dur_f = probe.as_ref().map(|p| p.duration_sec).unwrap_or(0.0);
+        ffmpeg::generate_thumbnail(path, thumb_dir, dur_f)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+    } else {
+        let cached = ffmpeg::cached_thumbnail_path(path, thumb_dir);
+        if cached.is_file() {
+            Some(cached.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    };
+
+    let trim_start_sec = user_meta
+        .and_then(|m| m.trim_start_sec)
+        .unwrap_or(0)
+        .min(duration_sec);
+    let trim_end_sec = user_meta
+        .and_then(|m| m.trim_end_sec)
+        .filter(|&end| end > trim_start_sec && (duration_sec == 0 || end <= duration_sec))
+        .unwrap_or(duration_sec);
+
+    let mut badges = user_meta
+        .map(|m| m.badges.clone())
+        .unwrap_or_default();
+    if badges.is_empty() {
+        badges.push(if is_export {
+            "Export".to_string()
+        } else {
+            "Lokal".to_string()
+        });
+    }
+
+    Some(ClipRecord {
+        id: key,
+        file_name,
+        file_path,
+        thumbnail_path,
+        title: user_meta
+            .and_then(|m| m.title.clone())
+            .unwrap_or(default_title),
+        game: user_meta
+            .and_then(|m| m.game.clone())
+            .unwrap_or_else(|| {
+                if is_export {
+                    "Exportierter Clip".to_string()
+                } else {
+                    "Lokaler Clip".to_string()
+                }
+            }),
+        category: user_meta
+            .and_then(|m| m.category.clone())
+            .unwrap_or_else(|| "gaming".to_string()),
+        size_bytes: file_meta.len(),
+        modified_epoch_secs,
+        duration_sec,
+        width,
+        height,
+        resolution: format_resolution_label(width, height),
+        fps,
+        audio_tracks,
+        is_favorite: user_meta.map(|m| m.is_favorite).unwrap_or(false),
+        trim_start_sec,
+        trim_end_sec,
+        badges,
+    })
 }
 
 #[tauri::command]
-pub fn get_app_info() -> AppInfo {
-    AppInfo {
-        name: "Clipmaid".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        platform: std::env::consts::OS.to_string(),
-        capture_backend: capture::backend_name().to_string(),
-        ffmpeg_available: ffmpeg::is_available(),
+pub async fn get_app_info() -> Result<AppInfo, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let ffmpeg_available = ffmpeg::is_available();
+        let ffprobe_available = ffmpeg::ffprobe_available();
+        let available_encoders = if ffmpeg_available {
+            ffmpeg::detect_hardware_encoders()
+        } else {
+            vec!["Software (x264)".to_string()]
+        };
+
+        AppInfo {
+            name: "Clipmaid".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: std::env::consts::OS.to_string(),
+            capture_backend: capture::backend_name().to_string(),
+            ffmpeg_available,
+            ffprobe_available,
+            available_encoders,
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to inspect system capabilities: {e}"))
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Result<ClipmaidSettings, String> {
+    state
+        .settings
+        .lock()
+        .map(|guard| guard.clone())
+        .map_err(|_| "Failed to acquire settings lock".to_string())
+}
+
+#[tauri::command]
+pub fn save_settings(
+    new_settings: ClipmaidSettings,
+    state: State<'_, AppState>,
+) -> Result<ClipmaidSettings, String> {
+    settings::save_settings(&new_settings)?;
+    let mut guard = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?;
+    *guard = new_settings.clone();
+    Ok(new_settings)
+}
+
+#[tauri::command]
+pub fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+
+    let path = PathBuf::from(&current_settings.clips_folder);
+    let max_bytes = (current_settings.max_storage_gb * 1_073_741_824.0) as u64;
+
+    if !path.exists() {
+        return Ok(StorageStats {
+            folder: current_settings.clips_folder,
+            used_bytes: 0,
+            max_bytes,
+            clip_count: 0,
+            folder_exists: false,
+        });
+    }
+
+    let video_files = collect_video_files(&path);
+    let mut used_bytes: u64 = 0;
+    let mut clip_count: usize = 0;
+
+    for (file_path, _) in video_files {
+        if let Ok(meta) = fs::metadata(&file_path) {
+            used_bytes = used_bytes.saturating_add(meta.len());
+            clip_count += 1;
+        }
+    }
+
+    Ok(StorageStats {
+        folder: current_settings.clips_folder,
+        used_bytes,
+        max_bytes,
+        clip_count,
+        folder_exists: true,
+    })
+}
+
+#[tauri::command]
+pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>, String> {
+    let folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let meta_store = state
+        .metadata
+        .lock()
+        .map_err(|_| "Failed to acquire metadata lock".to_string())?
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let clips_dir = PathBuf::from(&folder);
+        if !clips_dir.exists() {
+            return Vec::new();
+        }
+
+        let thumb_dir = clips_dir.join(".clipmaid_thumbs");
+        let ffmpeg_enabled = ffmpeg::is_available();
+        let probe_enabled = ffmpeg::ffprobe_available();
+
+        let mut records: Vec<ClipRecord> = collect_video_files(&clips_dir)
+            .into_iter()
+            .filter_map(|(path, is_export)| {
+                build_clip_record(
+                    &path,
+                    is_export,
+                    &thumb_dir,
+                    probe_enabled,
+                    ffmpeg_enabled,
+                    &meta_store,
+                )
+            })
+            .collect();
+
+        records.sort_by(|a, b| b.modified_epoch_secs.cmp(&a.modified_epoch_secs));
+        records
+    })
+    .await
+    .map_err(|e| format!("Failed to list clips: {e}"))
+}
+
+#[tauri::command]
+pub fn delete_clip(file_path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+
+    let clips_dir = PathBuf::from(&clips_folder);
+    let target = PathBuf::from(&file_path);
+
+    if !target.is_file() {
+        return Err("Clip-Datei wurde nicht gefunden.".to_string());
+    }
+
+    if !is_path_within_folder(&target, &clips_dir) {
+        return Err(
+            "Sicherheitsprüfung fehlgeschlagen: Datei liegt außerhalb des Clipping-Ordners."
+                .to_string(),
+        );
+    }
+
+    fs::remove_file(&target).map_err(|e| format!("Clip konnte nicht gelöscht werden: {e}"))?;
+
+    let thumb_dir = clips_dir.join(".clipmaid_thumbs");
+    remove_cached_thumbnails_for(&target, &thumb_dir);
+
+    let key = settings::normalize_metadata_key(&target);
+    let mut meta_guard = state
+        .metadata
+        .lock()
+        .map_err(|_| "Failed to acquire metadata lock".to_string())?;
+    if meta_guard.remove(&key).is_some() {
+        settings::save_metadata(&meta_guard)?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn update_clip_metadata(
+    request: UpdateClipMetadataRequest,
+    state: State<'_, AppState>,
+) -> Result<ClipUserMetadata, String> {
+    let key = settings::normalize_metadata_key(Path::new(&request.file_path));
+    let mut meta_guard = state
+        .metadata
+        .lock()
+        .map_err(|_| "Failed to acquire metadata lock".to_string())?;
+
+    let entry = meta_guard.entry(key).or_default();
+
+    if let Some(title) = request.title {
+        let trimmed = title.trim().to_string();
+        entry.title = if trimmed.is_empty() { None } else { Some(trimmed) };
+    }
+    if let Some(game) = request.game {
+        let trimmed = game.trim().to_string();
+        entry.game = if trimmed.is_empty() { None } else { Some(trimmed) };
+    }
+    if let Some(fav) = request.is_favorite {
+        entry.is_favorite = fav;
+    }
+    if request.trim_start_sec.is_some() {
+        entry.trim_start_sec = request.trim_start_sec;
+    }
+    if request.trim_end_sec.is_some() {
+        entry.trim_end_sec = request.trim_end_sec;
+    }
+
+    let updated = entry.clone();
+    settings::save_metadata(&meta_guard)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn cleanup_old_clips(state: State<'_, AppState>) -> Result<CleanupResult, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    let meta_arc = Arc::clone(&state.metadata);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let clips_dir = PathBuf::from(&current_settings.clips_folder);
+        if !clips_dir.exists() {
+            return Ok(CleanupResult {
+                deleted_count: 0,
+                freed_bytes: 0,
+            });
+        }
+
+        let max_age_secs = u64::from(current_settings.auto_delete_days.max(1)) * 86_400;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let thumb_dir = clips_dir.join(".clipmaid_thumbs");
+        let mut deleted_count: usize = 0;
+        let mut freed_bytes: u64 = 0;
+        let mut removed_keys = Vec::new();
+
+        let meta_snapshot = meta_arc
+            .lock()
+            .map_err(|_| "Failed to acquire metadata lock".to_string())?
+            .clone();
+
+        for (path, _) in collect_video_files(&clips_dir) {
+            let key = settings::normalize_metadata_key(&path);
+            let is_favorite = meta_snapshot
+                .get(&key)
+                .map(|m| m.is_favorite)
+                .unwrap_or(false);
+            if is_favorite {
+                continue;
+            }
+
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let modified_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(now_secs);
+
+            if now_secs.saturating_sub(modified_secs) > max_age_secs {
+                let file_len = meta.len();
+                if fs::remove_file(&path).is_ok() {
+                    remove_cached_thumbnails_for(&path, &thumb_dir);
+                    deleted_count += 1;
+                    freed_bytes = freed_bytes.saturating_add(file_len);
+                    removed_keys.push(key);
+                }
+            }
+        }
+
+        if !removed_keys.is_empty() {
+            let mut meta_guard = meta_arc
+                .lock()
+                .map_err(|_| "Failed to acquire metadata lock".to_string())?;
+            for key in removed_keys {
+                meta_guard.remove(&key);
+            }
+            settings::save_metadata(&meta_guard)?;
+        }
+
+        Ok(CleanupResult {
+            deleted_count,
+            freed_bytes,
+        })
+    })
+    .await
+    .map_err(|e| format!("Cleanup task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_clip_waveform(
+    file_path: String,
+    bars: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    let target = PathBuf::from(&file_path);
+    let bar_count = bars.unwrap_or(32);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ffmpeg::is_available() {
+            return Ok(Vec::new());
+        }
+        ffmpeg::extract_waveform(&target, bar_count)
+    })
+    .await
+    .map_err(|e| format!("Waveform extraction task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn trim_and_export_clip(
+    request: TrimExportRequest,
+    state: State<'_, AppState>,
+) -> Result<ExportResult, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+
+    let params = TrimExportParams {
+        input_path: PathBuf::from(&request.file_path),
+        output_dir: PathBuf::from(&current_settings.clips_folder),
+        start_sec: request.start_sec,
+        end_sec: request.end_sec,
+        preset: request.preset,
+        game_volume_pct: request.game_volume_pct,
+        mic_volume_pct: request.mic_volume_pct,
+        mic_muted: request.mic_muted,
+        encoder: current_settings.encoder,
+    };
+
+    tauri::async_runtime::spawn_blocking(move || ffmpeg::trim_and_export(&params))
+        .await
+        .map_err(|e| format!("Export task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn start_replay_buffer(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    let capture_arc = Arc::clone(&state.capture);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut manager = capture_arc
+            .lock()
+            .map_err(|_| "Failed to acquire capture lock".to_string())?;
+        manager.start(&current_settings)
+    })
+    .await
+    .map_err(|e| format!("Failed to start replay buffer: {e}"))?
+}
+
+#[tauri::command]
+pub async fn stop_replay_buffer(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    let capture_arc = Arc::clone(&state.capture);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut manager = capture_arc
+            .lock()
+            .map_err(|_| "Failed to acquire capture lock".to_string())?;
+        Ok(manager.stop())
+    })
+    .await
+    .map_err(|e| format!("Failed to stop replay buffer: {e}"))?
+}
+
+#[tauri::command]
+pub async fn save_replay_clip(
+    duration_sec: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<ClipRecord, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    let capture_arc = Arc::clone(&state.capture);
+    let meta_arc = Arc::clone(&state.metadata);
+
+    let clip_duration = duration_sec.unwrap_or(current_settings.replay_buffer_seconds);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let clips_dir = PathBuf::from(&current_settings.clips_folder);
+        let saved_path = {
+            let mut manager = capture_arc
+                .lock()
+                .map_err(|_| "Failed to acquire capture lock".to_string())?;
+            manager.save_clip(&clips_dir, clip_duration)?
+        };
+
+        let key = settings::normalize_metadata_key(&saved_path);
+        {
+            let mut meta_guard = meta_arc
+                .lock()
+                .map_err(|_| "Failed to acquire metadata lock".to_string())?;
+            let hotkey_badge = current_settings
+                .hotkey
+                .split('/')
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "F8".to_string());
+
+            meta_guard.insert(
+                key,
+                ClipUserMetadata {
+                    title: None,
+                    game: Some("Screen Capture".to_string()),
+                    category: Some("desktop".to_string()),
+                    is_favorite: false,
+                    trim_start_sec: None,
+                    trim_end_sec: None,
+                    badges: vec![hotkey_badge],
+                },
+            );
+            settings::save_metadata(&meta_guard)?;
+        }
+
+        let meta_snapshot = meta_arc
+            .lock()
+            .map_err(|_| "Failed to acquire metadata lock".to_string())?
+            .clone();
+        let thumb_dir = clips_dir.join(".clipmaid_thumbs");
+        let ffmpeg_enabled = ffmpeg::is_available();
+        let probe_enabled = ffmpeg::ffprobe_available();
+
+        build_clip_record(
+            &saved_path,
+            false,
+            &thumb_dir,
+            probe_enabled,
+            ffmpeg_enabled,
+            &meta_snapshot,
+        )
+        .ok_or_else(|| "Gespeicherter Clip konnte nicht eingelesen werden.".to_string())
+    })
+    .await
+    .map_err(|e| format!("Failed to save replay clip: {e}"))?
+}
+
+#[tauri::command]
+pub fn get_capture_status(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    let mut manager = state
+        .capture
+        .lock()
+        .map_err(|_| "Failed to acquire capture lock".to_string())?;
+    Ok(manager.status())
+}
+
+#[tauri::command]
+pub fn open_clips_folder(state: State<'_, AppState>) -> Result<String, String> {
+    let folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+
+    let path = PathBuf::from(&folder);
+    if !path.exists() {
+        fs::create_dir_all(&path)
+            .map_err(|e| format!("Failed to create clips folder '{folder}': {e}"))?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let win_path = path.to_string_lossy().replace('/', "\\");
+        Command::new("explorer")
+            .arg(&win_path)
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        Ok(folder)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(folder)
+    }
+}
+
+#[tauri::command]
+pub fn reveal_file(file_path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+
+    let target = PathBuf::from(&file_path);
+    if !target.is_file() {
+        return Err("Datei wurde nicht gefunden.".to_string());
+    }
+
+    let clips_dir = PathBuf::from(&clips_folder);
+    if !is_path_within_folder(&target, &clips_dir) {
+        return Err("Datei liegt außerhalb des Clipping-Ordners.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let win_path = target.to_string_lossy().replace('/', "\\");
+        let select_arg = format!("/select,{win_path}");
+        Command::new("explorer")
+            .arg(select_arg)
+            .spawn()
+            .map_err(|e| format!("Explorer konnte nicht geöffnet werden: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target;
+        Ok(())
     }
 }
 
@@ -27,10 +814,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn returns_clipmaid_metadata() {
-        let info = get_app_info();
-        assert_eq!(info.name, "Clipmaid");
-        assert!(!info.version.is_empty());
-        assert!(!info.capture_backend.is_empty());
+    fn recognizes_supported_video_extensions() {
+        assert!(is_supported_video_file(Path::new("highlight.mp4")));
+        assert!(is_supported_video_file(Path::new("match.MKV")));
+        assert!(is_supported_video_file(Path::new("clip.webm")));
+        assert!(!is_supported_video_file(Path::new("notes.txt")));
+    }
+
+    #[test]
+    fn formats_resolution_labels_cleanly() {
+        assert_eq!(format_resolution_label(2560, 1440), "1440p");
+        assert_eq!(format_resolution_label(1920, 1080), "1080p");
+        assert_eq!(format_resolution_label(0, 0), "—");
     }
 }

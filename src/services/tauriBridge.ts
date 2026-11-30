@@ -1,0 +1,185 @@
+import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { DEFAULT_SETTINGS } from "../utils/format";
+import type {
+  AppInfo,
+  CaptureStatus,
+  CleanupResult,
+  ClipmaidSettings,
+  ClipRecord,
+  ExportResult,
+  StorageStats,
+  TrimExportRequest,
+  UpdateClipMetadataRequest,
+} from "../types/clipmaid";
+
+const FALLBACK_APP_INFO: AppInfo = {
+  name: "Clipmaid",
+  version: "0.1.0",
+  platform: "browser-preview",
+  capture_backend: "Windows Graphics Capture / DXGI + WASAPI",
+  ffmpeg_available: false,
+  ffprobe_available: false,
+  available_encoders: ["Software (x264)"],
+};
+
+export function toAssetUrl(path?: string | null): string | undefined {
+  if (!path) return undefined;
+  if (!isTauri()) return undefined;
+  return convertFileSrc(path);
+}
+
+export async function fetchAppInfo(): Promise<AppInfo> {
+  if (!isTauri()) return FALLBACK_APP_INFO;
+  try {
+    return await invoke<AppInfo>("get_app_info");
+  } catch {
+    return FALLBACK_APP_INFO;
+  }
+}
+
+export async function fetchSettings(): Promise<ClipmaidSettings> {
+  if (!isTauri()) return DEFAULT_SETTINGS;
+  try {
+    return await invoke<ClipmaidSettings>("get_settings");
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export async function persistSettings(
+  settings: ClipmaidSettings,
+): Promise<ClipmaidSettings> {
+  if (!isTauri()) return settings;
+  return await invoke<ClipmaidSettings>("save_settings", {
+    newSettings: settings,
+  });
+}
+
+export async function fetchStorageStats(): Promise<StorageStats | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<StorageStats>("get_storage_stats");
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchClips(): Promise<ClipRecord[]> {
+  if (!isTauri()) return [];
+  try {
+    return await invoke<ClipRecord[]>("list_clips");
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteClipFile(filePath: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>("delete_clip", { filePath });
+}
+
+export async function updateClipMetadata(
+  request: UpdateClipMetadataRequest,
+): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("update_clip_metadata", { request });
+}
+
+export async function cleanupOldClips(): Promise<CleanupResult> {
+  if (!isTauri()) {
+    return { deleted_count: 0, freed_bytes: 0 };
+  }
+  return await invoke<CleanupResult>("cleanup_old_clips");
+}
+
+export async function fetchClipWaveform(
+  filePath?: string,
+  bars = 32,
+): Promise<number[]> {
+  if (!filePath || !isTauri()) return [];
+  try {
+    return await invoke<number[]>("get_clip_waveform", { filePath, bars });
+  } catch {
+    return [];
+  }
+}
+
+export async function trimAndExportClip(
+  request: TrimExportRequest,
+): Promise<ExportResult> {
+  if (!isTauri()) {
+    throw new Error(
+      "FFmpeg-Export ist nur in der installierten Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<ExportResult>("trim_and_export_clip", { request });
+}
+
+export async function startReplayBuffer(): Promise<CaptureStatus> {
+  if (!isTauri()) {
+    throw new Error(
+      "Replay-Buffer Aufnahme ist nur in der Windows Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<CaptureStatus>("start_replay_buffer");
+}
+
+export async function stopReplayBuffer(): Promise<CaptureStatus> {
+  if (!isTauri()) {
+    return {
+      is_recording: false,
+      started_at_epoch_secs: null,
+      session_clips_count: 0,
+      last_clip_epoch_secs: null,
+      active_encoder: "",
+      buffer_segments: 0,
+      active_game: null,
+    };
+  }
+  return await invoke<CaptureStatus>("stop_replay_buffer");
+}
+
+export async function saveReplayClip(
+  durationSec?: number,
+): Promise<ClipRecord> {
+  if (!isTauri()) {
+    throw new Error(
+      "Replay-Clip speichern ist nur in der Windows Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<ClipRecord>("save_replay_clip", {
+    durationSec: durationSec ?? null,
+  });
+}
+
+export async function fetchCaptureStatus(): Promise<CaptureStatus | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<CaptureStatus>("get_capture_status");
+  } catch {
+    return null;
+  }
+}
+
+export async function openClipsFolderInExplorer(): Promise<{
+  ok: boolean;
+  path?: string;
+}> {
+  if (!isTauri()) return { ok: false };
+  try {
+    const path = await invoke<string>("open_clips_folder");
+    return { ok: true, path };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function revealFileInExplorer(filePath: string): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    await invoke<void>("reveal_file", { filePath });
+    return true;
+  } catch {
+    return false;
+  }
+}

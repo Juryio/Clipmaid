@@ -13,15 +13,19 @@
     "windows": [
       {
         "title": "Clipmaid",
-        "width": 1200,
-        "height": 760,
+        "width": 1360,
+        "height": 840,
         "minWidth": 960,
         "minHeight": 600,
         "resizable": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
     }
   },
   "bundle": {
