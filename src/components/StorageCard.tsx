@@ -1,10 +1,11 @@
 import { Folder, FolderOpen, Trash2 } from "lucide-react";
-import { formatGbGerman } from "../utils/format";
-import type { ClipmaidSettings } from "../types/clipmaid";
+import { formatBytesCompact, formatGbGerman } from "../utils/format";
+import type { ClipmaidSettings, StorageStats } from "../types/clipmaid";
 
 interface StorageCardProps {
   settings: ClipmaidSettings;
   usedGb: number;
+  storageStats: StorageStats | null;
   onOpenFolder: () => void;
   onCleanup: () => void;
 }
@@ -12,6 +13,7 @@ interface StorageCardProps {
 export function StorageCard({
   settings,
   usedGb,
+  storageStats,
   onOpenFolder,
   onCleanup,
 }: StorageCardProps) {
@@ -19,6 +21,10 @@ export function StorageCard({
   const freeGb = Math.max(0, maxGb - usedGb);
   const usedPercent = Math.min(100, Math.round((usedGb / maxGb) * 100));
   const folderDisplay = settings.clips_folder || "Noch nicht konfiguriert";
+  const diskFreeText =
+    storageStats && storageStats.disk_free_bytes > 0
+      ? `Laufwerk: ${formatBytesCompact(storageStats.disk_free_bytes)} frei`
+      : null;
 
   return (
     <section className="flex flex-col justify-between rounded-2xl border border-white/[0.07] bg-[#13151e] p-4 shadow-lg">
@@ -29,7 +35,7 @@ export function StorageCard({
             <Folder className="h-4 w-4" />
           </div>
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-white leading-tight">
+            <h2 className="text-sm font-semibold leading-tight text-white">
               Clipping-Ordner
             </h2>
             <p
@@ -54,7 +60,7 @@ export function StorageCard({
             <span className="text-zinc-500">/ {Math.round(maxGb)} GB</span>
           </span>
           <span className="font-medium text-emerald-400">
-            {formatGbGerman(freeGb)} GB frei
+            {diskFreeText ?? `${formatGbGerman(freeGb)} GB frei`}
           </span>
         </div>
 

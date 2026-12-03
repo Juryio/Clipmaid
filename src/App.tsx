@@ -17,17 +17,21 @@ import { Sidebar } from "./components/Sidebar";
 import { StorageCard } from "./components/StorageCard";
 import { TopBar } from "./components/TopBar";
 import {
+  captureFrameSnapshot,
   cleanupOldClips,
   deleteClipFile,
   fetchAppInfo,
+  fetchAudioDevices,
   fetchCaptureStatus,
   fetchClips,
+  fetchMonitors,
   fetchSettings,
   fetchStorageStats,
   openClipsFolderInExplorer,
   persistSettings,
   revealFileInExplorer,
   saveReplayClip,
+  setDesktopCaptureMode,
   startReplayBuffer,
   stopReplayBuffer,
   toAssetUrl,
@@ -36,6 +40,8 @@ import {
 } from "./services/tauriBridge";
 import type {
   AppInfo,
+  AspectRatioMode,
+  AudioDevicesSnapshot,
   CaptureStatus,
   ClipBadge,
   ClipFilter,
@@ -44,9 +50,12 @@ import type {
   ClipRecord,
   ExportResult,
   FriendItem,
+  MonitorInfo,
   NavTab,
+  StorageStats,
   ToastMessage,
   TrimExportRequest,
+  UpdateClipMetadataRequest,
 } from "./types/clipmaid";
 import {
   computeWeeklyStreak,
@@ -58,7 +67,11 @@ function mapBadgeTone(label: string): ClipBadge["tone"] {
   const lower = label.toLowerCase();
   if (lower.includes("voice") || lower.includes("auto")) return "voice";
   if (lower.includes("kill")) return "kill";
-  if (lower.includes("export") || lower.includes("desktop") || lower.includes("import")) {
+  if (
+    lower.includes("export") ||
+    lower.includes("desktop") ||
+    lower.includes("import")
+  ) {
     return "desktop";
   }
   return "default";
@@ -87,6 +100,14 @@ function clipRecordToItem(record: ClipRecord): ClipItem {
     thumbnailUrl: toAssetUrl(record.thumbnail_path),
     videoUrl: toAssetUrl(record.file_path),
     audioTracks: record.audio_tracks,
+    description: record.description ?? "",
+    aspectRatio: record.aspect_ratio === "9:16" ? "9:16" : "original",
+    gameVolumePct: record.game_volume_pct ?? 100,
+    chatVolumePct: record.chat_volume_pct ?? 100,
+    micVolumePct: record.mic_volume_pct ?? 100,
+    gameMuted: record.game_muted ?? false,
+    chatMuted: record.chat_muted ?? false,
+    micMuted: record.mic_muted ?? false,
   };
 }
 
@@ -100,11 +121,20 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [settings, setSettings] = useState<ClipmaidSettings>(DEFAULT_SETTINGS);
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [monitorPreviewVersion, setMonitorPreviewVersion] = useState(1);
+  const [isRefreshingMonitors, setIsRefreshingMonitors] = useState(false);
+  const [audioDevices, setAudioDevices] = useState<AudioDevicesSnapshot>({
+    playback_devices: [],
+    capture_devices: [],
+  });
   const [clips, setClips] = useState<ClipItem[]>([]);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [filter, setFilter] = useState<ClipFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [captureStatus, setCaptureStatus] = useState<CaptureStatus | null>(null);
+  const [isArmed, setIsArmed] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [isSavingClip, setIsSavingClip] = useState(false);
   const [sessionSeconds, setSessionSeconds] = useState(0);
@@ -136,7 +166,6 @@ export default function App() {
     ]);
     const items = records.map(clipRecordToItem);
     setClips((prev) => {
-      // Preserve session-only browser-imported clips if running outside Tauri
       const localUrls = prev.filter((c) => !c.filePath && c.videoUrl);
       const merged = [...items, ...localUrls];
       setSelectedClipId((currentId) => {
@@ -148,47 +177,78 @@ export default function App() {
       return merged;
     });
     if (stats) {
+      setStorageStats(stats);
       setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
     }
   }, []);
 
-  // Load Tauri backend info, settings, capture status, storage stats, and clips on mount
+  const refreshMonitors = useCallback(async (withPreviews: boolean) => {
+    setIsRefreshingMonitors(true);
+    try {
+      const list = await fetchMonitors(withPreviews);
+      setMonitors(list);
+      setMonitorPreviewVersion((v) => v + 1);
+    } finally {
+      setIsRefreshingMonitors(false);
+    }
+  }, []);
+
+  const refreshAudio = useCallback(async () => {
+    const snapshot = await fetchAudioDevices();
+    setAudioDevices(snapshot);
+  }, []);
+
+  // Load Tauri backend info, settings, monitors, audio devices, capture status, and clips on mount
   useEffect(() => {
     void fetchAppInfo().then(setAppInfo);
     void fetchSettings().then(setSettings);
+    void refreshMonitors(true);
+    void refreshAudio();
     void fetchCaptureStatus().then((status) => {
       if (status) {
         setCaptureStatus(status);
+        setIsArmed(status.is_armed);
         setIsRecording(status.is_recording);
       }
     });
     void refreshLibrary();
-  }, [refreshLibrary]);
+  }, [refreshAudio, refreshLibrary, refreshMonitors]);
 
-  // Live ticking session timer & capture status polling while recording is active
+  // Poll capture status while armed (for fullscreen detection transitions) and tick clock while recording
   useEffect(() => {
-    if (!isRecording) {
+    if (!isArmed) {
+      setIsRecording(false);
       setSessionSeconds(0);
       return;
     }
-
-    const clockInterval = window.setInterval(() => {
-      setSessionSeconds((s) => s + 1);
-    }, 1000);
 
     const statusInterval = window.setInterval(() => {
       void fetchCaptureStatus().then((status) => {
         if (!status) return;
         setCaptureStatus(status);
+        setIsArmed(status.is_armed);
+        setIsRecording(status.is_recording);
         if (!status.is_recording) {
-          setIsRecording(false);
+          setSessionSeconds(0);
         }
       });
-    }, 2000);
+    }, 1500);
 
     return () => {
-      window.clearInterval(clockInterval);
       window.clearInterval(statusInterval);
+    };
+  }, [isArmed]);
+
+  useEffect(() => {
+    if (!isRecording) {
+      setSessionSeconds(0);
+      return;
+    }
+    const clockInterval = window.setInterval(() => {
+      setSessionSeconds((s) => s + 1);
+    }, 1000);
+    return () => {
+      window.clearInterval(clockInterval);
     };
   }, [isRecording]);
 
@@ -204,6 +264,7 @@ export default function App() {
       if (status) setCaptureStatus(status);
       const stats = await fetchStorageStats();
       if (stats) {
+        setStorageStats(stats);
         setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
       }
       pushToast(`Clip gespeichert: "${item.title}"`, "success");
@@ -214,22 +275,61 @@ export default function App() {
     }
   }, [isRecording, isSavingClip, pushToast, settings.replay_buffer_seconds]);
 
-  // F8 global in-app shortcut while recording is active
+  const handleToggleDesktopCapture = useCallback(async () => {
+    const nextEnabled = !settings.desktop_capture_enabled;
+    setSettings((prev) => ({ ...prev, desktop_capture_enabled: nextEnabled }));
+    try {
+      const status = await setDesktopCaptureMode(nextEnabled);
+      setCaptureStatus(status);
+      setIsArmed(status.is_armed);
+      setIsRecording(status.is_recording);
+      pushToast(
+        nextEnabled
+          ? "Desktop-Erfassungsmodus AN (nimmt gewählten Monitor auf)"
+          : "Desktop-Erfassungsmodus AUS (nur Vollbildanwendungen)",
+        "info",
+      );
+    } catch (err) {
+      pushToast(formatErrorMessage(err), "warning");
+    }
+  }, [pushToast, settings.desktop_capture_enabled]);
+
+  // Global in-app shortcuts (F8 to clip, Alt+P to toggle desktop capture)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "F8" && isRecording) {
         e.preventDefault();
         void handleSaveReplayClip();
+      } else if (e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        void handleToggleDesktopCapture();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSaveReplayClip, isRecording]);
+  }, [handleSaveReplayClip, handleToggleDesktopCapture, isRecording]);
 
   const selectedClip = useMemo(
     () => clips.find((c) => c.id === selectedClipId) ?? clips[0] ?? null,
     [clips, selectedClipId],
   );
+
+  const selectedClipIndex = useMemo(
+    () => (selectedClip ? clips.findIndex((c) => c.id === selectedClip.id) : -1),
+    [clips, selectedClip],
+  );
+
+  const activeMonitor = useMemo(() => {
+    if (monitors.length === 0) return null;
+    return (
+      monitors.find(
+        (m) =>
+          settings.selected_monitor_id && m.id === settings.selected_monitor_id,
+      ) ??
+      monitors.find((m) => m.is_primary) ??
+      monitors[0]
+    );
+  }, [monitors, settings.selected_monitor_id]);
 
   const filteredClips = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -257,20 +357,27 @@ export default function App() {
     return formatRelativeTime(latest).toLowerCase();
   }, [clips]);
 
-  const handleToggleRecording = async () => {
-    if (isRecording) {
+  const handleToggleArmed = async () => {
+    if (isArmed) {
       const status = await stopReplayBuffer();
       setCaptureStatus(status);
+      setIsArmed(false);
       setIsRecording(false);
-      pushToast("Aufnahme gestoppt", "info");
+      pushToast("Aufnahme-Überwachung gestoppt", "info");
       return;
     }
 
     try {
       const status = await startReplayBuffer();
       setCaptureStatus(status);
+      setIsArmed(status.is_armed);
       setIsRecording(status.is_recording);
-      pushToast("Replay-Buffer gestartet (F8 zum Clippen)", "success");
+      pushToast(
+        settings.desktop_capture_enabled
+          ? "Desktop-Replay-Buffer gestartet (F8 zum Clippen)"
+          : "Vollbild-Überwachung aktiv — startet Aufnahme bei Vollbild-App",
+        "success",
+      );
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
     }
@@ -293,7 +400,10 @@ export default function App() {
   const handleOpenFolder = async () => {
     const res = await openClipsFolderInExplorer();
     if (res.ok) {
-      pushToast(`Ordner geöffnet: ${res.path ?? settings.clips_folder}`, "info");
+      pushToast(
+        `Ordner geöffnet: ${res.path ?? settings.clips_folder}`,
+        "info",
+      );
     } else {
       pushToast(
         "Ordner öffnen ist in der installierten Desktop-App verfügbar.",
@@ -354,9 +464,8 @@ export default function App() {
     pushToast(`Pfad kopiert: "${clip.title}"`, "success");
   };
 
-  const handleRevealFile = async (clip: ClipItem) => {
-    if (!clip.filePath) return;
-    const ok = await revealFileInExplorer(clip.filePath);
+  const handleRevealFilePath = async (filePath: string) => {
+    const ok = await revealFileInExplorer(filePath);
     if (!ok) {
       pushToast("Datei konnte nicht im Explorer angezeigt werden.", "warning");
     }
@@ -387,35 +496,81 @@ export default function App() {
     pushToast("Clip aus der Ansicht entfernt.", "info");
   };
 
-  const handleUpdateTrim = async (
+  const handleSaveClipDetails = async (
     clipId: string,
-    trimStartSec: number,
-    trimEndSec: number,
+    patch: Omit<UpdateClipMetadataRequest, "file_path">,
   ) => {
     const target = clips.find((c) => c.id === clipId);
     setClips((prev) =>
-      prev.map((c) =>
-        c.id === clipId ? { ...c, trimStartSec, trimEndSec } : c,
-      ),
+      prev.map((c) => {
+        if (c.id !== clipId) return c;
+        return {
+          ...c,
+          title: patch.title ?? c.title,
+          game: patch.game ?? c.game,
+          isFavorite: patch.is_favorite ?? c.isFavorite,
+          trimStartSec: patch.trim_start_sec ?? c.trimStartSec,
+          trimEndSec: patch.trim_end_sec ?? c.trimEndSec,
+          description: patch.description ?? c.description,
+          aspectRatio: patch.aspect_ratio ?? c.aspectRatio,
+          gameVolumePct: patch.game_volume_pct ?? c.gameVolumePct,
+          chatVolumePct: patch.chat_volume_pct ?? c.chatVolumePct,
+          micVolumePct: patch.mic_volume_pct ?? c.micVolumePct,
+          gameMuted: patch.game_muted ?? c.gameMuted,
+          chatMuted: patch.chat_muted ?? c.chatMuted,
+          micMuted: patch.mic_muted ?? c.micMuted,
+        };
+      }),
     );
 
     if (target?.filePath) {
       try {
         await updateClipMetadata({
           file_path: target.filePath,
-          trim_start_sec: trimStartSec,
-          trim_end_sec: trimEndSec,
+          ...patch,
         });
-      } catch {
-        // Non-critical if user drags slider rapidly
+        if (patch.title !== undefined || patch.description !== undefined) {
+          pushToast("Clip-Änderungen gespeichert.", "success");
+        }
+      } catch (err) {
+        pushToast(formatErrorMessage(err), "warning");
       }
+    }
+  };
+
+  const handleCaptureSnapshot = async (
+    clip: ClipItem,
+    timestampSec: number,
+  ) => {
+    if (!clip.filePath) {
+      pushToast(
+        "Snapshots benötigen eine lokale Clip-Datei in der Desktop-App.",
+        "warning",
+      );
+      return;
+    }
+    try {
+      const outPath = await captureFrameSnapshot(clip.filePath, timestampSec);
+      pushToast(`Snapshot gespeichert: ${outPath}`, "success");
+    } catch (err) {
+      pushToast(formatErrorMessage(err), "warning");
     }
   };
 
   const handleExportClip = async (
     clip: ClipItem,
     preset: TrimExportRequest["preset"],
-    audio: { gameVolumePct: number; micVolumePct: number; micMuted: boolean },
+    params: {
+      startSec: number;
+      endSec: number;
+      aspectRatio: AspectRatioMode;
+      gameVolumePct: number;
+      gameMuted: boolean;
+      chatVolumePct: number;
+      chatMuted: boolean;
+      micVolumePct: number;
+      micMuted: boolean;
+    },
   ): Promise<ExportResult | null> => {
     if (!clip.filePath) {
       pushToast(
@@ -428,12 +583,16 @@ export default function App() {
     try {
       const result = await trimAndExportClip({
         file_path: clip.filePath,
-        start_sec: clip.trimStartSec,
-        end_sec: Math.max(clip.trimStartSec + 1, clip.trimEndSec),
+        start_sec: params.startSec,
+        end_sec: Math.max(params.startSec + 1, params.endSec),
         preset,
-        game_volume_pct: audio.gameVolumePct,
-        mic_volume_pct: audio.micVolumePct,
-        mic_muted: audio.micMuted,
+        aspect_ratio: params.aspectRatio,
+        game_volume_pct: params.gameVolumePct,
+        game_muted: params.gameMuted,
+        chat_volume_pct: params.chatVolumePct,
+        chat_muted: params.chatMuted,
+        mic_volume_pct: params.micVolumePct,
+        mic_muted: params.micMuted,
       });
       await refreshLibrary();
       pushToast(`Export abgeschlossen: ${result.file_name}`, "success");
@@ -482,6 +641,14 @@ export default function App() {
         isFavorite: false,
         badges: [{ label: "Import", tone: "desktop" }],
         videoUrl: url,
+        description: "",
+        aspectRatio: "original",
+        gameVolumePct: 100,
+        chatVolumePct: 100,
+        micVolumePct: 100,
+        gameMuted: false,
+        chatMuted: false,
+        micMuted: false,
       };
 
       setClips((prev) => [imported, ...prev]);
@@ -496,6 +663,12 @@ export default function App() {
     try {
       const saved = await persistSettings(next);
       setSettings(saved);
+      const status = await fetchCaptureStatus();
+      if (status) {
+        setCaptureStatus(status);
+        setIsArmed(status.is_armed);
+        setIsRecording(status.is_recording);
+      }
       await refreshLibrary();
       pushToast("Einstellungen gespeichert.", "success");
     } catch (err) {
@@ -520,8 +693,11 @@ export default function App() {
       {/* Right side: TopBar + Body */}
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar
-          isRecording={isRecording}
-          onToggleRecording={() => void handleToggleRecording()}
+          captureStatus={captureStatus}
+          isArmed={isArmed}
+          onToggleArmed={() => void handleToggleArmed()}
+          desktopCaptureEnabled={settings.desktop_capture_enabled}
+          onToggleDesktopCapture={() => void handleToggleDesktopCapture()}
           autoClipEnabled={settings.auto_clip_enabled}
           onToggleAutoClip={() => void handleToggleAutoClip()}
           searchQuery={searchQuery}
@@ -541,9 +717,11 @@ export default function App() {
               {/* Top Hero + Storage Bento Row */}
               <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.68fr_1fr]">
                 <LiveSessionHero
+                  isArmed={isArmed}
                   isRecording={isRecording}
                   captureStatus={captureStatus}
-                  activeGameTitle={captureStatus?.active_game ?? null}
+                  monitors={monitors}
+                  activeMonitor={activeMonitor}
                   sessionSeconds={sessionSeconds}
                   sessionClipsCount={
                     captureStatus?.session_clips_count ?? clips.length
@@ -551,13 +729,21 @@ export default function App() {
                   lastClipLabel={lastClipLabel}
                   settings={settings}
                   isSavingClip={isSavingClip}
-                  onToggleRecording={() => void handleToggleRecording()}
+                  onToggleArmed={() => void handleToggleArmed()}
+                  onToggleDesktopCapture={() => void handleToggleDesktopCapture()}
+                  onSelectMonitor={(monitorId) =>
+                    void handleSaveSettings({
+                      ...settings,
+                      selected_monitor_id: monitorId,
+                    })
+                  }
                   onSaveReplayClip={() => void handleSaveReplayClip()}
                 />
 
                 <StorageCard
                   settings={settings}
                   usedGb={usedGb}
+                  storageStats={storageStats}
                   onOpenFolder={() => void handleOpenFolder()}
                   onCleanup={() => void handleCleanup()}
                 />
@@ -625,7 +811,9 @@ export default function App() {
                       onToggleFavorite={(id) => void handleToggleFavorite(id)}
                       onShare={handleShareClip}
                       onDelete={(id) => void handleDeleteClip(id)}
-                      onRevealFile={(c) => void handleRevealFile(c)}
+                      onRevealFile={(c) =>
+                        c.filePath ? void handleRevealFilePath(c.filePath) : undefined
+                      }
                     />
                   ))}
 
@@ -659,7 +847,9 @@ export default function App() {
               onToggleFavorite={(id) => void handleToggleFavorite(id)}
               onShare={handleShareClip}
               onDelete={(id) => void handleDeleteClip(id)}
-              onRevealFile={(c) => void handleRevealFile(c)}
+              onRevealFile={(c) =>
+                c.filePath ? void handleRevealFilePath(c.filePath) : undefined
+              }
               onTriggerImport={() => fileInputRef.current?.click()}
             />
           )}
@@ -667,13 +857,31 @@ export default function App() {
           {activeTab === "editor" && (
             <EditorView
               clip={selectedClip}
+              hasPrev={selectedClipIndex > 0}
+              hasNext={
+                selectedClipIndex >= 0 && selectedClipIndex < clips.length - 1
+              }
+              onPrevClip={() => {
+                if (selectedClipIndex > 0) {
+                  setSelectedClipId(clips[selectedClipIndex - 1].id);
+                }
+              }}
+              onNextClip={() => {
+                if (
+                  selectedClipIndex >= 0 &&
+                  selectedClipIndex < clips.length - 1
+                ) {
+                  setSelectedClipId(clips[selectedClipIndex + 1].id);
+                }
+              }}
               onBack={() => setActiveTab("dashboard")}
               onTriggerImport={() => fileInputRef.current?.click()}
-              onUpdateTrim={(id, start, end) =>
-                void handleUpdateTrim(id, start, end)
+              onSaveClipDetails={(id, patch) =>
+                void handleSaveClipDetails(id, patch)
               }
+              onCaptureSnapshot={handleCaptureSnapshot}
+              onRevealFile={(path) => void handleRevealFilePath(path)}
               onExport={handleExportClip}
-              onRevealExport={(path) => void revealFileInExplorer(path)}
             />
           )}
 
@@ -681,12 +889,19 @@ export default function App() {
             <SettingsView
               settings={settings}
               appInfo={appInfo}
+              monitors={monitors}
+              monitorPreviewVersion={monitorPreviewVersion}
+              audioDevices={audioDevices}
+              storageStats={storageStats}
+              isRefreshingMonitors={isRefreshingMonitors}
+              onRefreshMonitors={() => void refreshMonitors(true)}
+              onRefreshAudio={() => void refreshAudio()}
               onSave={(next) => void handleSaveSettings(next)}
             />
           )}
 
-          {/* Right Sidebar: Streak + Preview + Friends */}
-          {showRightPanel && (
+          {/* Right Sidebar: Streak + Preview + Friends (hidden in Editor to give full Trimmer space) */}
+          {showRightPanel && activeTab !== "editor" && (
             <RightPanel
               selectedClip={selectedClip}
               streakDays={streakDays}

@@ -6,7 +6,28 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_video_quality() -> String {
+    "Hoch".to_string()
+}
+
+fn default_device_id() -> String {
+    "default".to_string()
+}
+
+fn default_mic_mute_hotkey() -> String {
+    "Alt+M".to_string()
+}
+
+fn default_desktop_capture_hotkey() -> String {
+    "Alt+P".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ClipmaidSettings {
     pub clips_folder: String,
     pub max_storage_gb: f64,
@@ -18,6 +39,23 @@ pub struct ClipmaidSettings {
     pub auto_clip_enabled: bool,
     pub hotkey: String,
     pub replay_buffer_seconds: u32,
+    pub desktop_capture_enabled: bool,
+    pub selected_monitor_id: String,
+    #[serde(default = "default_true")]
+    pub capture_cursor: bool,
+    #[serde(default = "default_video_quality")]
+    pub video_quality: String,
+    pub record_microphone: bool,
+    #[serde(default = "default_device_id")]
+    pub game_audio_device: String,
+    #[serde(default = "default_device_id")]
+    pub chat_audio_device: String,
+    #[serde(default = "default_device_id")]
+    pub mic_audio_device: String,
+    #[serde(default = "default_mic_mute_hotkey")]
+    pub mic_mute_hotkey: String,
+    #[serde(default = "default_desktop_capture_hotkey")]
+    pub desktop_capture_hotkey: String,
 }
 
 impl Default for ClipmaidSettings {
@@ -33,11 +71,22 @@ impl Default for ClipmaidSettings {
             auto_clip_enabled: true,
             hotkey: "F8 / Alt+C".to_string(),
             replay_buffer_seconds: 60,
+            desktop_capture_enabled: false,
+            selected_monitor_id: String::new(),
+            capture_cursor: true,
+            video_quality: default_video_quality(),
+            record_microphone: false,
+            game_audio_device: default_device_id(),
+            chat_audio_device: default_device_id(),
+            mic_audio_device: default_device_id(),
+            mic_mute_hotkey: default_mic_mute_hotkey(),
+            desktop_capture_hotkey: default_desktop_capture_hotkey(),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct ClipUserMetadata {
     pub title: Option<String>,
     pub game: Option<String>,
@@ -46,6 +95,14 @@ pub struct ClipUserMetadata {
     pub trim_start_sec: Option<u32>,
     pub trim_end_sec: Option<u32>,
     pub badges: Vec<String>,
+    pub description: Option<String>,
+    pub aspect_ratio: Option<String>,
+    pub game_volume_pct: Option<u32>,
+    pub chat_volume_pct: Option<u32>,
+    pub mic_volume_pct: Option<u32>,
+    pub game_muted: bool,
+    pub chat_muted: bool,
+    pub mic_muted: bool,
 }
 
 pub type MetadataStore = HashMap<String, ClipUserMetadata>;
@@ -78,7 +135,10 @@ pub fn config_dir() -> PathBuf {
             return PathBuf::from(appdata).join("Clipmaid");
         }
         if let Ok(profile) = std::env::var("USERPROFILE") {
-            return PathBuf::from(profile).join("AppData").join("Roaming").join("Clipmaid");
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+                .join("Clipmaid");
         }
         PathBuf::from(".").join(".clipmaid")
     }
@@ -120,8 +180,12 @@ fn metadata_file_path_in(dir: &Path) -> PathBuf {
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create config directory '{}': {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create config directory '{}': {e}",
+                parent.display()
+            )
+        })?;
     }
 
     let json = serde_json::to_string_pretty(value)
@@ -199,6 +263,31 @@ mod tests {
         assert_eq!(settings.fps, 60);
         assert_eq!(settings.replay_buffer_seconds, 60);
         assert!(settings.auto_clip_enabled);
+        assert!(!settings.desktop_capture_enabled);
+        assert!(settings.capture_cursor);
+    }
+
+    #[test]
+    fn legacy_settings_json_deserializes_with_defaults() {
+        let legacy_json = r#"{
+            "clips_folder": "D:/Clips",
+            "max_storage_gb": 100.0,
+            "auto_delete_days": 14,
+            "format": "MP4 (H.264)",
+            "resolution": "1080p",
+            "fps": 30,
+            "encoder": "NVENC H.264",
+            "auto_clip_enabled": true,
+            "hotkey": "F8",
+            "replay_buffer_seconds": 30
+        }"#;
+        let parsed: ClipmaidSettings =
+            serde_json::from_str(legacy_json).expect("legacy JSON should parse");
+        assert_eq!(parsed.clips_folder, "D:/Clips");
+        assert!(!parsed.desktop_capture_enabled);
+        assert!(parsed.capture_cursor);
+        assert_eq!(parsed.video_quality, "Hoch");
+        assert_eq!(parsed.mic_mute_hotkey, "Alt+M");
     }
 
     #[test]
@@ -215,6 +304,16 @@ mod tests {
             auto_clip_enabled: false,
             hotkey: "F9".to_string(),
             replay_buffer_seconds: 90,
+            desktop_capture_enabled: true,
+            selected_monitor_id: "monitor-1".to_string(),
+            capture_cursor: false,
+            video_quality: "Ultra".to_string(),
+            record_microphone: true,
+            game_audio_device: "speakers-1".to_string(),
+            chat_audio_device: "chat-1".to_string(),
+            mic_audio_device: "HyperX".to_string(),
+            mic_mute_hotkey: "Alt+M".to_string(),
+            desktop_capture_hotkey: "Alt+P".to_string(),
         };
 
         save_settings_to(&dir, &custom).expect("save_settings_to should succeed");
@@ -238,6 +337,14 @@ mod tests {
                 trim_start_sec: Some(5),
                 trim_end_sec: Some(25),
                 badges: vec!["F8".to_string()],
+                description: Some("Ace on A-Site".to_string()),
+                aspect_ratio: Some("9:16".to_string()),
+                game_volume_pct: Some(90),
+                chat_volume_pct: Some(75),
+                mic_volume_pct: Some(110),
+                game_muted: false,
+                chat_muted: false,
+                mic_muted: true,
             },
         );
 

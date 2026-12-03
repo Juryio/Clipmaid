@@ -1,6 +1,6 @@
 //! FFmpeg CLI / sidecar integration for video probing, hardware encoder
-//! detection, thumbnail caching, audio waveform extraction, lossless trimming,
-//! multi-track audio mixing, and Discord size-target exports.
+//! detection, thumbnail caching, multi-track audio waveform extraction,
+//! lossless & vertical 9:16 trimming, multi-track audio mixing, and Discord exports.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,7 +32,11 @@ pub struct TrimExportParams {
     pub start_sec: f64,
     pub end_sec: f64,
     pub preset: String,
+    pub aspect_ratio: String,
     pub game_volume_pct: u32,
+    pub game_muted: bool,
+    pub chat_volume_pct: u32,
+    pub chat_muted: bool,
     pub mic_volume_pct: u32,
     pub mic_muted: bool,
     pub encoder: String,
@@ -74,10 +78,7 @@ pub fn resolve_binary(name: &str) -> PathBuf {
             ];
 
             #[cfg(not(target_os = "windows"))]
-            let candidates = [
-                exe_dir.join("binaries").join(name),
-                exe_dir.join(name),
-            ];
+            let candidates = [exe_dir.join("binaries").join(name), exe_dir.join(name)];
 
             for candidate in candidates {
                 if candidate.is_file() {
@@ -118,6 +119,57 @@ pub fn ffprobe_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Parses FFmpeg DirectShow device list output and returns all `(audio)` capture device names.
+pub fn parse_dshow_audio_devices(stderr_text: &str) -> Vec<String> {
+    let mut devices = Vec::new();
+    for line in stderr_text.lines() {
+        if !line.contains("(audio)") {
+            continue;
+        }
+        if let (Some(first_quote), Some(last_quote)) = (line.find('"'), line.rfind('"')) {
+            if last_quote > first_quote {
+                let name = line[first_quote + 1..last_quote].trim().to_string();
+                if !name.is_empty() && !devices.iter().any(|d| d == &name) {
+                    devices.push(name);
+                }
+            }
+        }
+    }
+    devices
+}
+
+/// Enumerates DirectShow audio capture devices (microphones / virtual inputs) via FFmpeg.
+pub fn list_dshow_audio_devices() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        if !is_available() {
+            return Vec::new();
+        }
+        let Ok(output) = new_command("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-list_devices",
+                "true",
+                "-f",
+                "dshow",
+                "-i",
+                "dummy",
+            ])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        parse_dshow_audio_devices(&stderr_text)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
 }
 
 const ENCODER_CANDIDATES: &[(&str, &str)] = &[
@@ -161,30 +213,42 @@ pub fn detect_hardware_encoders() -> Vec<String> {
 pub fn map_encoder_label_to_codec(label: &str, available: &[String]) -> &'static str {
     let normalized = label.to_ascii_lowercase();
 
-    let preferred: &[(&str, &str)] = if normalized.contains("nvenc") && normalized.contains("av1")
-    {
+    let preferred: &[(&str, &str)] = if normalized.contains("nvenc") && normalized.contains("av1") {
         &[
             ("av1_nvenc", "NVENC AV1"),
             ("hevc_nvenc", "NVENC HEVC"),
             ("h264_nvenc", "NVENC H.264"),
         ]
-    } else if normalized.contains("nvenc") && (normalized.contains("hevc") || normalized.contains("265")) {
+    } else if normalized.contains("nvenc")
+        && (normalized.contains("hevc") || normalized.contains("265"))
+    {
         &[("hevc_nvenc", "NVENC HEVC"), ("h264_nvenc", "NVENC H.264")]
     } else if normalized.contains("nvenc") {
         &[("h264_nvenc", "NVENC H.264"), ("hevc_nvenc", "NVENC HEVC")]
     } else if normalized.contains("amf") && normalized.contains("av1") {
         &[("av1_amf", "AMD AMF AV1"), ("h264_amf", "AMD AMF")]
-    } else if normalized.contains("amf") && (normalized.contains("hevc") || normalized.contains("265")) {
+    } else if normalized.contains("amf")
+        && (normalized.contains("hevc") || normalized.contains("265"))
+    {
         &[("hevc_amf", "AMD AMF HEVC"), ("h264_amf", "AMD AMF")]
     } else if normalized.contains("amf") {
         &[("h264_amf", "AMD AMF"), ("hevc_amf", "AMD AMF HEVC")]
     } else if normalized.contains("quicksync") || normalized.contains("qsv") {
         if normalized.contains("av1") {
-            &[("av1_qsv", "Intel QuickSync AV1"), ("h264_qsv", "Intel QuickSync")]
+            &[
+                ("av1_qsv", "Intel QuickSync AV1"),
+                ("h264_qsv", "Intel QuickSync"),
+            ]
         } else if normalized.contains("hevc") || normalized.contains("265") {
-            &[("hevc_qsv", "Intel QuickSync HEVC"), ("h264_qsv", "Intel QuickSync")]
+            &[
+                ("hevc_qsv", "Intel QuickSync HEVC"),
+                ("h264_qsv", "Intel QuickSync"),
+            ]
         } else {
-            &[("h264_qsv", "Intel QuickSync"), ("hevc_qsv", "Intel QuickSync HEVC")]
+            &[
+                ("h264_qsv", "Intel QuickSync"),
+                ("hevc_qsv", "Intel QuickSync HEVC"),
+            ]
         }
     } else {
         &[]
@@ -408,40 +472,138 @@ pub fn generate_thumbnail(
     ))
 }
 
-/// Extracts normalized audio peak bars (`0..=100`) from `video_path`.
-/// Returns an empty vector if the file has no audio stream.
-pub fn extract_waveform(video_path: &Path, bars: usize) -> Result<Vec<u8>, String> {
+/// Captures a fast 320px-wide JPEG snapshot of a monitor region for settings preview.
+pub fn capture_monitor_preview(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    output_path: &Path,
+) -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if width == 0 || height == 0 {
+            return Err("Invalid monitor dimensions".to_string());
+        }
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create monitor preview dir: {e}"))?;
+        }
+        let size_arg = format!("{width}x{height}");
+        let status = new_command("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "gdigrab",
+                "-offset_x",
+                &x.to_string(),
+                "-offset_y",
+                &y.to_string(),
+                "-video_size",
+                &size_arg,
+                "-i",
+                "desktop",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=320:-2",
+                "-q:v",
+                "5",
+            ])
+            .arg(output_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed to capture monitor preview: {e}"))?;
+
+        if status.success() && output_path.is_file() {
+            Ok(output_path.to_path_buf())
+        } else {
+            Err("Monitor preview capture failed".to_string())
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y, width, height, output_path);
+        Err("Monitor preview capture is only supported on Windows".to_string())
+    }
+}
+
+/// Captures a high-resolution PNG frame snapshot from `video_path` at `timestamp_sec`.
+pub fn capture_frame_snapshot(
+    video_path: &Path,
+    timestamp_sec: f64,
+    output_dir: &Path,
+) -> Result<String, String> {
     if !video_path.is_file() {
         return Err(format!("Video file not found: '{}'", video_path.display()));
     }
-
-    let bar_count = bars.clamp(8, 120);
-    let output = new_command("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(video_path)
-        .args(["-ac", "1", "-ar", "2000", "-f", "s16le", "-vn", "-"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to run ffmpeg waveform extraction: {e}"))?;
-
-    if output.stdout.len() < 2 {
-        return Ok(Vec::new());
+    if !is_available() {
+        return Err("FFmpeg is not available".to_string());
     }
 
-    let samples: Vec<i16> = output
-        .stdout
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+    let snapshots_dir = output_dir.join("snapshots");
+    fs::create_dir_all(&snapshots_dir)
+        .map_err(|e| format!("Failed to create snapshots directory: {e}"))?;
+
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    let epoch = current_epoch_secs();
+
+    let mut out_path = snapshots_dir.join(format!("{stem}_frame_{epoch}.png"));
+    let mut suffix = 1u32;
+    while out_path.exists() {
+        out_path = snapshots_dir.join(format!("{stem}_frame_{epoch}_{suffix}.png"));
+        suffix += 1;
+    }
+
+    let ts = format!("{:.3}", timestamp_sec.max(0.0));
+    let output = new_command("ffmpeg")
+        .args(["-v", "error", "-y", "-ss", &ts, "-i"])
+        .arg(video_path)
+        .args(["-frames:v", "1"])
+        .arg(&out_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to capture frame snapshot: {e}"))?;
+
+    if output.status.success() && out_path.is_file() {
+        Ok(out_path.to_string_lossy().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr);
+        Err(format!("Snapshot failed: {}", err.trim()))
+    }
+}
+
+fn pcm_bytes_to_peaks(bytes: &[u8], bars: usize) -> Vec<u8> {
+    if bytes.len() < 2 {
+        return Vec::new();
+    }
+
+    let bar_count = bars.clamp(8, 120);
+    let samples: Vec<i16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| i16::from_le_bytes(pair))
         .collect();
 
     if samples.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
     let mut raw_peaks = Vec::with_capacity(bar_count);
     for idx in 0..bar_count {
         let start = idx * samples.len() / bar_count;
-        let end = ((idx + 1) * samples.len() / bar_count).max(start + 1).min(samples.len());
+        let end = ((idx + 1) * samples.len() / bar_count)
+            .max(start + 1)
+            .min(samples.len());
         let peak = samples[start..end]
             .iter()
             .map(|s| s.unsigned_abs())
@@ -452,18 +614,74 @@ pub fn extract_waveform(video_path: &Path, bars: usize) -> Result<Vec<u8>, Strin
 
     let global_max = raw_peaks.iter().copied().max().unwrap_or(0);
     if global_max == 0 {
-        return Ok(vec![0; bar_count]);
+        return vec![0; bar_count];
     }
 
-    let normalized = raw_peaks
+    raw_peaks
         .into_iter()
         .map(|peak| {
             let scaled = (f64::from(peak) / f64::from(global_max)) * 100.0;
             scaled.round().clamp(0.0, 100.0) as u8
         })
-        .collect();
+        .collect()
+}
 
-    Ok(normalized)
+/// Extracts normalized audio peak bars (`0..=100`) from the combined audio of `video_path`.
+pub fn extract_waveform(video_path: &Path, bars: usize) -> Result<Vec<u8>, String> {
+    if !video_path.is_file() {
+        return Err(format!("Video file not found: '{}'", video_path.display()));
+    }
+
+    let output = new_command("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(video_path)
+        .args(["-ac", "1", "-ar", "2000", "-f", "s16le", "-vn", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to run ffmpeg waveform extraction: {e}"))?;
+
+    Ok(pcm_bytes_to_peaks(&output.stdout, bars))
+}
+
+/// Extracts normalized audio peak bars (`0..=100`) separately for each audio stream (`0..min(track_count, 3)`).
+pub fn extract_track_waveforms(
+    video_path: &Path,
+    track_count: usize,
+    bars: usize,
+) -> Result<Vec<Vec<u8>>, String> {
+    if !video_path.is_file() {
+        return Err(format!("Video file not found: '{}'", video_path.display()));
+    }
+
+    let count = if track_count > 0 {
+        track_count.min(3)
+    } else {
+        probe_video(video_path)
+            .map(|p| p.audio_tracks.min(3))
+            .unwrap_or(0)
+    };
+
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut tracks = Vec::with_capacity(count);
+    for idx in 0..count {
+        let map_spec = format!("0:a:{idx}");
+        let output = new_command("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(video_path)
+            .args([
+                "-map", &map_spec, "-ac", "1", "-ar", "2000", "-f", "s16le", "-vn", "-",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to extract waveform for stream {idx}: {e}"))?;
+
+        tracks.push(pcm_bytes_to_peaks(&output.stdout, bars));
+    }
+
+    Ok(tracks)
 }
 
 /// Calculates target video bitrate in kbps for a desired output file size in MiB,
@@ -487,27 +705,59 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn build_audio_filter(
+fn gain_factor(volume_pct: u32, muted: bool) -> f64 {
+    if muted {
+        0.0
+    } else {
+        (f64::from(volume_pct.min(200)) / 100.0).max(0.0)
+    }
+}
+
+/// Builds FFmpeg video filter string for `9:16` vertical cropping and optional 720p downscale.
+pub fn build_video_filter(aspect_ratio: &str, max_height_720: bool) -> Option<String> {
+    let vertical = aspect_ratio.trim() == "9:16";
+    match (vertical, max_height_720) {
+        (true, true) => Some("crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=-2:min(ih\\,720)".to_string()),
+        (true, false) => Some("crop=ih*9/16:ih:(iw-ih*9/16)/2:0".to_string()),
+        (false, true) => Some("scale=-2:min(ih\\,720)".to_string()),
+        (false, false) => None,
+    }
+}
+
+/// Builds FFmpeg audio filter arguments for 1, 2, or 3+ audio tracks (`Audiogerät`, `Chatgerät`, `Mikrofon`).
+pub fn build_audio_filter(
     audio_tracks: usize,
     game_volume_pct: u32,
+    game_muted: bool,
+    chat_volume_pct: u32,
+    chat_muted: bool,
     mic_volume_pct: u32,
     mic_muted: bool,
 ) -> Option<(Vec<String>, bool)> {
-    let game_gain = (f64::from(game_volume_pct.min(200)) / 100.0).max(0.0);
-    let mic_gain = if mic_muted {
-        0.0
-    } else {
-        (f64::from(mic_volume_pct.min(200)) / 100.0).max(0.0)
-    };
+    let game_gain = gain_factor(game_volume_pct, game_muted);
+    let chat_gain = gain_factor(chat_volume_pct, chat_muted);
+    let mic_gain = gain_factor(mic_volume_pct, mic_muted);
 
-    if audio_tracks >= 2 {
+    if audio_tracks >= 3 {
         let filter = format!(
-            "[0:a:0]volume={game_gain:.2}[g];[0:a:1]volume={mic_gain:.2}[m];[g][m]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+            "[0:a:0]volume={game_gain:.2}[a0];[0:a:1]volume={chat_gain:.2}[a1];[0:a:2]volume={mic_gain:.2}[a2];[a0][a1][a2]amix=inputs=3:duration=first:dropout_transition=0[aout]"
         );
         return Some((vec!["-filter_complex".to_string(), filter], true));
     }
 
-    if audio_tracks == 1 && game_volume_pct != 100 {
+    if audio_tracks == 2 {
+        let second_gain = if mic_muted || mic_volume_pct != 100 {
+            mic_gain
+        } else {
+            chat_gain
+        };
+        let filter = format!(
+            "[0:a:0]volume={game_gain:.2}[a0];[0:a:1]volume={second_gain:.2}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+        );
+        return Some((vec!["-filter_complex".to_string(), filter], true));
+    }
+
+    if audio_tracks == 1 && (game_muted || game_volume_pct != 100) {
         return Some((
             vec!["-af".to_string(), format!("volume={game_gain:.2}")],
             false,
@@ -517,7 +767,8 @@ fn build_audio_filter(
     None
 }
 
-/// Trims and exports a clip using either lossless stream copy or a Discord target size preset.
+/// Trims and exports a clip using lossless stream copy (when no crop/audio mix is needed)
+/// or re-encoding with vertical `9:16` crop and/or Discord target size compression.
 pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String> {
     if !params.input_path.is_file() {
         return Err(format!(
@@ -550,11 +801,20 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         _ => "lossless",
     };
 
+    let ratio_suffix = if params.aspect_ratio == "9:16" {
+        "_9x16"
+    } else {
+        ""
+    };
+
     let epoch = current_epoch_secs();
-    let mut output_path = exports_dir.join(format!("{stem}_{preset_slug}_{epoch}.mp4"));
+    let mut output_path =
+        exports_dir.join(format!("{stem}_{preset_slug}{ratio_suffix}_{epoch}.mp4"));
     let mut suffix = 1u32;
     while output_path.exists() {
-        output_path = exports_dir.join(format!("{stem}_{preset_slug}_{epoch}_{suffix}.mp4"));
+        output_path = exports_dir.join(format!(
+            "{stem}_{preset_slug}{ratio_suffix}_{epoch}_{suffix}.mp4"
+        ));
         suffix += 1;
     }
 
@@ -564,18 +824,36 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
 
     let probe = probe_video(&params.input_path).ok();
     let audio_tracks = probe.as_ref().map(|p| p.audio_tracks).unwrap_or(1);
-    let audio_needs_processing =
-        params.game_volume_pct != 100 || params.mic_volume_pct != 100 || params.mic_muted;
+    let needs_vertical_crop = params.aspect_ratio.trim() == "9:16";
+    let audio_needs_processing = params.game_volume_pct != 100
+        || params.game_muted
+        || params.chat_volume_pct != 100
+        || params.chat_muted
+        || params.mic_volume_pct != 100
+        || params.mic_muted
+        || audio_tracks >= 2;
 
-    if preset_slug == "lossless" {
+    if preset_slug == "lossless" && !needs_vertical_crop {
         let mut cmd = new_command("ffmpeg");
-        cmd.args(["-v", "error", "-y", "-ss", &start_str, "-t", &duration_str, "-i"])
-            .arg(&params.input_path);
+        cmd.args([
+            "-v",
+            "error",
+            "-y",
+            "-ss",
+            &start_str,
+            "-t",
+            &duration_str,
+            "-i",
+        ])
+        .arg(&params.input_path);
 
-        if audio_needs_processing {
+        if audio_needs_processing && audio_tracks > 0 {
             if let Some((audio_args, is_complex)) = build_audio_filter(
                 audio_tracks,
                 params.game_volume_pct,
+                params.game_muted,
+                params.chat_volume_pct,
+                params.chat_muted,
                 params.mic_volume_pct,
                 params.mic_muted,
             ) {
@@ -603,59 +881,92 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
             return Err(format!("FFmpeg lossless export failed: {}", err_msg.trim()));
         }
     } else {
-        let target_mb = if preset_slug == "discord10mb" {
-            10.0
+        let target_bitrate_kbps = if preset_slug == "discord10mb" {
+            Some(calculate_target_video_bitrate_kbps(
+                10.0,
+                clip_duration,
+                128,
+            ))
+        } else if preset_slug == "discord25mb" {
+            Some(calculate_target_video_bitrate_kbps(
+                25.0,
+                clip_duration,
+                128,
+            ))
         } else {
-            25.0
+            None
         };
-        let audio_kbps: u32 = 128;
-        let video_kbps =
-            calculate_target_video_bitrate_kbps(target_mb, clip_duration, audio_kbps);
+
+        let downscale_720 = target_bitrate_kbps.is_some_and(|kbps| kbps < 2500);
+        let video_filter = build_video_filter(&params.aspect_ratio, downscale_720);
+        let audio_kbps: u32 = if target_bitrate_kbps.is_some() {
+            128
+        } else {
+            192
+        };
 
         let available_encoders = detect_hardware_encoders();
         let preferred_codec = map_encoder_label_to_codec(&params.encoder, &available_encoders);
 
         let run_transcode = |codec: &str| -> Result<(), String> {
             let mut cmd = new_command("ffmpeg");
-            cmd.args(["-v", "error", "-y", "-ss", &start_str, "-t", &duration_str, "-i"])
-                .arg(&params.input_path);
+            cmd.args([
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                &start_str,
+                "-t",
+                &duration_str,
+                "-i",
+            ])
+            .arg(&params.input_path);
 
             let mut used_complex_audio = false;
-            if let Some((audio_args, is_complex)) = build_audio_filter(
-                audio_tracks,
-                params.game_volume_pct,
-                params.mic_volume_pct,
-                params.mic_muted,
-            ) {
-                cmd.args(audio_args);
-                used_complex_audio = is_complex;
+            if audio_tracks > 0 {
+                if let Some((audio_args, is_complex)) = build_audio_filter(
+                    audio_tracks,
+                    params.game_volume_pct,
+                    params.game_muted,
+                    params.chat_volume_pct,
+                    params.chat_muted,
+                    params.mic_volume_pct,
+                    params.mic_muted,
+                ) {
+                    cmd.args(audio_args);
+                    used_complex_audio = is_complex;
+                }
             }
 
             if used_complex_audio {
                 cmd.args(["-map", "0:v:0", "-map", "[aout]"]);
             }
 
-            if video_kbps < 2500 {
-                cmd.args(["-vf", "scale=-2:min(ih\\,720)"]);
+            if let Some(vf) = &video_filter {
+                cmd.args(["-vf", vf]);
             }
 
-            let bitrate_str = format!("{video_kbps}k");
-            let maxrate_str = format!("{}k", (video_kbps * 115) / 100);
-            let bufsize_str = format!("{}k", video_kbps * 2);
+            cmd.args(["-c:v", codec]);
 
-            cmd.args([
-                "-c:v",
-                codec,
-                "-b:v",
-                &bitrate_str,
-                "-maxrate",
-                &maxrate_str,
-                "-bufsize",
-                &bufsize_str,
-            ]);
-
-            if codec == "libx264" {
-                cmd.args(["-preset", "veryfast", "-pix_fmt", "yuv420p"]);
+            if let Some(video_kbps) = target_bitrate_kbps {
+                let bitrate_str = format!("{video_kbps}k");
+                let maxrate_str = format!("{}k", (video_kbps * 115) / 100);
+                let bufsize_str = format!("{}k", video_kbps * 2);
+                cmd.args([
+                    "-b:v",
+                    &bitrate_str,
+                    "-maxrate",
+                    &maxrate_str,
+                    "-bufsize",
+                    &bufsize_str,
+                ]);
+                if codec == "libx264" {
+                    cmd.args(["-preset", "veryfast", "-pix_fmt", "yuv420p"]);
+                }
+            } else if codec == "libx264" {
+                cmd.args(["-crf", "18", "-preset", "fast", "-pix_fmt", "yuv420p"]);
+            } else {
+                cmd.args(["-b:v", "18M", "-pix_fmt", "yuv420p"]);
             }
 
             if audio_tracks > 0 {
@@ -728,6 +1039,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_dshow_audio_device_names() {
+        let sample = r#"
+[in#0 @ 000001] "EMEET SmartCam C950 4K" (video)
+[in#0 @ 000001] "Mikrofon (HyperX QuadCast 2 S)" (audio)
+[in#0 @ 000001]   Alternative name "@device_cm_123"
+[in#0 @ 000001] "CABLE Output (VB-Audio Virtual Cable)" (audio)
+"#;
+        let parsed = parse_dshow_audio_devices(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                "Mikrofon (HyperX QuadCast 2 S)".to_string(),
+                "CABLE Output (VB-Audio Virtual Cable)".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_vertical_and_scale_video_filters() {
+        assert_eq!(build_video_filter("original", false), None);
+        assert_eq!(
+            build_video_filter("9:16", false),
+            Some("crop=ih*9/16:ih:(iw-ih*9/16)/2:0".to_string())
+        );
+        assert_eq!(
+            build_video_filter("9:16", true),
+            Some("crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=-2:min(ih\\,720)".to_string())
+        );
+    }
+
+    #[test]
+    fn builds_multi_track_audio_filters() {
+        assert!(build_audio_filter(1, 100, false, 100, false, 100, false).is_none());
+
+        let single_muted = build_audio_filter(1, 100, true, 100, false, 100, false)
+            .expect("muted single track should return filter");
+        assert_eq!(single_muted.0, vec!["-af", "volume=0.00"]);
+        assert!(!single_muted.1);
+
+        let three_tracks = build_audio_filter(3, 80, false, 50, false, 100, true)
+            .expect("3-track mix should return filter_complex");
+        assert!(three_tracks.1);
+        assert!(three_tracks.0[1].contains("amix=inputs=3"));
+    }
+
+    #[test]
     fn calculates_discord_target_bitrate_within_bounds() {
         let kbps_10mb_30s = calculate_target_video_bitrate_kbps(10.0, 30.0, 128);
         assert!(kbps_10mb_30s > 2000 && kbps_10mb_30s < 3000);
@@ -743,7 +1100,10 @@ mod tests {
             "NVENC HEVC".to_string(),
             "Software (x264)".to_string(),
         ];
-        assert_eq!(map_encoder_label_to_codec("NVENC AV1", &available), "av1_nvenc");
+        assert_eq!(
+            map_encoder_label_to_codec("NVENC AV1", &available),
+            "av1_nvenc"
+        );
         assert_eq!(map_encoder_label_to_codec("AMD AMF", &available), "libx264");
         assert_eq!(
             map_encoder_label_to_codec("Intel QuickSync", &["Software (x264)".to_string()]),

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use crate::capture::{self, CaptureStatus, ReplayBufferManager};
+use crate::capture::{self, AudioDevicesSnapshot, CaptureStatus, MonitorInfo, ReplayBufferManager};
 use crate::ffmpeg::{self, ExportResult, TrimExportParams};
 use crate::settings::{self, ClipUserMetadata, ClipmaidSettings, MetadataStore};
 
@@ -46,6 +46,8 @@ pub struct StorageStats {
     pub max_bytes: u64,
     pub clip_count: usize,
     pub folder_exists: bool,
+    pub disk_total_bytes: u64,
+    pub disk_free_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +71,14 @@ pub struct ClipRecord {
     pub trim_start_sec: u32,
     pub trim_end_sec: u32,
     pub badges: Vec<String>,
+    pub description: String,
+    pub aspect_ratio: String,
+    pub game_volume_pct: u32,
+    pub chat_volume_pct: u32,
+    pub mic_volume_pct: u32,
+    pub game_muted: bool,
+    pub chat_muted: bool,
+    pub mic_muted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +89,14 @@ pub struct UpdateClipMetadataRequest {
     pub is_favorite: Option<bool>,
     pub trim_start_sec: Option<u32>,
     pub trim_end_sec: Option<u32>,
+    pub description: Option<String>,
+    pub aspect_ratio: Option<String>,
+    pub game_volume_pct: Option<u32>,
+    pub chat_volume_pct: Option<u32>,
+    pub mic_volume_pct: Option<u32>,
+    pub game_muted: Option<bool>,
+    pub chat_muted: Option<bool>,
+    pub mic_muted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,7 +105,15 @@ pub struct TrimExportRequest {
     pub start_sec: f64,
     pub end_sec: f64,
     pub preset: String,
+    #[serde(default)]
+    pub aspect_ratio: String,
     pub game_volume_pct: u32,
+    #[serde(default)]
+    pub game_muted: bool,
+    #[serde(default)]
+    pub chat_volume_pct: u32,
+    #[serde(default)]
+    pub chat_muted: bool,
     pub mic_volume_pct: u32,
     pub mic_muted: bool,
 }
@@ -101,7 +127,12 @@ pub struct CleanupResult {
 fn is_supported_video_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "webm" | "mov"))
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mkv" | "webm" | "mov"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -239,9 +270,7 @@ fn build_clip_record(
         .filter(|&end| end > trim_start_sec && (duration_sec == 0 || end <= duration_sec))
         .unwrap_or(duration_sec);
 
-    let mut badges = user_meta
-        .map(|m| m.badges.clone())
-        .unwrap_or_default();
+    let mut badges = user_meta.map(|m| m.badges.clone()).unwrap_or_default();
     if badges.is_empty() {
         badges.push(if is_export {
             "Export".to_string()
@@ -258,15 +287,13 @@ fn build_clip_record(
         title: user_meta
             .and_then(|m| m.title.clone())
             .unwrap_or(default_title),
-        game: user_meta
-            .and_then(|m| m.game.clone())
-            .unwrap_or_else(|| {
-                if is_export {
-                    "Exportierter Clip".to_string()
-                } else {
-                    "Lokaler Clip".to_string()
-                }
-            }),
+        game: user_meta.and_then(|m| m.game.clone()).unwrap_or_else(|| {
+            if is_export {
+                "Exportierter Clip".to_string()
+            } else {
+                "Lokaler Clip".to_string()
+            }
+        }),
         category: user_meta
             .and_then(|m| m.category.clone())
             .unwrap_or_else(|| "gaming".to_string()),
@@ -282,6 +309,18 @@ fn build_clip_record(
         trim_start_sec,
         trim_end_sec,
         badges,
+        description: user_meta
+            .and_then(|m| m.description.clone())
+            .unwrap_or_default(),
+        aspect_ratio: user_meta
+            .and_then(|m| m.aspect_ratio.clone())
+            .unwrap_or_else(|| "original".to_string()),
+        game_volume_pct: user_meta.and_then(|m| m.game_volume_pct).unwrap_or(100),
+        chat_volume_pct: user_meta.and_then(|m| m.chat_volume_pct).unwrap_or(100),
+        mic_volume_pct: user_meta.and_then(|m| m.mic_volume_pct).unwrap_or(100),
+        game_muted: user_meta.map(|m| m.game_muted).unwrap_or(false),
+        chat_muted: user_meta.map(|m| m.chat_muted).unwrap_or(false),
+        mic_muted: user_meta.map(|m| m.mic_muted).unwrap_or(false),
     })
 }
 
@@ -325,11 +364,16 @@ pub fn save_settings(
     state: State<'_, AppState>,
 ) -> Result<ClipmaidSettings, String> {
     settings::save_settings(&new_settings)?;
-    let mut guard = state
-        .settings
-        .lock()
-        .map_err(|_| "Failed to acquire settings lock".to_string())?;
-    *guard = new_settings.clone();
+    {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "Failed to acquire settings lock".to_string())?;
+        *guard = new_settings.clone();
+    }
+    if let Ok(mut manager) = state.capture.lock() {
+        let _ = manager.apply_settings(&new_settings);
+    }
     Ok(new_settings)
 }
 
@@ -343,6 +387,7 @@ pub fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, Str
 
     let path = PathBuf::from(&current_settings.clips_folder);
     let max_bytes = (current_settings.max_storage_gb * 1_073_741_824.0) as u64;
+    let (disk_free_bytes, disk_total_bytes) = capture::get_disk_space(&path).unwrap_or((0, 0));
 
     if !path.exists() {
         return Ok(StorageStats {
@@ -351,6 +396,8 @@ pub fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, Str
             max_bytes,
             clip_count: 0,
             folder_exists: false,
+            disk_total_bytes,
+            disk_free_bytes,
         });
     }
 
@@ -371,7 +418,42 @@ pub fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, Str
         max_bytes,
         clip_count,
         folder_exists: true,
+        disk_total_bytes,
+        disk_free_bytes,
     })
+}
+
+#[tauri::command]
+pub async fn list_monitors(
+    include_previews: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Vec<MonitorInfo>, String> {
+    let folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+
+    let with_previews = include_previews.unwrap_or(false);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let preview_dir = if with_previews {
+            Some(PathBuf::from(&folder).join(".clipmaid_thumbs"))
+        } else {
+            None
+        };
+        capture::list_monitors(preview_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to list monitors: {e}"))
+}
+
+#[tauri::command]
+pub async fn list_audio_devices() -> Result<AudioDevicesSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(capture::list_audio_devices)
+        .await
+        .map_err(|e| format!("Failed to enumerate audio devices: {e}"))
 }
 
 #[tauri::command]
@@ -412,7 +494,7 @@ pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>, S
             })
             .collect();
 
-        records.sort_by(|a, b| b.modified_epoch_secs.cmp(&a.modified_epoch_secs));
+        records.sort_by_key(|a| std::cmp::Reverse(a.modified_epoch_secs));
         records
     })
     .await
@@ -474,11 +556,19 @@ pub fn update_clip_metadata(
 
     if let Some(title) = request.title {
         let trimmed = title.trim().to_string();
-        entry.title = if trimmed.is_empty() { None } else { Some(trimmed) };
+        entry.title = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
     }
     if let Some(game) = request.game {
         let trimmed = game.trim().to_string();
-        entry.game = if trimmed.is_empty() { None } else { Some(trimmed) };
+        entry.game = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
     }
     if let Some(fav) = request.is_favorite {
         entry.is_favorite = fav;
@@ -488,6 +578,35 @@ pub fn update_clip_metadata(
     }
     if request.trim_end_sec.is_some() {
         entry.trim_end_sec = request.trim_end_sec;
+    }
+    if let Some(desc) = request.description {
+        let trimmed = desc.trim().to_string();
+        entry.description = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+    if let Some(ratio) = request.aspect_ratio {
+        entry.aspect_ratio = Some(ratio);
+    }
+    if request.game_volume_pct.is_some() {
+        entry.game_volume_pct = request.game_volume_pct;
+    }
+    if request.chat_volume_pct.is_some() {
+        entry.chat_volume_pct = request.chat_volume_pct;
+    }
+    if request.mic_volume_pct.is_some() {
+        entry.mic_volume_pct = request.mic_volume_pct;
+    }
+    if let Some(muted) = request.game_muted {
+        entry.game_muted = muted;
+    }
+    if let Some(muted) = request.chat_muted {
+        entry.chat_muted = muted;
+    }
+    if let Some(muted) = request.mic_muted {
+        entry.mic_muted = muted;
     }
 
     let updated = entry.clone();
@@ -580,10 +699,7 @@ pub async fn cleanup_old_clips(state: State<'_, AppState>) -> Result<CleanupResu
 }
 
 #[tauri::command]
-pub async fn get_clip_waveform(
-    file_path: String,
-    bars: Option<usize>,
-) -> Result<Vec<u8>, String> {
+pub async fn get_clip_waveform(file_path: String, bars: Option<usize>) -> Result<Vec<u8>, String> {
     let target = PathBuf::from(&file_path);
     let bar_count = bars.unwrap_or(32);
 
@@ -595,6 +711,46 @@ pub async fn get_clip_waveform(
     })
     .await
     .map_err(|e| format!("Waveform extraction task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_clip_track_waveforms(
+    file_path: String,
+    track_count: Option<usize>,
+    bars: Option<usize>,
+) -> Result<Vec<Vec<u8>>, String> {
+    let target = PathBuf::from(&file_path);
+    let count = track_count.unwrap_or(0);
+    let bar_count = bars.unwrap_or(64);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ffmpeg::is_available() {
+            return Ok(Vec::new());
+        }
+        ffmpeg::extract_track_waveforms(&target, count, bar_count)
+    })
+    .await
+    .map_err(|e| format!("Track waveform extraction failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn capture_frame_snapshot(
+    file_path: String,
+    timestamp_sec: f64,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let output_dir = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        ffmpeg::capture_frame_snapshot(Path::new(&file_path), timestamp_sec, Path::new(&output_dir))
+    })
+    .await
+    .map_err(|e| format!("Snapshot task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -614,7 +770,19 @@ pub async fn trim_and_export_clip(
         start_sec: request.start_sec,
         end_sec: request.end_sec,
         preset: request.preset,
+        aspect_ratio: if request.aspect_ratio.is_empty() {
+            "original".to_string()
+        } else {
+            request.aspect_ratio
+        },
         game_volume_pct: request.game_volume_pct,
+        game_muted: request.game_muted,
+        chat_volume_pct: if request.chat_volume_pct == 0 && !request.chat_muted {
+            100
+        } else {
+            request.chat_volume_pct
+        },
+        chat_muted: request.chat_muted,
         mic_volume_pct: request.mic_volume_pct,
         mic_muted: request.mic_muted,
         encoder: current_settings.encoder,
@@ -659,6 +827,32 @@ pub async fn stop_replay_buffer(state: State<'_, AppState>) -> Result<CaptureSta
 }
 
 #[tauri::command]
+pub async fn set_desktop_capture_mode(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<CaptureStatus, String> {
+    let updated_settings = {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "Failed to acquire settings lock".to_string())?;
+        guard.desktop_capture_enabled = enabled;
+        guard.clone()
+    };
+    settings::save_settings(&updated_settings)?;
+
+    let capture_arc = Arc::clone(&state.capture);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut manager = capture_arc
+            .lock()
+            .map_err(|_| "Failed to acquire capture lock".to_string())?;
+        manager.set_desktop_capture(enabled, &updated_settings)
+    })
+    .await
+    .map_err(|e| format!("Failed to update desktop capture mode: {e}"))?
+}
+
+#[tauri::command]
 pub async fn save_replay_clip(
     duration_sec: Option<u32>,
     state: State<'_, AppState>,
@@ -675,11 +869,17 @@ pub async fn save_replay_clip(
 
     tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
-        let saved_path = {
+        let (saved_path, active_game, is_desktop) = {
             let mut manager = capture_arc
                 .lock()
                 .map_err(|_| "Failed to acquire capture lock".to_string())?;
-            manager.save_clip(&clips_dir, clip_duration)?
+            let status_before = manager.status();
+            let path = manager.save_clip(&clips_dir, clip_duration)?;
+            (
+                path,
+                status_before.active_game,
+                status_before.capture_mode == "desktop",
+            )
         };
 
         let key = settings::normalize_metadata_key(&saved_path);
@@ -695,16 +895,29 @@ pub async fn save_replay_clip(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "F8".to_string());
 
+            let game_label = active_game.unwrap_or_else(|| {
+                if is_desktop {
+                    "Desktop Screen".to_string()
+                } else {
+                    "Vollbildanwendung".to_string()
+                }
+            });
+
             meta_guard.insert(
                 key,
                 ClipUserMetadata {
                     title: None,
-                    game: Some("Screen Capture".to_string()),
-                    category: Some("desktop".to_string()),
+                    game: Some(game_label),
+                    category: Some(if is_desktop {
+                        "desktop".to_string()
+                    } else {
+                        "gaming".to_string()
+                    }),
                     is_favorite: false,
                     trim_start_sec: None,
                     trim_end_sec: None,
                     badges: vec![hotkey_badge],
+                    ..Default::default()
                 },
             );
             settings::save_metadata(&meta_guard)?;

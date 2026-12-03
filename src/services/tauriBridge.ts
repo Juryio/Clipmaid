@@ -1,12 +1,15 @@
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { DEFAULT_SETTINGS } from "../utils/format";
 import type {
   AppInfo,
+  AudioDevicesSnapshot,
   CaptureStatus,
   CleanupResult,
   ClipmaidSettings,
   ClipRecord,
   ExportResult,
+  MonitorInfo,
   StorageStats,
   TrimExportRequest,
   UpdateClipMetadataRequest,
@@ -26,6 +29,32 @@ export function toAssetUrl(path?: string | null): string | undefined {
   if (!path) return undefined;
   if (!isTauri()) return undefined;
   return convertFileSrc(path);
+}
+
+export async function minimizeAppWindow(): Promise<void> {
+  if (!isTauri()) return;
+  await getCurrentWindow().minimize();
+}
+
+export async function toggleMaximizeAppWindow(): Promise<boolean> {
+  if (!isTauri()) return false;
+  const win = getCurrentWindow();
+  await win.toggleMaximize();
+  return await win.isMaximized();
+}
+
+export async function closeAppWindow(): Promise<void> {
+  if (!isTauri()) return;
+  await getCurrentWindow().close();
+}
+
+export async function isAppWindowMaximized(): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    return await getCurrentWindow().isMaximized();
+  } catch {
+    return false;
+  }
 }
 
 export async function fetchAppInfo(): Promise<AppInfo> {
@@ -61,6 +90,28 @@ export async function fetchStorageStats(): Promise<StorageStats | null> {
     return await invoke<StorageStats>("get_storage_stats");
   } catch {
     return null;
+  }
+}
+
+export async function fetchMonitors(
+  includePreviews = false,
+): Promise<MonitorInfo[]> {
+  if (!isTauri()) return [];
+  try {
+    return await invoke<MonitorInfo[]>("list_monitors", { includePreviews });
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchAudioDevices(): Promise<AudioDevicesSnapshot> {
+  if (!isTauri()) {
+    return { playback_devices: [], capture_devices: [] };
+  }
+  try {
+    return await invoke<AudioDevicesSnapshot>("list_audio_devices");
+  } catch {
+    return { playback_devices: [], capture_devices: [] };
   }
 }
 
@@ -104,6 +155,38 @@ export async function fetchClipWaveform(
   }
 }
 
+export async function fetchClipTrackWaveforms(
+  filePath?: string,
+  trackCount = 0,
+  bars = 64,
+): Promise<number[][]> {
+  if (!filePath || !isTauri()) return [];
+  try {
+    return await invoke<number[][]>("get_clip_track_waveforms", {
+      filePath,
+      trackCount,
+      bars,
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function captureFrameSnapshot(
+  filePath: string,
+  timestampSec: number,
+): Promise<string> {
+  if (!isTauri()) {
+    throw new Error(
+      "Snapshot-Export ist nur in der installierten Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<string>("capture_frame_snapshot", {
+    filePath,
+    timestampSec,
+  });
+}
+
 export async function trimAndExportClip(
   request: TrimExportRequest,
 ): Promise<ExportResult> {
@@ -127,16 +210,39 @@ export async function startReplayBuffer(): Promise<CaptureStatus> {
 export async function stopReplayBuffer(): Promise<CaptureStatus> {
   if (!isTauri()) {
     return {
+      is_armed: false,
       is_recording: false,
+      capture_mode: "idle",
       started_at_epoch_secs: null,
       session_clips_count: 0,
       last_clip_epoch_secs: null,
       active_encoder: "",
       buffer_segments: 0,
       active_game: null,
+      active_monitor: null,
     };
   }
   return await invoke<CaptureStatus>("stop_replay_buffer");
+}
+
+export async function setDesktopCaptureMode(
+  enabled: boolean,
+): Promise<CaptureStatus> {
+  if (!isTauri()) {
+    return {
+      is_armed: false,
+      is_recording: false,
+      capture_mode: "idle",
+      started_at_epoch_secs: null,
+      session_clips_count: 0,
+      last_clip_epoch_secs: null,
+      active_encoder: "",
+      buffer_segments: 0,
+      active_game: null,
+      active_monitor: null,
+    };
+  }
+  return await invoke<CaptureStatus>("set_desktop_capture_mode", { enabled });
 }
 
 export async function saveReplayClip(
