@@ -1,15 +1,12 @@
-//! Capture pipeline abstraction and rolling MPEG-TS replay buffer manager.
-//!
-//! On Windows, Clipmaid supports Windows Graphics Capture / DXGI desktop
-//! capture backed by an FFmpeg rolling segment ring buffer (`2s` segments)
-//! so instant replay clips can be flushed cleanly with zero-reencode stream copy.
+//! Capture pipeline abstraction, monitor/audio device enumeration,
+//! fullscreen foreground application detection, and rolling MPEG-TS replay buffer.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -17,24 +14,80 @@ use crate::ffmpeg;
 use crate::settings::ClipmaidSettings;
 
 #[derive(Debug, Clone, Serialize, Default)]
+pub struct MonitorInfo {
+    pub id: String,
+    pub name: String,
+    pub index: usize,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+    pub preview_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AudioDevicesSnapshot {
+    pub playback_devices: Vec<AudioDeviceInfo>,
+    pub capture_devices: Vec<AudioDeviceInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FullscreenAppInfo {
+    pub title: String,
+    pub process_name: String,
+    pub monitor_x: i32,
+    pub monitor_y: i32,
+    pub monitor_width: u32,
+    pub monitor_height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct CaptureStatus {
+    pub is_armed: bool,
     pub is_recording: bool,
+    pub capture_mode: String,
     pub started_at_epoch_secs: Option<u64>,
     pub session_clips_count: u32,
     pub last_clip_epoch_secs: Option<u64>,
     pub active_encoder: String,
     pub buffer_segments: usize,
     pub active_game: Option<String>,
+    pub active_monitor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptureRegion {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    label: String,
 }
 
 pub struct ReplayBufferManager {
     child: Option<Child>,
     buffer_dir: Option<PathBuf>,
+    is_armed: bool,
+    desktop_capture_enabled: bool,
     started_at_epoch_secs: Option<u64>,
     session_clips_count: u32,
     last_clip_epoch_secs: Option<u64>,
     active_encoder: String,
+    active_game: Option<String>,
+    active_region: Option<CaptureRegion>,
+    last_settings: Option<ClipmaidSettings>,
+    fullscreen_lost_since: Option<Instant>,
     segment_seconds: u32,
+    session_seq: u64,
 }
 
 impl Default for ReplayBufferManager {
@@ -54,19 +107,22 @@ impl ReplayBufferManager {
         Self {
             child: None,
             buffer_dir: None,
+            is_armed: false,
+            desktop_capture_enabled: false,
             started_at_epoch_secs: None,
             session_clips_count: 0,
             last_clip_epoch_secs: None,
             active_encoder: String::new(),
+            active_game: None,
+            active_region: None,
+            last_settings: None,
+            fullscreen_lost_since: None,
             segment_seconds: 2,
+            session_seq: 0,
         }
     }
 
     pub fn start(&mut self, settings: &ClipmaidSettings) -> Result<CaptureStatus, String> {
-        if self.is_child_alive() {
-            return Ok(self.status());
-        }
-
         if !ffmpeg::is_available() {
             return Err(
                 "FFmpeg wurde nicht gefunden. Bitte installiere FFmpeg oder lege ffmpeg.exe in binaries/ ab."
@@ -74,51 +130,107 @@ impl ReplayBufferManager {
             );
         }
 
-        let clips_dir = PathBuf::from(&settings.clips_folder);
-        fs::create_dir_all(&clips_dir).map_err(|e| {
-            format!(
-                "Clipping-Ordner '{}' konnte nicht erstellt werden: {e}",
-                clips_dir.display()
-            )
-        })?;
-
-        let buffer_dir = clips_dir.join(".clipmaid_buffer");
-        if buffer_dir.exists() {
-            clear_ts_segments(&buffer_dir);
-        } else {
-            fs::create_dir_all(&buffer_dir)
-                .map_err(|e| format!("Buffer-Ordner konnte nicht erstellt werden: {e}"))?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = settings;
+            Err("Screen capture replay buffer is only supported on Windows".to_string())
         }
 
         #[cfg(target_os = "windows")]
         {
-            let seg_secs = self.segment_seconds.max(1);
-            let segment_wrap = (settings.replay_buffer_seconds / seg_secs).max(5) + 3;
-            let (child, codec_used) =
-                spawn_windows_replay_process(&buffer_dir, settings, seg_secs, segment_wrap)?;
-            self.child = Some(child);
-            self.buffer_dir = Some(buffer_dir);
-            self.started_at_epoch_secs = Some(now_epoch_secs());
-            self.active_encoder = codec_used;
-            Ok(self.status())
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = fs::remove_dir_all(&buffer_dir);
-            Err("Screen capture replay buffer is only supported on Windows".to_string())
+            self.is_armed = true;
+            self.desktop_capture_enabled = settings.desktop_capture_enabled;
+            self.last_settings = Some(settings.clone());
+            self.fullscreen_lost_since = None;
+            self.sync_capture_state()?;
+            Ok(self.build_status_snapshot())
         }
     }
 
     pub fn stop(&mut self) -> CaptureStatus {
+        self.is_armed = false;
+        self.fullscreen_lost_since = None;
         self.cleanup_process_and_buffer();
         self.started_at_epoch_secs = None;
         self.active_encoder.clear();
-        self.status()
+        self.active_game = None;
+        self.active_region = None;
+        self.build_status_snapshot()
+    }
+
+    pub fn set_desktop_capture(
+        &mut self,
+        enabled: bool,
+        settings: &ClipmaidSettings,
+    ) -> Result<CaptureStatus, String> {
+        let mode_changed = self.desktop_capture_enabled != enabled;
+        self.desktop_capture_enabled = enabled;
+        self.last_settings = Some(settings.clone());
+        self.fullscreen_lost_since = None;
+
+        if self.is_armed && mode_changed {
+            self.cleanup_process_and_buffer();
+            self.started_at_epoch_secs = None;
+            self.active_encoder.clear();
+            self.active_game = None;
+            self.active_region = None;
+        }
+
+        if self.is_armed {
+            #[cfg(target_os = "windows")]
+            self.sync_capture_state()?;
+        }
+
+        Ok(self.build_status_snapshot())
+    }
+
+    pub fn apply_settings(&mut self, settings: &ClipmaidSettings) -> Result<CaptureStatus, String> {
+        let needs_restart = self.last_settings.as_ref().is_some_and(|prev| {
+            prev.selected_monitor_id != settings.selected_monitor_id
+                || prev.fps != settings.fps
+                || prev.encoder != settings.encoder
+                || prev.capture_cursor != settings.capture_cursor
+                || prev.video_quality != settings.video_quality
+                || prev.record_microphone != settings.record_microphone
+                || prev.mic_audio_device != settings.mic_audio_device
+                || prev.replay_buffer_seconds != settings.replay_buffer_seconds
+                || prev.desktop_capture_enabled != settings.desktop_capture_enabled
+        });
+
+        self.desktop_capture_enabled = settings.desktop_capture_enabled;
+        self.last_settings = Some(settings.clone());
+
+        if self.is_armed && needs_restart {
+            self.cleanup_process_and_buffer();
+            self.started_at_epoch_secs = None;
+            self.active_encoder.clear();
+            self.active_game = None;
+            self.active_region = None;
+            #[cfg(target_os = "windows")]
+            self.sync_capture_state()?;
+        }
+
+        Ok(self.build_status_snapshot())
+    }
+
+    pub fn status(&mut self) -> CaptureStatus {
+        if self.is_armed {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = self.sync_capture_state();
+            }
+        }
+        self.build_status_snapshot()
     }
 
     pub fn save_clip(&mut self, clips_folder: &Path, duration_sec: u32) -> Result<PathBuf, String> {
         if !self.is_child_alive() {
+            if self.is_armed && !self.desktop_capture_enabled {
+                return Err(
+                    "Warte auf Vollbildanwendung — derzeit wird kein Spiel/Vollbildfenster aufgezeichnet."
+                        .to_string(),
+                );
+            }
             return Err("Replay-Buffer ist nicht aktiv.".to_string());
         }
 
@@ -179,7 +291,10 @@ impl ReplayBufferManager {
         if !output.status.success() {
             let err_text = String::from_utf8_lossy(&output.stderr);
             let _ = fs::remove_file(&out_path);
-            return Err(format!("Clip-Speicherung fehlgeschlagen: {}", err_text.trim()));
+            return Err(format!(
+                "Clip-Speicherung fehlgeschlagen: {}",
+                err_text.trim()
+            ));
         }
 
         self.session_clips_count = self.session_clips_count.saturating_add(1);
@@ -188,11 +303,121 @@ impl ReplayBufferManager {
         Ok(out_path)
     }
 
-    pub fn status(&mut self) -> CaptureStatus {
+    #[cfg(target_os = "windows")]
+    fn sync_capture_state(&mut self) -> Result<(), String> {
+        let Some(settings) = self.last_settings.clone() else {
+            return Ok(());
+        };
+
+        if self.desktop_capture_enabled {
+            self.fullscreen_lost_since = None;
+            let region = resolve_selected_monitor_region(&settings.selected_monitor_id);
+            let alive = self.is_child_alive();
+            let region_changed = self.active_region.as_ref() != Some(&region);
+
+            if !alive || region_changed {
+                if alive {
+                    self.cleanup_process_and_buffer();
+                }
+                self.spawn_for_region(&settings, region, Some("Desktop".to_string()))?;
+            } else {
+                self.active_game = Some("Desktop".to_string());
+            }
+            return Ok(());
+        }
+
+        // Fullscreen-only mode
+        if let Some(app) = detect_foreground_fullscreen() {
+            self.fullscreen_lost_since = None;
+            let region = CaptureRegion {
+                x: app.monitor_x,
+                y: app.monitor_y,
+                width: app.monitor_width,
+                height: app.monitor_height,
+                label: format!(
+                    "{} ({}×{})",
+                    app.process_name, app.monitor_width, app.monitor_height
+                ),
+            };
+            let alive = self.is_child_alive();
+            let region_changed = self.active_region.as_ref() != Some(&region);
+
+            if !alive || region_changed {
+                if alive {
+                    self.cleanup_process_and_buffer();
+                }
+                self.spawn_for_region(&settings, region, Some(app.title))?;
+            } else {
+                self.active_game = Some(app.title);
+            }
+        } else if self.is_child_alive() {
+            let lost_at = self.fullscreen_lost_since.get_or_insert_with(Instant::now);
+            if lost_at.elapsed() >= Duration::from_secs(5) {
+                self.cleanup_process_and_buffer();
+                self.started_at_epoch_secs = None;
+                self.active_encoder.clear();
+                self.active_game = None;
+                self.active_region = None;
+                self.fullscreen_lost_since = None;
+            }
+        } else {
+            self.started_at_epoch_secs = None;
+            self.active_encoder.clear();
+            self.active_game = None;
+            self.active_region = None;
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn spawn_for_region(
+        &mut self,
+        settings: &ClipmaidSettings,
+        region: CaptureRegion,
+        game_title: Option<String>,
+    ) -> Result<(), String> {
+        let clips_dir = PathBuf::from(&settings.clips_folder);
+        fs::create_dir_all(&clips_dir).map_err(|e| {
+            format!(
+                "Clipping-Ordner '{}' konnte nicht erstellt werden: {e}",
+                clips_dir.display()
+            )
+        })?;
+
+        let buffer_root = clips_dir.join(".clipmaid_buffer");
+        fs::create_dir_all(&buffer_root)
+            .map_err(|e| format!("Buffer-Ordner konnte nicht erstellt werden: {e}"))?;
+        cleanup_stale_buffer_root(&buffer_root);
+
+        self.session_seq = self.session_seq.saturating_add(1);
+        let session_dir =
+            buffer_root.join(format!("session_{}_{}", now_epoch_secs(), self.session_seq));
+        fs::create_dir_all(&session_dir)
+            .map_err(|e| format!("Session-Buffer-Ordner konnte nicht erstellt werden: {e}"))?;
+
+        let seg_secs = self.segment_seconds.max(1);
+        let segment_wrap = (settings.replay_buffer_seconds / seg_secs).max(5) + 3;
+
+        let (child, codec_used) =
+            spawn_windows_replay_process(&session_dir, settings, &region, seg_secs, segment_wrap)?;
+        let _ = fs::write(buffer_root.join("capture.pid"), child.id().to_string());
+        self.child = Some(child);
+        self.buffer_dir = Some(session_dir);
+        self.started_at_epoch_secs = Some(now_epoch_secs());
+        self.active_encoder = codec_used;
+        self.active_game = game_title;
+        self.active_region = Some(region);
+        Ok(())
+    }
+
+    fn build_status_snapshot(&mut self) -> CaptureStatus {
         let recording = self.is_child_alive();
         if !recording && self.started_at_epoch_secs.is_some() {
             self.started_at_epoch_secs = None;
             self.active_encoder.clear();
+            self.active_game = None;
+            self.active_region = None;
         }
 
         let buffer_segments = self
@@ -201,14 +426,31 @@ impl ReplayBufferManager {
             .map(|dir| collect_buffer_segments(dir).len())
             .unwrap_or(0);
 
+        let capture_mode = if !self.is_armed {
+            "idle"
+        } else if self.desktop_capture_enabled {
+            if recording {
+                "desktop"
+            } else {
+                "idle"
+            }
+        } else if recording {
+            "fullscreen_active"
+        } else {
+            "waiting_for_fullscreen"
+        };
+
         CaptureStatus {
+            is_armed: self.is_armed,
             is_recording: recording,
+            capture_mode: capture_mode.to_string(),
             started_at_epoch_secs: self.started_at_epoch_secs,
             session_clips_count: self.session_clips_count,
             last_clip_epoch_secs: self.last_clip_epoch_secs,
             active_encoder: self.active_encoder.clone(),
             buffer_segments,
-            active_game: None,
+            active_game: self.active_game.clone(),
+            active_monitor: self.active_region.as_ref().map(|r| r.label.clone()),
         }
     }
 
@@ -247,8 +489,49 @@ impl ReplayBufferManager {
         }
 
         if let Some(dir) = self.buffer_dir.take() {
+            if let Some(parent) = dir.parent() {
+                let _ = fs::remove_file(parent.join("capture.pid"));
+            }
             let _ = fs::remove_dir_all(dir);
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_selected_monitor_region(selected_monitor_id: &str) -> CaptureRegion {
+    let monitors = list_monitors(None);
+    let chosen = monitors
+        .iter()
+        .find(|m| !selected_monitor_id.is_empty() && m.id == selected_monitor_id)
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first());
+
+    if let Some(m) = chosen {
+        CaptureRegion {
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+            label: format!("{} · {}×{}", m.name, m.width, m.height),
+        }
+    } else {
+        CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            label: "Primärer Monitor".to_string(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn quality_bitrate_arg(quality: &str) -> &'static str {
+    match quality.to_ascii_lowercase().as_str() {
+        "niedrig" => "6M",
+        "mittel" => "12M",
+        "ultra" => "30M",
+        _ => "20M",
     }
 }
 
@@ -256,12 +539,12 @@ impl ReplayBufferManager {
 fn spawn_windows_replay_process(
     buffer_dir: &Path,
     settings: &ClipmaidSettings,
+    region: &CaptureRegion,
     segment_seconds: u32,
     segment_wrap: u32,
 ) -> Result<(Child, String), String> {
     let available = ffmpeg::detect_hardware_encoders();
     let preferred_codec = ffmpeg::map_encoder_label_to_codec(&settings.encoder, &available);
-    // MPEG-TS muxer works reliably with H.264/HEVC bitstreams; prefer libx264/h264_nvenc/hevc_nvenc if AV1 is selected.
     let ts_codec = if preferred_codec.starts_with("av1_") {
         if available.iter().any(|e| e == "NVENC HEVC") {
             "hevc_nvenc"
@@ -277,8 +560,20 @@ fn spawn_windows_replay_process(
     let fps = settings.fps.clamp(15, 120);
     let gop = fps * segment_seconds;
     let segment_pattern = buffer_dir.join("seg_%03d.ts");
+    let draw_mouse = if settings.capture_cursor { "1" } else { "0" };
+    let bitrate = quality_bitrate_arg(&settings.video_quality);
 
-    let build_and_spawn = |codec: &str| -> Result<Child, String> {
+    let mic_device = if settings.record_microphone {
+        if !settings.mic_audio_device.is_empty() && settings.mic_audio_device != "default" {
+            Some(settings.mic_audio_device.clone())
+        } else {
+            ffmpeg::list_dshow_audio_devices().into_iter().next()
+        }
+    } else {
+        None
+    };
+
+    let build_and_spawn = |codec: &str, mic: Option<&str>| -> Result<Child, String> {
         let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
         ffmpeg::configure_no_window(&mut cmd);
 
@@ -290,11 +585,32 @@ fn spawn_windows_replay_process(
             "-framerate",
             &fps.to_string(),
             "-draw_mouse",
-            "1",
-            "-i",
-            "desktop",
+            draw_mouse,
+        ]);
+
+        if region.width > 0 && region.height > 0 {
+            cmd.args([
+                "-offset_x",
+                &region.x.to_string(),
+                "-offset_y",
+                &region.y.to_string(),
+                "-video_size",
+                &format!("{}x{}", region.width, region.height),
+            ]);
+        }
+
+        cmd.args(["-i", "desktop"]);
+
+        if let Some(mic_name) = mic {
+            cmd.args(["-f", "dshow", "-i", &format!("audio={mic_name}")]);
+            cmd.args(["-map", "0:v", "-map", "1:a"]);
+        }
+
+        cmd.args([
             "-c:v",
             codec,
+            "-b:v",
+            bitrate,
             "-g",
             &gop.to_string(),
             "-keyint_min",
@@ -302,9 +618,20 @@ fn spawn_windows_replay_process(
         ]);
 
         if codec == "libx264" {
-            cmd.args(["-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"]);
+            cmd.args([
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
         } else {
             cmd.args(["-pix_fmt", "yuv420p"]);
+        }
+
+        if mic.is_some() {
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2"]);
         }
 
         cmd.args([
@@ -328,13 +655,20 @@ fn spawn_windows_replay_process(
             .map_err(|e| format!("Aufnahme-Prozess konnte nicht gestartet werden: {e}"))
     };
 
-    let mut child = build_and_spawn(ts_codec)?;
+    let mut child = build_and_spawn(ts_codec, mic_device.as_deref())?;
     thread::sleep(Duration::from_millis(250));
 
-    // If hardware encoder failed immediately on unsupported GPU/driver, retry with libx264.
+    // If hardware encoder or dshow mic failed immediately, retry safely.
     if let Ok(Some(_)) = child.try_wait() {
+        if mic_device.is_some() {
+            let mut no_mic_child = build_and_spawn(ts_codec, None)?;
+            thread::sleep(Duration::from_millis(200));
+            if !matches!(no_mic_child.try_wait(), Ok(Some(_))) {
+                return Ok((no_mic_child, ts_codec.to_string()));
+            }
+        }
         if ts_codec != "libx264" {
-            let fallback_child = build_and_spawn("libx264")?;
+            let fallback_child = build_and_spawn("libx264", None)?;
             return Ok((fallback_child, "Software (x264)".to_string()));
         }
         return Err("FFmpeg Desktop-Aufnahme konnte nicht initialisiert werden.".to_string());
@@ -343,12 +677,74 @@ fn spawn_windows_replay_process(
     Ok((child, ts_codec.to_string()))
 }
 
-fn clear_ts_segments(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
+#[cfg(target_os = "windows")]
+fn terminate_stale_ffmpeg_pid(pid: u32) {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+
+    unsafe {
+        let Ok(handle) = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            false,
+            pid,
+        ) else {
+            return;
+        };
+
+        let mut path_buf = [0u16; 512];
+        let mut size = path_buf.len() as u32;
+        if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok()
+        {
+            let exe_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+            let is_ffmpeg = Path::new(&exe_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("ffmpeg.exe"));
+            if is_ffmpeg {
+                let _ = TerminateProcess(handle, 1);
+            }
+        }
+
+        let _ = CloseHandle(handle);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_stale_buffer_root(buffer_root: &Path) {
+    let pid_file = buffer_root.join("capture.pid");
+    if let Ok(raw) = fs::read_to_string(&pid_file) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            terminate_stale_ffmpeg_pid(pid);
+            thread::sleep(Duration::from_millis(120));
+        }
+        let _ = fs::remove_file(&pid_file);
+    }
+
+    if let Ok(entries) = fs::read_dir(buffer_root) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("ts") {
-                let _ = fs::remove_file(path);
+            if path.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("session_") {
+                        let _ = fs::remove_dir_all(&path);
+                    }
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("ts") {
+                let _ = fs::remove_file(&path);
             }
         }
     }
@@ -394,6 +790,364 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Lists all connected monitors with bounds, primary status, and optional preview snapshots.
+pub fn list_monitors(preview_dir: Option<&Path>) -> Vec<MonitorInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+        };
+
+        const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+        unsafe extern "system" fn enum_proc(
+            hmonitor: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let vec_ptr = lparam.0 as *mut Vec<MonitorInfo>;
+            if vec_ptr.is_null() {
+                return BOOL(0);
+            }
+
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+                let rc = info.monitorInfo.rcMonitor;
+                let width = (rc.right - rc.left).max(0) as u32;
+                let height = (rc.bottom - rc.top).max(0) as u32;
+                let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+                let device = String::from_utf16_lossy(&info.szDevice)
+                    .trim_end_matches('\0')
+                    .trim_start_matches("\\\\.\\")
+                    .to_string();
+
+                let monitors = &mut *vec_ptr;
+                monitors.push(MonitorInfo {
+                    id: if device.is_empty() {
+                        format!("monitor-{}", monitors.len() + 1)
+                    } else {
+                        device
+                    },
+                    name: String::new(),
+                    index: monitors.len() + 1,
+                    x: rc.left,
+                    y: rc.top,
+                    width,
+                    height,
+                    is_primary,
+                    preview_path: None,
+                });
+            }
+            BOOL(1)
+        }
+
+        let mut monitors: Vec<MonitorInfo> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(enum_proc),
+                LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize),
+            );
+        }
+
+        monitors.sort_by_key(|m| (!m.is_primary, m.x, m.y));
+        for (idx, monitor) in monitors.iter_mut().enumerate() {
+            monitor.index = idx + 1;
+            monitor.name = if monitor.is_primary {
+                format!("Monitor {} (Primär)", monitor.index)
+            } else {
+                format!("Monitor {}", monitor.index)
+            };
+
+            if let Some(dir) = preview_dir {
+                let preview_file = dir.join(format!("monitor_{}.jpg", monitor.index));
+                if ffmpeg::capture_monitor_preview(
+                    monitor.x,
+                    monitor.y,
+                    monitor.width,
+                    monitor.height,
+                    &preview_file,
+                )
+                .is_ok()
+                {
+                    monitor.preview_path = Some(preview_file.to_string_lossy().to_string());
+                }
+            }
+        }
+
+        monitors
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = preview_dir;
+        Vec::new()
+    }
+}
+
+/// Lists real Windows playback audio devices (WASAPI) and capture/microphone devices (DirectShow).
+pub fn list_audio_devices() -> AudioDevicesSnapshot {
+    #[cfg(target_os = "windows")]
+    {
+        let playback_devices = enumerate_wasapi_playback_devices();
+        let capture_devices = ffmpeg::list_dshow_audio_devices()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, name)| AudioDeviceInfo {
+                id: name.clone(),
+                name,
+                kind: "capture".to_string(),
+                is_default: idx == 0,
+            })
+            .collect();
+
+        AudioDevicesSnapshot {
+            playback_devices,
+            capture_devices,
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        AudioDevicesSnapshot::default()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_wasapi_playback_devices() -> Vec<AudioDeviceInfo> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED, STGM_READ,
+    };
+
+    let mut devices = Vec::new();
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok() && hr != RPC_E_CHANGED_MODE;
+
+        if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
+            if let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            {
+                let default_id = enumerator
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .ok()
+                    .and_then(|dev| dev.GetId().ok())
+                    .map(|pwstr| {
+                        let s = pwstr.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pwstr.0 as *const _));
+                        s
+                    });
+
+                if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                {
+                    let count = collection.GetCount().unwrap_or(0);
+                    for i in 0..count {
+                        let Ok(dev) = collection.Item(i) else {
+                            continue;
+                        };
+                        let id = match dev.GetId() {
+                            Ok(pwstr) => {
+                                let s = pwstr.to_string().unwrap_or_default();
+                                CoTaskMemFree(Some(pwstr.0 as *const _));
+                                s
+                            }
+                            Err(_) => continue,
+                        };
+
+                        let friendly = dev
+                            .OpenPropertyStore(STGM_READ)
+                            .ok()
+                            .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                            .map(|prop| prop.to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("Audiogerät {}", i + 1));
+
+                        let is_default = default_id.as_ref().is_some_and(|d| d == &id);
+                        devices.push(AudioDeviceInfo {
+                            id,
+                            name: friendly,
+                            kind: "playback".to_string(),
+                            is_default,
+                        });
+                    }
+                }
+            }
+        }
+
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+
+    devices.sort_by_key(|d| !d.is_default);
+    devices
+}
+
+/// Detects whether the current Windows foreground window is a fullscreen application/game.
+#[cfg(target_os = "windows")]
+pub fn detect_foreground_fullscreen() -> Option<FullscreenAppInfo> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len.max(0) as usize]);
+        if matches!(
+            class_name.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return None;
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+
+        let mut win_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rect).is_err() {
+            return None;
+        }
+
+        let hmonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mon_info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmonitor, &mut mon_info).as_bool() {
+            return None;
+        }
+
+        let mon = mon_info.rcMonitor;
+        let is_fullscreen = win_rect.left <= mon.left + 2
+            && win_rect.top <= mon.top + 2
+            && win_rect.right >= mon.right - 2
+            && win_rect.bottom >= mon.bottom - 2;
+
+        if !is_fullscreen {
+            return None;
+        }
+
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let mut title = String::from_utf16_lossy(&title_buf[..title_len.max(0) as usize])
+            .trim()
+            .to_string();
+
+        let mut process_name = String::new();
+        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut path_buf = [0u16; 512];
+            let mut size = path_buf.len() as u32;
+            if QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(path_buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok()
+            {
+                let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+                if let Some(stem) = Path::new(&full_path).file_stem().and_then(|s| s.to_str()) {
+                    process_name = stem.to_string();
+                }
+            }
+            let _ = CloseHandle(handle);
+        }
+
+        if title.is_empty() {
+            title = if process_name.is_empty() {
+                "Vollbildanwendung".to_string()
+            } else {
+                process_name.clone()
+            };
+        }
+        if process_name.is_empty() {
+            process_name = title.clone();
+        }
+
+        Some(FullscreenAppInfo {
+            title,
+            process_name,
+            monitor_x: mon.left,
+            monitor_y: mon.top,
+            monitor_width: (mon.right - mon.left).max(0) as u32,
+            monitor_height: (mon.bottom - mon.top).max(0) as u32,
+        })
+    }
+}
+
+/// Returns `(free_bytes, total_bytes)` for the drive containing `path`.
+pub fn get_disk_space(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let mut probe_path = path.to_path_buf();
+        while !probe_path.exists() {
+            if let Some(parent) = probe_path.parent() {
+                probe_path = parent.to_path_buf();
+            } else {
+                break;
+            }
+        }
+
+        let wide: Vec<u16> = probe_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut free_avail: u64 = 0;
+        let mut total: u64 = 0;
+        unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_avail),
+                Some(&mut total),
+                None,
+            )
+            .ok()?;
+        }
+        Some((free_avail, total))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Returns a human-readable description of the active capture backend.
 pub fn backend_name() -> &'static str {
     #[cfg(target_os = "windows")]
@@ -424,7 +1178,9 @@ mod tests {
     fn new_manager_starts_idle() {
         let mut manager = ReplayBufferManager::new();
         let status = manager.status();
+        assert!(!status.is_armed);
         assert!(!status.is_recording);
+        assert_eq!(status.capture_mode, "idle");
         assert_eq!(status.session_clips_count, 0);
         assert_eq!(status.buffer_segments, 0);
     }

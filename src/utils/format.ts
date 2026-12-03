@@ -11,6 +11,16 @@ export const DEFAULT_SETTINGS: ClipmaidSettings = {
   auto_clip_enabled: true,
   hotkey: "F8 / Alt+C",
   replay_buffer_seconds: 60,
+  desktop_capture_enabled: false,
+  selected_monitor_id: "",
+  capture_cursor: true,
+  video_quality: "Hoch",
+  record_microphone: false,
+  game_audio_device: "default",
+  chat_audio_device: "default",
+  mic_audio_device: "default",
+  mic_mute_hotkey: "Alt+M",
+  desktop_capture_hotkey: "Alt+P",
 };
 
 const WEEKDAY_LABELS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"] as const;
@@ -48,7 +58,6 @@ export function computeWeeklyStreak(clipTimestampsMs: number[]): {
     return { label, status: hasClip ? "done" : "missed" };
   });
 
-  // Count consecutive days ending today (or yesterday if not yet clipped today)
   let currentStreak = 0;
   const cursor = new Date(now);
   cursor.setHours(0, 0, 0, 0);
@@ -92,6 +101,16 @@ export function formatSessionClock(totalSeconds: number): string {
 
 export function formatGbGerman(gb: number): string {
   return gb.toFixed(1).replace(".", ",");
+}
+
+export function formatBytesCompact(bytes: number): string {
+  if (bytes <= 0) return "0 MB";
+  const tb = bytes / 1_099_511_627_776;
+  if (tb >= 1) return `${tb.toFixed(2)} TB`;
+  const gb = bytes / 1_073_741_824;
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  const mb = bytes / 1_048_576;
+  return `${mb.toFixed(2)} MB`;
 }
 
 export function formatRelativeTime(timestampMs: number): string {

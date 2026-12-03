@@ -4,6 +4,8 @@ export type ClipFilter = "all" | "gaming" | "desktop" | "favorites";
 
 export type ClipCategory = "gaming" | "desktop";
 
+export type AspectRatioMode = "original" | "9:16";
+
 export interface AppInfo {
   name: string;
   version: string;
@@ -25,6 +27,40 @@ export interface ClipmaidSettings {
   auto_clip_enabled: boolean;
   hotkey: string;
   replay_buffer_seconds: number;
+  desktop_capture_enabled: boolean;
+  selected_monitor_id: string;
+  capture_cursor: boolean;
+  video_quality: string;
+  record_microphone: boolean;
+  game_audio_device: string;
+  chat_audio_device: string;
+  mic_audio_device: string;
+  mic_mute_hotkey: string;
+  desktop_capture_hotkey: string;
+}
+
+export interface MonitorInfo {
+  id: string;
+  name: string;
+  index: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_primary: boolean;
+  preview_path: string | null;
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  kind: string;
+  is_default: boolean;
+}
+
+export interface AudioDevicesSnapshot {
+  playback_devices: AudioDeviceInfo[];
+  capture_devices: AudioDeviceInfo[];
 }
 
 export interface StorageStats {
@@ -33,6 +69,8 @@ export interface StorageStats {
   max_bytes: number;
   clip_count: number;
   folder_exists: boolean;
+  disk_total_bytes: number;
+  disk_free_bytes: number;
 }
 
 export interface ClipRecord {
@@ -55,6 +93,14 @@ export interface ClipRecord {
   trim_start_sec: number;
   trim_end_sec: number;
   badges: string[];
+  description: string;
+  aspect_ratio: string;
+  game_volume_pct: number;
+  chat_volume_pct: number;
+  mic_volume_pct: number;
+  game_muted: boolean;
+  chat_muted: boolean;
+  mic_muted: boolean;
 }
 
 export interface UpdateClipMetadataRequest {
@@ -64,6 +110,14 @@ export interface UpdateClipMetadataRequest {
   is_favorite?: boolean;
   trim_start_sec?: number;
   trim_end_sec?: number;
+  description?: string;
+  aspect_ratio?: AspectRatioMode;
+  game_volume_pct?: number;
+  chat_volume_pct?: number;
+  mic_volume_pct?: number;
+  game_muted?: boolean;
+  chat_muted?: boolean;
+  mic_muted?: boolean;
 }
 
 export interface TrimExportRequest {
@@ -71,7 +125,11 @@ export interface TrimExportRequest {
   start_sec: number;
   end_sec: number;
   preset: "lossless" | "discord_10mb" | "discord_25mb";
+  aspect_ratio: AspectRatioMode;
   game_volume_pct: number;
+  game_muted: boolean;
+  chat_volume_pct: number;
+  chat_muted: boolean;
   mic_volume_pct: number;
   mic_muted: boolean;
 }
@@ -89,13 +147,21 @@ export interface CleanupResult {
 }
 
 export interface CaptureStatus {
+  is_armed: boolean;
   is_recording: boolean;
+  capture_mode:
+    | "idle"
+    | "desktop"
+    | "fullscreen_active"
+    | "waiting_for_fullscreen"
+    | string;
   started_at_epoch_secs: number | null;
   session_clips_count: number;
   last_clip_epoch_secs: number | null;
   active_encoder: string;
   buffer_segments: number;
   active_game: string | null;
+  active_monitor: string | null;
 }
 
 export interface ClipBadge {
@@ -122,6 +188,14 @@ export interface ClipItem {
   thumbnailUrl?: string;
   videoUrl?: string;
   audioTracks?: number;
+  description: string;
+  aspectRatio: AspectRatioMode;
+  gameVolumePct: number;
+  chatVolumePct: number;
+  micVolumePct: number;
+  gameMuted: boolean;
+  chatMuted: boolean;
+  micMuted: boolean;
 }
 
 export interface StreakDay {

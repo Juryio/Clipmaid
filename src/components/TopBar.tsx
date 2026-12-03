@@ -1,8 +1,28 @@
-import { Bell, Search, Users } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  Bell,
+  Copy,
+  Minus,
+  Monitor,
+  Search,
+  Square,
+  Users,
+  X,
+} from "lucide-react";
+import {
+  closeAppWindow,
+  isAppWindowMaximized,
+  minimizeAppWindow,
+  toggleMaximizeAppWindow,
+} from "../services/tauriBridge";
+import type { CaptureStatus } from "../types/clipmaid";
 
 interface TopBarProps {
-  isRecording: boolean;
-  onToggleRecording: () => void;
+  captureStatus: CaptureStatus | null;
+  isArmed: boolean;
+  onToggleArmed: () => void;
+  desktopCaptureEnabled: boolean;
+  onToggleDesktopCapture: () => void;
   autoClipEnabled: boolean;
   onToggleAutoClip: () => void;
   searchQuery: string;
@@ -15,8 +35,11 @@ interface TopBarProps {
 }
 
 export function TopBar({
-  isRecording,
-  onToggleRecording,
+  captureStatus,
+  isArmed,
+  onToggleArmed,
+  desktopCaptureEnabled,
+  onToggleDesktopCapture,
   autoClipEnabled,
   onToggleAutoClip,
   searchQuery,
@@ -27,32 +50,85 @@ export function TopBar({
   showRightPanel,
   onToggleRightPanel,
 }: TopBarProps) {
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  useEffect(() => {
+    void isAppWindowMaximized().then(setIsMaximized);
+  }, []);
+
+  const handleToggleMaximize = async () => {
+    const next = await toggleMaximizeAppWindow();
+    setIsMaximized(next);
+  };
+
+  const isRecording = captureStatus?.is_recording ?? false;
+  const captureMode = captureStatus?.capture_mode ?? "idle";
+
+  const statusBadgeText = !isArmed
+    ? "AUFNAHME AUS"
+    : captureMode === "desktop"
+      ? "DESKTOP ERFASSUNG"
+      : captureMode === "fullscreen_active"
+        ? "VOLLBILD AKTIV"
+        : "WARTE AUF VOLLBILD";
+
   return (
-    <header className="flex h-[54px] shrink-0 items-center justify-between gap-4 border-b border-white/[0.06] bg-[#0e1017]/95 px-5 select-none">
+    <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.06] bg-[#0e1017]/95 pl-5 pr-2 select-none">
       {/* Left capture controls */}
-      <div className="flex items-center gap-2.5">
+      <div className="flex items-center gap-2">
         <button
           type="button"
-          onClick={onToggleRecording}
+          onClick={onToggleArmed}
           className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[11px] font-semibold tracking-wider uppercase transition ${
             isRecording
-              ? "border-emerald-500/25 bg-[#141821] text-zinc-100 hover:border-emerald-500/45"
-              : "border-white/[0.08] bg-[#141720] text-zinc-400 hover:text-zinc-200"
+              ? "border-emerald-500/30 bg-[#141821] text-zinc-100 hover:border-emerald-500/50"
+              : isArmed
+                ? "border-amber-500/30 bg-[#171922] text-amber-200 hover:border-amber-500/50"
+                : "border-white/[0.08] bg-[#141720] text-zinc-400 hover:text-zinc-200"
           }`}
-          title="Aufnahme / Replay-Buffer umschalten"
+          title="Aufnahme-Überwachung / Replay-Buffer starten oder stoppen"
         >
           <span
             className={`h-2 w-2 rounded-full ${
-              isRecording ? "bg-emerald-400 animate-rec-dot" : "bg-zinc-600"
+              isRecording
+                ? "bg-emerald-400 animate-rec-dot"
+                : isArmed
+                  ? "bg-amber-400"
+                  : "bg-zinc-600"
             }`}
           />
-          {isRecording ? "SCREEN RECORDING" : "RECORDING PAUSIERT"}
+          {statusBadgeText}
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleDesktopCapture}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+            desktopCaptureEnabled
+              ? "border-violet-500/35 bg-violet-500/12 text-violet-200 hover:bg-violet-500/20"
+              : "border-white/[0.07] bg-[#141720] text-zinc-300 hover:border-white/[0.14]"
+          }`}
+          title={
+            desktopCaptureEnabled
+              ? "Desktop-Erfassung ist AN (nimmt den gewählten Monitor komplett auf)"
+              : "Desktop-Erfassung ist AUS (nimmt nur Vollbild-Spiele/Anwendungen auf)"
+          }
+        >
+          <Monitor className="h-3.5 w-3.5 text-violet-400" />
+          <span>Desktop:</span>
+          <span
+            className={`font-semibold ${
+              desktopCaptureEnabled ? "text-emerald-400" : "text-zinc-400"
+            }`}
+          >
+            {desktopCaptureEnabled ? "AN" : "AUS"}
+          </span>
         </button>
 
         <button
           type="button"
           onClick={onToggleAutoClip}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.07] bg-[#141720] px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.14]"
+          className="hidden items-center gap-1.5 rounded-lg border border-white/[0.07] bg-[#141720] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.14] md:inline-flex"
           title="Auto-Clip Erkennung umschalten"
         >
           <span>Auto-Clip</span>
@@ -66,9 +142,16 @@ export function TopBar({
         </button>
       </div>
 
-      {/* Right search & utility actions */}
-      <div className="flex items-center gap-2.5">
-        <div className="relative w-56 lg:w-64">
+      {/* Draggable spacer for frameless window */}
+      <div
+        data-tauri-drag-region
+        onDoubleClick={() => void handleToggleMaximize()}
+        className="h-full min-w-[24px] flex-1 cursor-default"
+      />
+
+      {/* Right search, utility actions & native window controls */}
+      <div className="flex items-center gap-2">
+        <div className="relative w-48 lg:w-60">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
           <input
             type="text"
@@ -94,7 +177,11 @@ export function TopBar({
         <button
           type="button"
           onClick={onToggleRightPanel}
-          title={showRightPanel ? "Seitenleiste ausblenden" : "Seitenleiste einblenden"}
+          title={
+            showRightPanel
+              ? "Seitenleiste ausblenden"
+              : "Seitenleiste einblenden"
+          }
           className={`relative flex h-8 w-8 items-center justify-center rounded-lg border transition ${
             showRightPanel
               ? "border-violet-500/35 bg-violet-500/10 text-zinc-100"
@@ -109,11 +196,41 @@ export function TopBar({
           )}
         </button>
 
-        {/* Subtle decorative status dots matching mockup */}
-        <div className="ml-1 hidden items-center gap-1.5 pl-2 sm:flex">
-          <span className="h-2.5 w-2.5 rounded-full bg-zinc-700/80" />
-          <span className="h-2.5 w-2.5 rounded-full bg-zinc-700/80" />
-          <span className="h-2.5 w-2.5 rounded-full bg-zinc-700/80" />
+        {/* Frameless window controls: Minimize, Maximize/Restore, Close */}
+        <div className="ml-1 flex items-center border-l border-white/[0.07] pl-1.5">
+          <button
+            type="button"
+            onClick={() => void minimizeAppWindow()}
+            title="Minimieren"
+            aria-label="Fenster minimieren"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.07] hover:text-white"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleMaximize()}
+            title={isMaximized ? "Wiederherstellen" : "Maximieren"}
+            aria-label={isMaximized ? "Fenster wiederherstellen" : "Fenster maximieren"}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.07] hover:text-white"
+          >
+            {isMaximized ? (
+              <Copy className="h-3 w-3" />
+            ) : (
+              <Square className="h-3 w-3" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void closeAppWindow()}
+            title="Schließen"
+            aria-label="Clipmaid schließen"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-rose-500/80 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       </div>
     </header>
