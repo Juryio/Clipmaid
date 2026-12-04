@@ -1,15 +1,21 @@
 //! Capture pipeline abstraction, monitor/audio device enumeration,
-//! fullscreen foreground application detection, and rolling MPEG-TS replay buffer.
+//! fullscreen foreground application detection, native WASAPI loopback audio,
+//! DXGI Desktop Duplication (`ddagrab`) / GDI capture, and rolling MPEG-TS replay buffer.
+
+pub mod wasapi_loopback;
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::capture::wasapi_loopback::WasapiLoopbackPipe;
 use crate::ffmpeg;
 use crate::settings::ClipmaidSettings;
 
@@ -62,10 +68,12 @@ pub struct CaptureStatus {
     pub buffer_segments: usize,
     pub active_game: Option<String>,
     pub active_monitor: Option<String>,
+    pub is_mic_muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CaptureRegion {
+    output_idx: usize,
     x: i32,
     y: i32,
     width: u32,
@@ -75,6 +83,8 @@ struct CaptureRegion {
 
 pub struct ReplayBufferManager {
     child: Option<Child>,
+    audio_pipes: Vec<WasapiLoopbackPipe>,
+    mic_muted: Arc<AtomicBool>,
     buffer_dir: Option<PathBuf>,
     is_armed: bool,
     desktop_capture_enabled: bool,
@@ -106,6 +116,8 @@ impl ReplayBufferManager {
     pub fn new() -> Self {
         Self {
             child: None,
+            audio_pipes: Vec::new(),
+            mic_muted: Arc::new(AtomicBool::new(false)),
             buffer_dir: None,
             is_armed: false,
             desktop_capture_enabled: false,
@@ -187,11 +199,15 @@ impl ReplayBufferManager {
     pub fn apply_settings(&mut self, settings: &ClipmaidSettings) -> Result<CaptureStatus, String> {
         let needs_restart = self.last_settings.as_ref().is_some_and(|prev| {
             prev.selected_monitor_id != settings.selected_monitor_id
+                || prev.resolution != settings.resolution
+                || prev.format != settings.format
                 || prev.fps != settings.fps
                 || prev.encoder != settings.encoder
                 || prev.capture_cursor != settings.capture_cursor
                 || prev.video_quality != settings.video_quality
                 || prev.record_microphone != settings.record_microphone
+                || prev.game_audio_device != settings.game_audio_device
+                || prev.chat_audio_device != settings.chat_audio_device
                 || prev.mic_audio_device != settings.mic_audio_device
                 || prev.replay_buffer_seconds != settings.replay_buffer_seconds
                 || prev.desktop_capture_enabled != settings.desktop_capture_enabled
@@ -201,6 +217,28 @@ impl ReplayBufferManager {
         self.last_settings = Some(settings.clone());
 
         if self.is_armed && needs_restart {
+            self.cleanup_process_and_buffer();
+            self.started_at_epoch_secs = None;
+            self.active_encoder.clear();
+            self.active_game = None;
+            self.active_region = None;
+            #[cfg(target_os = "windows")]
+            self.sync_capture_state()?;
+        }
+
+        Ok(self.build_status_snapshot())
+    }
+
+    pub fn toggle_mic_mute(&mut self) -> Result<CaptureStatus, String> {
+        let next_muted = !self.mic_muted.load(Ordering::Relaxed);
+        self.mic_muted.store(next_muted, Ordering::SeqCst);
+
+        if self.is_armed
+            && self
+                .last_settings
+                .as_ref()
+                .is_some_and(|s| s.record_microphone)
+        {
             self.cleanup_process_and_buffer();
             self.started_at_epoch_secs = None;
             self.active_encoder.clear();
@@ -268,22 +306,28 @@ impl ReplayBufferManager {
         fs::write(&manifest_path, manifest_content.as_bytes())
             .map_err(|e| format!("Concat-Manifest konnte nicht geschrieben werden: {e}"))?;
 
-        let mut out_path = clips_folder.join(format!("Clipmaid_{epoch}.mp4"));
+        let ext = self
+            .last_settings
+            .as_ref()
+            .map(|s| ffmpeg::clip_extension_for_format(&s.format))
+            .unwrap_or("mp4");
+
+        let mut out_path = clips_folder.join(format!("Clipmaid_{epoch}.{ext}"));
         let mut idx = 1u32;
         while out_path.exists() {
-            out_path = clips_folder.join(format!("Clipmaid_{epoch}_{idx}.mp4"));
+            out_path = clips_folder.join(format!("Clipmaid_{epoch}_{idx}.{ext}"));
             idx += 1;
         }
 
         let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
         ffmpeg::configure_no_window(&mut cmd);
-        let output = cmd
-            .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+        cmd.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
             .arg(&manifest_path)
-            .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(&out_path)
-            .stdin(Stdio::null())
-            .output();
+            .args(["-map", "0:v?", "-map", "0:a?", "-c", "copy"]);
+        if ext == "mp4" {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        let output = cmd.arg(&out_path).stdin(Stdio::null()).output();
 
         let _ = fs::remove_file(&manifest_path);
 
@@ -329,7 +373,9 @@ impl ReplayBufferManager {
         // Fullscreen-only mode
         if let Some(app) = detect_foreground_fullscreen() {
             self.fullscreen_lost_since = None;
+            let output_idx = resolve_monitor_output_idx(app.monitor_x, app.monitor_y);
             let region = CaptureRegion {
+                output_idx,
                 x: app.monitor_x,
                 y: app.monitor_y,
                 width: app.monitor_width,
@@ -399,10 +445,18 @@ impl ReplayBufferManager {
         let seg_secs = self.segment_seconds.max(1);
         let segment_wrap = (settings.replay_buffer_seconds / seg_secs).max(5) + 3;
 
-        let (child, codec_used) =
-            spawn_windows_replay_process(&session_dir, settings, &region, seg_secs, segment_wrap)?;
+        let mic_muted = self.mic_muted.load(Ordering::Relaxed);
+        let (child, audio_pipes, codec_used) = spawn_windows_replay_process(
+            &session_dir,
+            settings,
+            &region,
+            seg_secs,
+            segment_wrap,
+            mic_muted,
+        )?;
         let _ = fs::write(buffer_root.join("capture.pid"), child.id().to_string());
         self.child = Some(child);
+        self.audio_pipes = audio_pipes;
         self.buffer_dir = Some(session_dir);
         self.started_at_epoch_secs = Some(now_epoch_secs());
         self.active_encoder = codec_used;
@@ -451,6 +505,7 @@ impl ReplayBufferManager {
             buffer_segments,
             active_game: self.active_game.clone(),
             active_monitor: self.active_region.as_ref().map(|r| r.label.clone()),
+            is_mic_muted: self.mic_muted.load(Ordering::Relaxed),
         }
     }
 
@@ -488,6 +543,9 @@ impl ReplayBufferManager {
             }
         }
 
+        // Dropping audio pipes stops WASAPI loopback threads and closes named pipes cleanly.
+        self.audio_pipes.clear();
+
         if let Some(dir) = self.buffer_dir.take() {
             if let Some(parent) = dir.parent() {
                 let _ = fs::remove_file(parent.join("capture.pid"));
@@ -498,16 +556,27 @@ impl ReplayBufferManager {
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_monitor_output_idx(x: i32, y: i32) -> usize {
+    let monitors = list_monitors(None);
+    monitors
+        .iter()
+        .position(|m| m.x == x && m.y == y)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
 fn resolve_selected_monitor_region(selected_monitor_id: &str) -> CaptureRegion {
     let monitors = list_monitors(None);
     let chosen = monitors
         .iter()
-        .find(|m| !selected_monitor_id.is_empty() && m.id == selected_monitor_id)
-        .or_else(|| monitors.iter().find(|m| m.is_primary))
-        .or_else(|| monitors.first());
+        .enumerate()
+        .find(|(_, m)| !selected_monitor_id.is_empty() && m.id == selected_monitor_id)
+        .or_else(|| monitors.iter().enumerate().find(|(_, m)| m.is_primary))
+        .or_else(|| monitors.iter().enumerate().next());
 
-    if let Some(m) = chosen {
+    if let Some((idx, m)) = chosen {
         CaptureRegion {
+            output_idx: idx,
             x: m.x,
             y: m.y,
             width: m.width,
@@ -516,6 +585,7 @@ fn resolve_selected_monitor_region(selected_monitor_id: &str) -> CaptureRegion {
         }
     } else {
         CaptureRegion {
+            output_idx: 0,
             x: 0,
             y: 0,
             width: 0,
@@ -542,7 +612,8 @@ fn spawn_windows_replay_process(
     region: &CaptureRegion,
     segment_seconds: u32,
     segment_wrap: u32,
-) -> Result<(Child, String), String> {
+    mic_muted: bool,
+) -> Result<(Child, Vec<WasapiLoopbackPipe>, String), String> {
     let available = ffmpeg::detect_hardware_encoders();
     let preferred_codec = ffmpeg::map_encoder_label_to_codec(&settings.encoder, &available);
     let ts_codec = if preferred_codec.starts_with("av1_") {
@@ -562,8 +633,10 @@ fn spawn_windows_replay_process(
     let segment_pattern = buffer_dir.join("seg_%03d.ts");
     let draw_mouse = if settings.capture_cursor { "1" } else { "0" };
     let bitrate = quality_bitrate_arg(&settings.video_quality);
+    let target_height = ffmpeg::parse_target_height(&settings.resolution)
+        .filter(|&h| region.height == 0 || h < region.height);
 
-    let mic_device = if settings.record_microphone {
+    let mic_device = if settings.record_microphone && !mic_muted {
         if !settings.mic_audio_device.is_empty() && settings.mic_audio_device != "default" {
             Some(settings.mic_audio_device.clone())
         } else {
@@ -573,37 +646,124 @@ fn spawn_windows_replay_process(
         None
     };
 
-    let build_and_spawn = |codec: &str, mic: Option<&str>| -> Result<Child, String> {
-        let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
-        ffmpeg::configure_no_window(&mut cmd);
-
-        cmd.args([
-            "-v",
-            "error",
-            "-f",
-            "gdigrab",
-            "-framerate",
-            &fps.to_string(),
-            "-draw_mouse",
-            draw_mouse,
-        ]);
-
-        if region.width > 0 && region.height > 0 {
-            cmd.args([
-                "-offset_x",
-                &region.x.to_string(),
-                "-offset_y",
-                &region.y.to_string(),
-                "-video_size",
-                &format!("{}x{}", region.width, region.height),
-            ]);
+    let start_loopback_pipes = || -> Vec<WasapiLoopbackPipe> {
+        let mut pipes = Vec::new();
+        let game_dev = settings.game_audio_device.trim();
+        if !game_dev.eq_ignore_ascii_case("none") {
+            if let Ok(pipe) = WasapiLoopbackPipe::start(game_dev, Arc::new(AtomicBool::new(false)))
+            {
+                pipes.push(pipe);
+            }
         }
 
-        cmd.args(["-i", "desktop"]);
+        let chat_dev = settings.chat_audio_device.trim();
+        let distinct_chat = !chat_dev.is_empty()
+            && !chat_dev.eq_ignore_ascii_case("none")
+            && !chat_dev.eq_ignore_ascii_case("default")
+            && !chat_dev.eq_ignore_ascii_case(game_dev);
+        if distinct_chat {
+            if let Ok(pipe) = WasapiLoopbackPipe::start(chat_dev, Arc::new(AtomicBool::new(false)))
+            {
+                pipes.push(pipe);
+            }
+        }
+        pipes
+    };
 
+    let build_and_spawn = |codec: &str,
+                           use_ddagrab: bool,
+                           include_loopback: bool,
+                           mic: Option<&str>|
+     -> Result<(Child, Vec<WasapiLoopbackPipe>), String> {
+        let pipes = if include_loopback {
+            start_loopback_pipes()
+        } else {
+            Vec::new()
+        };
+
+        let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
+        ffmpeg::configure_no_window(&mut cmd);
+        cmd.args(["-v", "error"]);
+
+        let mut next_input_idx: usize = 0;
+        let mut audio_input_indices: Vec<usize> = Vec::new();
+
+        if use_ddagrab {
+            // DXGI Desktop Duplication via ddagrab filter (zero-copy GPU frame grab)
+            let mut filter = format!(
+                "ddagrab=output_idx={}:framerate={}:draw_mouse={},hwdownload,format=bgra",
+                region.output_idx, fps, draw_mouse
+            );
+            if let Some(h) = target_height {
+                filter.push_str(&format!(",scale=-2:{h}"));
+            }
+            filter.push_str("[vout]");
+            cmd.args(["-filter_complex", &filter]);
+        } else {
+            cmd.args([
+                "-f",
+                "gdigrab",
+                "-framerate",
+                &fps.to_string(),
+                "-draw_mouse",
+                draw_mouse,
+            ]);
+            if region.width > 0 && region.height > 0 {
+                cmd.args([
+                    "-offset_x",
+                    &region.x.to_string(),
+                    "-offset_y",
+                    &region.y.to_string(),
+                    "-video_size",
+                    &format!("{}x{}", region.width, region.height),
+                ]);
+            }
+            cmd.args(["-i", "desktop"]);
+            next_input_idx += 1;
+        }
+
+        // Track 1 (+ optional Track 2): Native WASAPI Loopback PCM via Named Pipes
+        for pipe in &pipes {
+            cmd.args([
+                "-thread_queue_size",
+                "512",
+                "-f",
+                pipe.ffmpeg_format,
+                "-ar",
+                &pipe.sample_rate.to_string(),
+                "-ac",
+                &pipe.channels.to_string(),
+                "-i",
+                &pipe.pipe_path,
+            ]);
+            audio_input_indices.push(next_input_idx);
+            next_input_idx += 1;
+        }
+
+        // Optional Track 2/3: Microphone via DirectShow
         if let Some(mic_name) = mic {
-            cmd.args(["-f", "dshow", "-i", &format!("audio={mic_name}")]);
-            cmd.args(["-map", "0:v", "-map", "1:a"]);
+            cmd.args([
+                "-thread_queue_size",
+                "512",
+                "-f",
+                "dshow",
+                "-i",
+                &format!("audio={mic_name}"),
+            ]);
+            audio_input_indices.push(next_input_idx);
+        }
+
+        if use_ddagrab {
+            cmd.args(["-map", "[vout]"]);
+        } else {
+            cmd.args(["-map", "0:v"]);
+            if let Some(h) = target_height {
+                cmd.args(["-vf", &format!("scale=-2:{h}")]);
+            }
+        }
+
+        for a_idx in &audio_input_indices {
+            cmd.args(["-map", &format!("{a_idx}:a")]);
         }
 
         cmd.args([
@@ -630,7 +790,7 @@ fn spawn_windows_replay_process(
             cmd.args(["-pix_fmt", "yuv420p"]);
         }
 
-        if mic.is_some() {
+        if !audio_input_indices.is_empty() {
             cmd.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2"]);
         }
 
@@ -651,30 +811,53 @@ fn spawn_windows_replay_process(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-        cmd.spawn()
-            .map_err(|e| format!("Aufnahme-Prozess konnte nicht gestartet werden: {e}"))
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Aufnahme-Prozess konnte nicht gestartet werden: {e}"))?;
+        Ok((child, pipes))
     };
 
-    let mut child = build_and_spawn(ts_codec, mic_device.as_deref())?;
-    thread::sleep(Duration::from_millis(250));
-
-    // If hardware encoder or dshow mic failed immediately, retry safely.
-    if let Ok(Some(_)) = child.try_wait() {
-        if mic_device.is_some() {
-            let mut no_mic_child = build_and_spawn(ts_codec, None)?;
-            thread::sleep(Duration::from_millis(200));
-            if !matches!(no_mic_child.try_wait(), Ok(Some(_))) {
-                return Ok((no_mic_child, ts_codec.to_string()));
+    let prefer_ddagrab = ffmpeg::supports_ddagrab();
+    let attempts: Vec<(&str, bool, bool, Option<&str>)> = {
+        let mut list = Vec::new();
+        if prefer_ddagrab {
+            list.push((ts_codec, true, true, mic_device.as_deref()));
+            if mic_device.is_some() {
+                list.push((ts_codec, true, true, None));
             }
         }
-        if ts_codec != "libx264" {
-            let fallback_child = build_and_spawn("libx264", None)?;
-            return Ok((fallback_child, "Software (x264)".to_string()));
+        list.push((ts_codec, false, true, mic_device.as_deref()));
+        if mic_device.is_some() {
+            list.push((ts_codec, false, true, None));
         }
-        return Err("FFmpeg Desktop-Aufnahme konnte nicht initialisiert werden.".to_string());
+        list.push((ts_codec, false, false, None));
+        if ts_codec != "libx264" {
+            if prefer_ddagrab {
+                list.push(("libx264", true, true, None));
+            }
+            list.push(("libx264", false, true, None));
+            list.push(("libx264", false, false, None));
+        }
+        list
+    };
+
+    for (codec, use_dda, use_loopback, mic) in attempts {
+        if let Ok((mut child, pipes)) = build_and_spawn(codec, use_dda, use_loopback, mic) {
+            thread::sleep(Duration::from_millis(260));
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let label = if codec == "libx264" {
+                    "Software (x264)".to_string()
+                } else {
+                    codec.to_string()
+                };
+                return Ok((child, pipes, label));
+            }
+            // Process exited immediately; drop pipes and try next fallback.
+            drop(pipes);
+        }
     }
 
-    Ok((child, ts_codec.to_string()))
+    Err("FFmpeg Desktop-Aufnahme konnte nicht initialisiert werden.".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -1152,10 +1335,12 @@ pub fn get_disk_space(path: &Path) -> Option<(u64, u64)> {
 pub fn backend_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        if windows_capture_supported() {
-            "Windows Graphics Capture / DXGI + WASAPI"
+        if ffmpeg::supports_ddagrab() {
+            "DXGI Desktop Duplication (ddagrab) + WASAPI Loopback"
+        } else if windows_capture_supported() {
+            "Windows GDI Capture + WASAPI Loopback"
         } else {
-            "Windows (WGC unavailable on this OS build)"
+            "Windows GDI + WASAPI (WGC unavailable on this OS build)"
         }
     }
 
