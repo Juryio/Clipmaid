@@ -5,9 +5,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -15,7 +16,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoProbe {
     pub duration_sec: f64,
     pub width: u32,
@@ -119,6 +120,67 @@ pub fn ffprobe_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Checks (and caches) whether the local FFmpeg build includes the Windows
+/// DXGI Desktop Duplication (`ddagrab`) filter.
+pub fn supports_ddagrab() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(output) = new_command("ffmpeg")
+                .args(["-hide_banner", "-filters"])
+                .stdin(Stdio::null())
+                .output()
+            {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    return stdout.contains(" ddagrab ");
+                }
+            }
+            false
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    })
+}
+
+/// Parses a target capture resolution setting (e.g. `"1080p"`, `"1440p"`, `"2160p"`, `"4K"`)
+/// into a target pixel height, or `None` for native/original resolution.
+pub fn parse_target_height(resolution: &str) -> Option<u32> {
+    let lower = resolution.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("nativ") || lower.contains("original") {
+        return None;
+    }
+    if lower.contains("4k") || lower.contains("2160") {
+        return Some(2160);
+    }
+    if lower.contains("1440") {
+        return Some(1440);
+    }
+    if lower.contains("1080") {
+        return Some(1080);
+    }
+    if lower.contains("720") {
+        return Some(720);
+    }
+    let digits: String = lower.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|&h| (360..=4320).contains(&h))
+}
+
+/// Resolves the output file extension (`"mp4"` or `"mkv"`) from the format setting.
+pub fn clip_extension_for_format(format: &str) -> &'static str {
+    if format.to_ascii_lowercase().contains("mkv") {
+        "mkv"
+    } else {
+        "mp4"
+    }
 }
 
 /// Parses FFmpeg DirectShow device list output and returns all `(audio)` capture device names.
@@ -1109,5 +1171,17 @@ mod tests {
             map_encoder_label_to_codec("Intel QuickSync", &["Software (x264)".to_string()]),
             "libx264"
         );
+    }
+
+    #[test]
+    fn parses_capture_resolution_and_container_format() {
+        assert_eq!(parse_target_height("1080p"), Some(1080));
+        assert_eq!(parse_target_height("1440p"), Some(1440));
+        assert_eq!(parse_target_height("4K"), Some(2160));
+        assert_eq!(parse_target_height("Original"), None);
+        assert_eq!(parse_target_height("Nativ"), None);
+
+        assert_eq!(clip_extension_for_format("MP4 (AV1)"), "mp4");
+        assert_eq!(clip_extension_for_format("MKV (H.265)"), "mkv");
     }
 }

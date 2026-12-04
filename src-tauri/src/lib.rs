@@ -3,6 +3,7 @@ use tauri::Manager;
 pub mod capture;
 pub mod commands;
 pub mod ffmpeg;
+pub mod hotkeys;
 pub mod settings;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -10,6 +11,27 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(commands::AppState::default())
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let state = app.state::<commands::AppState>();
+            let current_settings = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
+
+            if let Ok(mut hk) = state.hotkeys.lock() {
+                hk.start(app.handle().clone(), &current_settings);
+            }
+
+            // Respect `auto_clip_enabled`: automatically arm the replay buffer on startup.
+            if current_settings.auto_clip_enabled && ffmpeg::is_available() {
+                let capture_arc = std::sync::Arc::clone(&state.capture);
+                let settings_clone = current_settings.clone();
+                std::thread::spawn(move || {
+                    if let Ok(mut manager) = capture_arc.lock() {
+                        let _ = manager.start(&settings_clone);
+                    }
+                });
+            }
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::get_settings,
@@ -28,6 +50,7 @@ pub fn run() {
             commands::start_replay_buffer,
             commands::stop_replay_buffer,
             commands::set_desktop_capture_mode,
+            commands::toggle_mic_mute,
             commands::save_replay_clip,
             commands::get_capture_status,
             commands::open_clips_folder,
@@ -39,6 +62,9 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             let state = app_handle.state::<commands::AppState>();
+            if let Ok(mut hk) = state.hotkeys.lock() {
+                hk.stop();
+            }
             if let Ok(mut manager) = state.capture.lock() {
                 manager.stop();
             };

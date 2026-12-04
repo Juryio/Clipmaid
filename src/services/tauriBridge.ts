@@ -1,4 +1,5 @@
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { DEFAULT_SETTINGS } from "../utils/format";
 import type {
@@ -240,9 +241,51 @@ export async function setDesktopCaptureMode(
       buffer_segments: 0,
       active_game: null,
       active_monitor: null,
+      is_mic_muted: false,
     };
   }
   return await invoke<CaptureStatus>("set_desktop_capture_mode", { enabled });
+}
+
+export async function toggleMicMute(): Promise<CaptureStatus> {
+  if (!isTauri()) {
+    return {
+      is_armed: false,
+      is_recording: false,
+      capture_mode: "idle",
+      started_at_epoch_secs: null,
+      session_clips_count: 0,
+      last_clip_epoch_secs: null,
+      active_encoder: "",
+      buffer_segments: 0,
+      active_game: null,
+      active_monitor: null,
+      is_mic_muted: false,
+    };
+  }
+  return await invoke<CaptureStatus>("toggle_mic_mute");
+}
+
+export type GlobalHotkeyAction =
+  | "save_clip"
+  | "toggle_desktop_capture"
+  | "toggle_mic_mute";
+
+export async function onGlobalHotkey(
+  handler: (action: GlobalHotkeyAction) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen<string>("clipmaid://hotkey", (event) => {
+    const action = event.payload;
+    if (
+      action === "save_clip" ||
+      action === "toggle_desktop_capture" ||
+      action === "toggle_mic_mute"
+    ) {
+      handler(action);
+    }
+  });
+  return unlisten;
 }
 
 export async function saveReplayClip(

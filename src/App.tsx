@@ -27,6 +27,7 @@ import {
   fetchMonitors,
   fetchSettings,
   fetchStorageStats,
+  onGlobalHotkey,
   openClipsFolderInExplorer,
   persistSettings,
   revealFileInExplorer,
@@ -35,6 +36,7 @@ import {
   startReplayBuffer,
   stopReplayBuffer,
   toAssetUrl,
+  toggleMicMute,
   trimAndExportClip,
   updateClipMetadata,
 } from "./services/tauriBridge";
@@ -294,20 +296,52 @@ export default function App() {
     }
   }, [pushToast, settings.desktop_capture_enabled]);
 
-  // Global in-app shortcuts (F8 to clip, Alt+P to toggle desktop capture)
+  const handleToggleMicMute = useCallback(async () => {
+    try {
+      const status = await toggleMicMute();
+      setCaptureStatus(status);
+      pushToast(
+        status.is_mic_muted
+          ? "Mikrofon stummgeschaltet (Aufnahme)"
+          : "Mikrofon wieder aktiv (Aufnahme)",
+        "info",
+      );
+    } catch (err) {
+      pushToast(formatErrorMessage(err), "warning");
+    }
+  }, [pushToast]);
+
+  // Native Windows global hotkeys (work even while fullscreen games have focus)
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "F8" && isRecording) {
-        e.preventDefault();
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    void onGlobalHotkey((action) => {
+      if (!active) return;
+      if (action === "save_clip") {
         void handleSaveReplayClip();
-      } else if (e.altKey && e.key.toLowerCase() === "p") {
-        e.preventDefault();
+      } else if (action === "toggle_desktop_capture") {
         void handleToggleDesktopCapture();
+      } else if (action === "toggle_mic_mute") {
+        void handleToggleMicMute();
       }
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSaveReplayClip, handleToggleDesktopCapture, isRecording]);
+  }, [
+    handleSaveReplayClip,
+    handleToggleDesktopCapture,
+    handleToggleMicMute,
+  ]);
 
   const selectedClip = useMemo(
     () => clips.find((c) => c.id === selectedClipId) ?? clips[0] ?? null,

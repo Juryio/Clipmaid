@@ -162,6 +162,7 @@ export interface CaptureStatus {
   buffer_segments: number;
   active_game: string | null;
   active_monitor: string | null;
+  is_mic_muted?: boolean;
 }
 
 export interface ClipBadge {

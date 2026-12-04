@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::capture::{self, AudioDevicesSnapshot, CaptureStatus, MonitorInfo, ReplayBufferManager};
 use crate::ffmpeg::{self, ExportResult, TrimExportParams};
-use crate::settings::{self, ClipUserMetadata, ClipmaidSettings, MetadataStore};
+use crate::hotkeys::HotkeysManager;
+use crate::settings::{
+    self, ClipUserMetadata, ClipmaidSettings, MetadataStore, ProbeCacheEntry, ProbeCacheStore,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
@@ -26,7 +29,9 @@ pub struct AppInfo {
 pub struct AppState {
     pub settings: Arc<Mutex<ClipmaidSettings>>,
     pub metadata: Arc<Mutex<MetadataStore>>,
+    pub probe_cache: Arc<Mutex<ProbeCacheStore>>,
     pub capture: Arc<Mutex<ReplayBufferManager>>,
+    pub hotkeys: Arc<Mutex<HotkeysManager>>,
 }
 
 impl Default for AppState {
@@ -34,7 +39,9 @@ impl Default for AppState {
         Self {
             settings: Arc::new(Mutex::new(settings::load_settings())),
             metadata: Arc::new(Mutex::new(settings::load_metadata())),
+            probe_cache: Arc::new(Mutex::new(settings::load_probe_cache())),
             capture: Arc::new(Mutex::new(ReplayBufferManager::new())),
+            hotkeys: Arc::new(Mutex::new(HotkeysManager::new())),
         }
     }
 }
@@ -205,6 +212,7 @@ fn remove_cached_thumbnails_for(video_path: &Path, thumb_dir: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_clip_record(
     path: &Path,
     is_export: bool,
@@ -212,8 +220,11 @@ fn build_clip_record(
     probe_enabled: bool,
     ffmpeg_enabled: bool,
     meta_store: &MetadataStore,
+    probe_cache: &mut ProbeCacheStore,
+    probe_cache_dirty: &mut bool,
 ) -> Option<ClipRecord> {
     let file_meta = fs::metadata(path).ok()?;
+    let size_bytes = file_meta.len();
     let modified_epoch_secs = file_meta
         .modified()
         .ok()
@@ -232,8 +243,29 @@ fn build_clip_record(
     let key = settings::normalize_metadata_key(path);
     let user_meta = meta_store.get(&key);
 
-    let probe = if probe_enabled {
-        ffmpeg::probe_video(path).ok()
+    let cached_probe = probe_cache
+        .get(&key)
+        .filter(|entry| {
+            entry.size_bytes == size_bytes && entry.modified_epoch_secs == modified_epoch_secs
+        })
+        .map(|entry| entry.probe.clone());
+
+    let probe = if let Some(hit) = cached_probe {
+        Some(hit)
+    } else if probe_enabled {
+        let probed = ffmpeg::probe_video(path).ok();
+        if let Some(ref p) = probed {
+            probe_cache.insert(
+                key.clone(),
+                ProbeCacheEntry {
+                    size_bytes,
+                    modified_epoch_secs,
+                    probe: p.clone(),
+                },
+            );
+            *probe_cache_dirty = true;
+        }
+        probed
     } else {
         None
     };
@@ -361,6 +393,7 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<ClipmaidSettings, Stri
 #[tauri::command]
 pub fn save_settings(
     new_settings: ClipmaidSettings,
+    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ClipmaidSettings, String> {
     settings::save_settings(&new_settings)?;
@@ -370,6 +403,9 @@ pub fn save_settings(
             .lock()
             .map_err(|_| "Failed to acquire settings lock".to_string())?;
         *guard = new_settings.clone();
+    }
+    if let Ok(mut hk) = state.hotkeys.lock() {
+        hk.start(app_handle, &new_settings);
     }
     if let Ok(mut manager) = state.capture.lock() {
         let _ = manager.apply_settings(&new_settings);
@@ -469,6 +505,11 @@ pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>, S
         .lock()
         .map_err(|_| "Failed to acquire metadata lock".to_string())?
         .clone();
+    let probe_cache_arc = Arc::clone(&state.probe_cache);
+    let mut local_probe_cache = probe_cache_arc
+        .lock()
+        .map_err(|_| "Failed to acquire probe cache lock".to_string())?
+        .clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&folder);
@@ -479,6 +520,7 @@ pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>, S
         let thumb_dir = clips_dir.join(".clipmaid_thumbs");
         let ffmpeg_enabled = ffmpeg::is_available();
         let probe_enabled = ffmpeg::ffprobe_available();
+        let mut probe_cache_dirty = false;
 
         let mut records: Vec<ClipRecord> = collect_video_files(&clips_dir)
             .into_iter()
@@ -490,9 +532,18 @@ pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>, S
                     probe_enabled,
                     ffmpeg_enabled,
                     &meta_store,
+                    &mut local_probe_cache,
+                    &mut probe_cache_dirty,
                 )
             })
             .collect();
+
+        if probe_cache_dirty {
+            if let Ok(mut guard) = probe_cache_arc.lock() {
+                *guard = local_probe_cache;
+                let _ = settings::save_probe_cache(&guard);
+            }
+        }
 
         records.sort_by_key(|a| std::cmp::Reverse(a.modified_epoch_secs));
         records
@@ -536,6 +587,11 @@ pub fn delete_clip(file_path: String, state: State<'_, AppState>) -> Result<(), 
         .map_err(|_| "Failed to acquire metadata lock".to_string())?;
     if meta_guard.remove(&key).is_some() {
         settings::save_metadata(&meta_guard)?;
+    }
+    if let Ok(mut cache_guard) = state.probe_cache.lock() {
+        if cache_guard.remove(&key).is_some() {
+            let _ = settings::save_probe_cache(&cache_guard);
+        }
     }
 
     Ok(())
@@ -622,6 +678,7 @@ pub async fn cleanup_old_clips(state: State<'_, AppState>) -> Result<CleanupResu
         .map_err(|_| "Failed to acquire settings lock".to_string())?
         .clone();
     let meta_arc = Arc::clone(&state.metadata);
+    let probe_cache_arc = Arc::clone(&state.probe_cache);
 
     tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
@@ -683,10 +740,17 @@ pub async fn cleanup_old_clips(state: State<'_, AppState>) -> Result<CleanupResu
             let mut meta_guard = meta_arc
                 .lock()
                 .map_err(|_| "Failed to acquire metadata lock".to_string())?;
-            for key in removed_keys {
-                meta_guard.remove(&key);
+            for key in &removed_keys {
+                meta_guard.remove(key);
             }
             settings::save_metadata(&meta_guard)?;
+
+            if let Ok(mut cache_guard) = probe_cache_arc.lock() {
+                for key in &removed_keys {
+                    cache_guard.remove(key);
+                }
+                let _ = settings::save_probe_cache(&cache_guard);
+            }
         }
 
         Ok(CleanupResult {
@@ -853,6 +917,19 @@ pub async fn set_desktop_capture_mode(
 }
 
 #[tauri::command]
+pub async fn toggle_mic_mute(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    let capture_arc = Arc::clone(&state.capture);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut manager = capture_arc
+            .lock()
+            .map_err(|_| "Failed to acquire capture lock".to_string())?;
+        manager.toggle_mic_mute()
+    })
+    .await
+    .map_err(|e| format!("Failed to toggle microphone mute: {e}"))?
+}
+
+#[tauri::command]
 pub async fn save_replay_clip(
     duration_sec: Option<u32>,
     state: State<'_, AppState>,
@@ -864,6 +941,7 @@ pub async fn save_replay_clip(
         .clone();
     let capture_arc = Arc::clone(&state.capture);
     let meta_arc = Arc::clone(&state.metadata);
+    let probe_cache_arc = Arc::clone(&state.probe_cache);
 
     let clip_duration = duration_sec.unwrap_or(current_settings.replay_buffer_seconds);
 
@@ -931,15 +1009,32 @@ pub async fn save_replay_clip(
         let ffmpeg_enabled = ffmpeg::is_available();
         let probe_enabled = ffmpeg::ffprobe_available();
 
-        build_clip_record(
+        let mut local_probe_cache = probe_cache_arc
+            .lock()
+            .map_err(|_| "Failed to acquire probe cache lock".to_string())?
+            .clone();
+        let mut probe_cache_dirty = false;
+
+        let record = build_clip_record(
             &saved_path,
             false,
             &thumb_dir,
             probe_enabled,
             ffmpeg_enabled,
             &meta_snapshot,
+            &mut local_probe_cache,
+            &mut probe_cache_dirty,
         )
-        .ok_or_else(|| "Gespeicherter Clip konnte nicht eingelesen werden.".to_string())
+        .ok_or_else(|| "Gespeicherter Clip konnte nicht eingelesen werden.".to_string())?;
+
+        if probe_cache_dirty {
+            if let Ok(mut guard) = probe_cache_arc.lock() {
+                *guard = local_probe_cache;
+                let _ = settings::save_probe_cache(&guard);
+            }
+        }
+
+        Ok(record)
     })
     .await
     .map_err(|e| format!("Failed to save replay clip: {e}"))?

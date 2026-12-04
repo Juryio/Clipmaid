@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ffmpeg::VideoProbe;
+
 fn default_true() -> bool {
     true
 }
@@ -107,6 +109,15 @@ pub struct ClipUserMetadata {
 
 pub type MetadataStore = HashMap<String, ClipUserMetadata>;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProbeCacheEntry {
+    pub size_bytes: u64,
+    pub modified_epoch_secs: u64,
+    pub probe: VideoProbe,
+}
+
+pub type ProbeCacheStore = HashMap<String, ProbeCacheEntry>;
+
 pub fn default_clips_folder() -> String {
     #[cfg(target_os = "windows")]
     {
@@ -178,6 +189,10 @@ fn metadata_file_path_in(dir: &Path) -> PathBuf {
     dir.join("metadata.json")
 }
 
+fn probe_cache_file_path_in(dir: &Path) -> PathBuf {
+    dir.join("probe_cache.json")
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
@@ -243,6 +258,26 @@ pub fn load_metadata() -> MetadataStore {
 
 pub fn save_metadata(metadata: &MetadataStore) -> Result<(), String> {
     save_metadata_to(&config_dir(), metadata)
+}
+
+pub fn load_probe_cache_from(dir: &Path) -> ProbeCacheStore {
+    let path = probe_cache_file_path_in(dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return ProbeCacheStore::new();
+    };
+    serde_json::from_str::<ProbeCacheStore>(&raw).unwrap_or_default()
+}
+
+pub fn save_probe_cache_to(dir: &Path, cache: &ProbeCacheStore) -> Result<(), String> {
+    write_json_atomic(&probe_cache_file_path_in(dir), cache)
+}
+
+pub fn load_probe_cache() -> ProbeCacheStore {
+    load_probe_cache_from(&config_dir())
+}
+
+pub fn save_probe_cache(cache: &ProbeCacheStore) -> Result<(), String> {
+    save_probe_cache_to(&config_dir(), cache)
 }
 
 #[cfg(test)]
