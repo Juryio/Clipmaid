@@ -22,7 +22,7 @@ mod imp {
         AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+        CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_NONE,
         OPEN_EXISTING, PIPE_ACCESS_OUTBOUND,
     };
     use windows::Win32::System::Com::{
@@ -104,7 +104,7 @@ mod imp {
         unsafe {
             if let Ok(h) = CreateFileW(
                 PCWSTR(wide.as_ptr()),
-                FILE_GENERIC_WRITE.0,
+                FILE_GENERIC_READ.0,
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
@@ -232,6 +232,11 @@ mod imp {
         // Notify caller that pipe is ready and listening.
         let _ = ready_tx.send(Ok((ffmpeg_format, sample_rate, channels)));
 
+        if stop_flag.load(Ordering::Relaxed) {
+            let _ = CloseHandle(pipe_handle);
+            return Ok(());
+        }
+
         let connected =
             ConnectNamedPipe(pipe_handle, None).is_ok() || GetLastError() == ERROR_PIPE_CONNECTED;
         if !connected || stop_flag.load(Ordering::Relaxed) {
@@ -347,3 +352,27 @@ mod imp {
 }
 
 pub use imp::WasapiLoopbackPipe;
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::WasapiLoopbackPipe;
+
+    #[test]
+    fn drop_unblocks_unconnected_pipe_promptly() {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            if let Ok(pipe) = WasapiLoopbackPipe::start("default") {
+                drop(pipe);
+            }
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "WasapiLoopbackPipe::drop deadlocked waiting for unconnected pipe"
+        );
+    }
+}
