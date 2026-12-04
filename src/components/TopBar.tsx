@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
 import {
-  Bell,
   Copy,
   Minus,
   Monitor,
+  PanelRight,
   Search,
   Square,
-  Users,
   X,
 } from "lucide-react";
 import {
@@ -27,9 +26,6 @@ interface TopBarProps {
   onToggleAutoClip: () => void;
   searchQuery: string;
   onSearchChange: (value: string) => void;
-  unreadNotifications: number;
-  onNotificationClick: () => void;
-  onlineFriendsCount: number;
   showRightPanel: boolean;
   onToggleRightPanel: () => void;
 }
@@ -44,9 +40,6 @@ export function TopBar({
   onToggleAutoClip,
   searchQuery,
   onSearchChange,
-  unreadNotifications,
-  onNotificationClick,
-  onlineFriendsCount,
   showRightPanel,
   onToggleRightPanel,
 }: TopBarProps) {
@@ -164,18 +157,6 @@ export function TopBar({
 
         <button
           type="button"
-          onClick={onNotificationClick}
-          title="Benachrichtigungen"
-          className="relative flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.07] bg-[#141720] text-zinc-400 transition hover:border-white/[0.15] hover:text-zinc-100"
-        >
-          <Bell className="h-3.5 w-3.5" />
-          {unreadNotifications > 0 && (
-            <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-rose-500" />
-          )}
-        </button>
-
-        <button
-          type="button"
           onClick={onToggleRightPanel}
           title={
             showRightPanel
@@ -188,12 +169,7 @@ export function TopBar({
               : "border-white/[0.07] bg-[#141720] text-zinc-400 hover:text-zinc-100"
           }`}
         >
-          <Users className="h-3.5 w-3.5" />
-          {onlineFriendsCount > 0 && (
-            <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-violet-600 px-1 text-[10px] font-bold text-white">
-              {onlineFriendsCount}
-            </span>
-          )}
+          <PanelRight className="h-3.5 w-3.5" />
         </button>
 
         {/* Frameless window controls: Minimize, Maximize/Restore, Close */}

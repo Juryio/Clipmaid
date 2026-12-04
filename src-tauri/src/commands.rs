@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::capture::{self, AudioDevicesSnapshot, CaptureStatus, MonitorInfo, ReplayBufferManager};
 use crate::ffmpeg::{self, ExportResult, TrimExportParams};
@@ -86,6 +86,7 @@ pub struct ClipRecord {
     pub game_muted: bool,
     pub chat_muted: bool,
     pub mic_muted: bool,
+    pub audio_track_roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -106,6 +107,10 @@ pub struct UpdateClipMetadataRequest {
     pub mic_muted: Option<bool>,
 }
 
+fn default_volume_pct() -> u32 {
+    100
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrimExportRequest {
     pub file_path: String,
@@ -117,7 +122,7 @@ pub struct TrimExportRequest {
     pub game_volume_pct: u32,
     #[serde(default)]
     pub game_muted: bool,
-    #[serde(default)]
+    #[serde(default = "default_volume_pct")]
     pub chat_volume_pct: u32,
     #[serde(default)]
     pub chat_muted: bool,
@@ -183,6 +188,14 @@ fn collect_video_files(clips_dir: &Path) -> Vec<(PathBuf, bool)> {
     files
 }
 
+pub fn allow_clips_folder_scope(app_handle: &AppHandle, clips_folder: &str) {
+    if !clips_folder.trim().is_empty() {
+        let _ = app_handle
+            .asset_protocol_scope()
+            .allow_directory(Path::new(clips_folder), true);
+    }
+}
+
 fn is_path_within_folder(candidate: &Path, folder: &Path) -> bool {
     let Ok(canon_folder) = fs::canonicalize(folder) else {
         return false;
@@ -191,6 +204,20 @@ fn is_path_within_folder(candidate: &Path, folder: &Path) -> bool {
         return false;
     };
     canon_candidate.starts_with(&canon_folder)
+}
+
+fn validate_clip_path(file_path: &str, clips_folder: &str) -> Result<PathBuf, String> {
+    let target = PathBuf::from(file_path);
+    if !target.is_file() {
+        return Err("Clip-Datei wurde nicht gefunden.".to_string());
+    }
+    if !is_path_within_folder(&target, Path::new(clips_folder)) {
+        return Err(
+            "Sicherheitsprüfung fehlgeschlagen: Datei liegt außerhalb des Clipping-Ordners."
+                .to_string(),
+        );
+    }
+    Ok(target)
 }
 
 fn remove_cached_thumbnails_for(video_path: &Path, thumb_dir: &Path) {
@@ -212,7 +239,6 @@ fn remove_cached_thumbnails_for(video_path: &Path, thumb_dir: &Path) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_clip_record(
     path: &Path,
     is_export: bool,
@@ -220,9 +246,8 @@ fn build_clip_record(
     probe_enabled: bool,
     ffmpeg_enabled: bool,
     meta_store: &MetadataStore,
-    probe_cache: &mut ProbeCacheStore,
-    probe_cache_dirty: &mut bool,
-) -> Option<ClipRecord> {
+    probe_cache: &ProbeCacheStore,
+) -> Option<(ClipRecord, Option<(String, ProbeCacheEntry)>)> {
     let file_meta = fs::metadata(path).ok()?;
     let size_bytes = file_meta.len();
     let modified_epoch_secs = file_meta
@@ -250,20 +275,20 @@ fn build_clip_record(
         })
         .map(|entry| entry.probe.clone());
 
+    let mut new_probe_entry = None;
     let probe = if let Some(hit) = cached_probe {
         Some(hit)
     } else if probe_enabled {
         let probed = ffmpeg::probe_video(path).ok();
         if let Some(ref p) = probed {
-            probe_cache.insert(
+            new_probe_entry = Some((
                 key.clone(),
                 ProbeCacheEntry {
                     size_bytes,
                     modified_epoch_secs,
                     probe: p.clone(),
                 },
-            );
-            *probe_cache_dirty = true;
+            ));
         }
         probed
     } else {
@@ -311,7 +336,7 @@ fn build_clip_record(
         });
     }
 
-    Some(ClipRecord {
+    let record = ClipRecord {
         id: key,
         file_name,
         file_path,
@@ -353,7 +378,12 @@ fn build_clip_record(
         game_muted: user_meta.map(|m| m.game_muted).unwrap_or(false),
         chat_muted: user_meta.map(|m| m.chat_muted).unwrap_or(false),
         mic_muted: user_meta.map(|m| m.mic_muted).unwrap_or(false),
-    })
+        audio_track_roles: user_meta
+            .map(|m| m.audio_track_roles.clone())
+            .unwrap_or_default(),
+    };
+
+    Some((record, new_probe_entry))
 }
 
 #[tauri::command]
@@ -391,7 +421,7 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<ClipmaidSettings, Stri
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     new_settings: ClipmaidSettings,
     app_handle: AppHandle,
     state: State<'_, AppState>,
@@ -404,12 +434,21 @@ pub fn save_settings(
             .map_err(|_| "Failed to acquire settings lock".to_string())?;
         *guard = new_settings.clone();
     }
+    allow_clips_folder_scope(&app_handle, &new_settings.clips_folder);
     if let Ok(mut hk) = state.hotkeys.lock() {
         hk.start(app_handle, &new_settings);
     }
-    if let Ok(mut manager) = state.capture.lock() {
-        let _ = manager.apply_settings(&new_settings);
-    }
+
+    let capture_arc = Arc::clone(&state.capture);
+    let settings_for_capture = new_settings.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut manager) = capture_arc.lock() {
+            let _ = manager.apply_settings(&settings_for_capture);
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to apply capture settings: {e}"))?;
+
     Ok(new_settings)
 }
 
@@ -506,7 +545,7 @@ pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>, S
         .map_err(|_| "Failed to acquire metadata lock".to_string())?
         .clone();
     let probe_cache_arc = Arc::clone(&state.probe_cache);
-    let mut local_probe_cache = probe_cache_arc
+    let probe_cache_snapshot = probe_cache_arc
         .lock()
         .map_err(|_| "Failed to acquire probe cache lock".to_string())?
         .clone();
@@ -520,27 +559,57 @@ pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipRecord>, S
         let thumb_dir = clips_dir.join(".clipmaid_thumbs");
         let ffmpeg_enabled = ffmpeg::is_available();
         let probe_enabled = ffmpeg::ffprobe_available();
-        let mut probe_cache_dirty = false;
+        let video_files = collect_video_files(&clips_dir);
 
-        let mut records: Vec<ClipRecord> = collect_video_files(&clips_dir)
-            .into_iter()
-            .filter_map(|(path, is_export)| {
-                build_clip_record(
-                    &path,
-                    is_export,
-                    &thumb_dir,
-                    probe_enabled,
-                    ffmpeg_enabled,
-                    &meta_store,
-                    &mut local_probe_cache,
-                    &mut probe_cache_dirty,
-                )
-            })
-            .collect();
+        let mut records = Vec::with_capacity(video_files.len());
+        let mut new_entries = Vec::new();
 
-        if probe_cache_dirty {
+        if !video_files.is_empty() {
+            let worker_count = video_files.len().min(4);
+            let chunk_size = video_files.len().div_ceil(worker_count);
+            let meta_ref = &meta_store;
+            let cache_ref = &probe_cache_snapshot;
+            let thumb_ref = &thumb_dir;
+
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = video_files
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .filter_map(|(path, is_export)| {
+                                    build_clip_record(
+                                        path,
+                                        *is_export,
+                                        thumb_ref,
+                                        probe_enabled,
+                                        ffmpeg_enabled,
+                                        meta_ref,
+                                        cache_ref,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+
+                for handle in handles {
+                    if let Ok(chunk_results) = handle.join() {
+                        for (record, new_probe) in chunk_results {
+                            records.push(record);
+                            if let Some(entry) = new_probe {
+                                new_entries.push(entry);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        if !new_entries.is_empty() {
             if let Ok(mut guard) = probe_cache_arc.lock() {
-                *guard = local_probe_cache;
+                guard.extend(new_entries);
                 let _ = settings::save_probe_cache(&guard);
             }
         }
@@ -562,18 +631,7 @@ pub fn delete_clip(file_path: String, state: State<'_, AppState>) -> Result<(), 
         .clone();
 
     let clips_dir = PathBuf::from(&clips_folder);
-    let target = PathBuf::from(&file_path);
-
-    if !target.is_file() {
-        return Err("Clip-Datei wurde nicht gefunden.".to_string());
-    }
-
-    if !is_path_within_folder(&target, &clips_dir) {
-        return Err(
-            "Sicherheitsprüfung fehlgeschlagen: Datei liegt außerhalb des Clipping-Ordners."
-                .to_string(),
-        );
-    }
+    let target = validate_clip_path(&file_path, &clips_folder)?;
 
     fs::remove_file(&target).map_err(|e| format!("Clip konnte nicht gelöscht werden: {e}"))?;
 
@@ -670,6 +728,75 @@ pub fn update_clip_metadata(
     Ok(updated)
 }
 
+fn cleanup_old_clips_in(
+    clips_dir: &Path,
+    auto_delete_days: u32,
+    meta_store: &mut MetadataStore,
+    probe_cache: &mut ProbeCacheStore,
+) -> (CleanupResult, Vec<String>) {
+    if !clips_dir.exists() {
+        return (
+            CleanupResult {
+                deleted_count: 0,
+                freed_bytes: 0,
+            },
+            Vec::new(),
+        );
+    }
+
+    let max_age_secs = u64::from(auto_delete_days.max(1)) * 86_400;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let thumb_dir = clips_dir.join(".clipmaid_thumbs");
+    let mut deleted_count: usize = 0;
+    let mut freed_bytes: u64 = 0;
+    let mut removed_keys = Vec::new();
+
+    for (path, _) in collect_video_files(clips_dir) {
+        let key = settings::normalize_metadata_key(&path);
+        let is_favorite = meta_store.get(&key).map(|m| m.is_favorite).unwrap_or(false);
+        if is_favorite {
+            continue;
+        }
+
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(now_secs);
+
+        if now_secs.saturating_sub(modified_secs) > max_age_secs {
+            let file_len = meta.len();
+            if fs::remove_file(&path).is_ok() {
+                remove_cached_thumbnails_for(&path, &thumb_dir);
+                deleted_count += 1;
+                freed_bytes = freed_bytes.saturating_add(file_len);
+                removed_keys.push(key);
+            }
+        }
+    }
+
+    for key in &removed_keys {
+        meta_store.remove(key);
+        probe_cache.remove(key);
+    }
+
+    (
+        CleanupResult {
+            deleted_count,
+            freed_bytes,
+        },
+        removed_keys,
+    )
+}
+
 #[tauri::command]
 pub async fn cleanup_old_clips(state: State<'_, AppState>) -> Result<CleanupResult, String> {
     let current_settings = state
@@ -682,59 +809,18 @@ pub async fn cleanup_old_clips(state: State<'_, AppState>) -> Result<CleanupResu
 
     tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
-        if !clips_dir.exists() {
-            return Ok(CleanupResult {
-                deleted_count: 0,
-                freed_bytes: 0,
-            });
-        }
-
-        let max_age_secs = u64::from(current_settings.auto_delete_days.max(1)) * 86_400;
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let thumb_dir = clips_dir.join(".clipmaid_thumbs");
-        let mut deleted_count: usize = 0;
-        let mut freed_bytes: u64 = 0;
-        let mut removed_keys = Vec::new();
-
-        let meta_snapshot = meta_arc
+        let mut meta_snapshot = meta_arc
             .lock()
             .map_err(|_| "Failed to acquire metadata lock".to_string())?
             .clone();
+        let mut dummy_cache = ProbeCacheStore::new();
 
-        for (path, _) in collect_video_files(&clips_dir) {
-            let key = settings::normalize_metadata_key(&path);
-            let is_favorite = meta_snapshot
-                .get(&key)
-                .map(|m| m.is_favorite)
-                .unwrap_or(false);
-            if is_favorite {
-                continue;
-            }
-
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            let modified_secs = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(now_secs);
-
-            if now_secs.saturating_sub(modified_secs) > max_age_secs {
-                let file_len = meta.len();
-                if fs::remove_file(&path).is_ok() {
-                    remove_cached_thumbnails_for(&path, &thumb_dir);
-                    deleted_count += 1;
-                    freed_bytes = freed_bytes.saturating_add(file_len);
-                    removed_keys.push(key);
-                }
-            }
-        }
+        let (result, removed_keys) = cleanup_old_clips_in(
+            &clips_dir,
+            current_settings.auto_delete_days,
+            &mut meta_snapshot,
+            &mut dummy_cache,
+        );
 
         if !removed_keys.is_empty() {
             let mut meta_guard = meta_arc
@@ -753,18 +839,25 @@ pub async fn cleanup_old_clips(state: State<'_, AppState>) -> Result<CleanupResu
             }
         }
 
-        Ok(CleanupResult {
-            deleted_count,
-            freed_bytes,
-        })
+        Ok(result)
     })
     .await
     .map_err(|e| format!("Cleanup task failed: {e}"))?
 }
 
 #[tauri::command]
-pub async fn get_clip_waveform(file_path: String, bars: Option<usize>) -> Result<Vec<u8>, String> {
-    let target = PathBuf::from(&file_path);
+pub async fn get_clip_waveform(
+    file_path: String,
+    bars: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<u8>, String> {
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let target = validate_clip_path(&file_path, &clips_folder)?;
     let bar_count = bars.unwrap_or(32);
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -782,8 +875,15 @@ pub async fn get_clip_track_waveforms(
     file_path: String,
     track_count: Option<usize>,
     bars: Option<usize>,
+    state: State<'_, AppState>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let target = PathBuf::from(&file_path);
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let target = validate_clip_path(&file_path, &clips_folder)?;
     let count = track_count.unwrap_or(0);
     let bar_count = bars.unwrap_or(64);
 
@@ -809,9 +909,10 @@ pub async fn capture_frame_snapshot(
         .map_err(|_| "Failed to acquire settings lock".to_string())?
         .clips_folder
         .clone();
+    let target = validate_clip_path(&file_path, &output_dir)?;
 
     tauri::async_runtime::spawn_blocking(move || {
-        ffmpeg::capture_frame_snapshot(Path::new(&file_path), timestamp_sec, Path::new(&output_dir))
+        ffmpeg::capture_frame_snapshot(&target, timestamp_sec, Path::new(&output_dir))
     })
     .await
     .map_err(|e| format!("Snapshot task failed: {e}"))?
@@ -827,9 +928,18 @@ pub async fn trim_and_export_clip(
         .lock()
         .map_err(|_| "Failed to acquire settings lock".to_string())?
         .clone();
+    let target = validate_clip_path(&request.file_path, &current_settings.clips_folder)?;
+    let key = settings::normalize_metadata_key(&target);
+    let audio_track_roles = state
+        .metadata
+        .lock()
+        .map_err(|_| "Failed to acquire metadata lock".to_string())?
+        .get(&key)
+        .map(|m| m.audio_track_roles.clone())
+        .unwrap_or_default();
 
     let params = TrimExportParams {
-        input_path: PathBuf::from(&request.file_path),
+        input_path: target,
         output_dir: PathBuf::from(&current_settings.clips_folder),
         start_sec: request.start_sec,
         end_sec: request.end_sec,
@@ -841,14 +951,11 @@ pub async fn trim_and_export_clip(
         },
         game_volume_pct: request.game_volume_pct,
         game_muted: request.game_muted,
-        chat_volume_pct: if request.chat_volume_pct == 0 && !request.chat_muted {
-            100
-        } else {
-            request.chat_volume_pct
-        },
+        chat_volume_pct: request.chat_volume_pct,
         chat_muted: request.chat_muted,
         mic_volume_pct: request.mic_volume_pct,
         mic_muted: request.mic_muted,
+        audio_track_roles,
         encoder: current_settings.encoder,
     };
 
@@ -947,16 +1054,18 @@ pub async fn save_replay_clip(
 
     tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
-        let (saved_path, active_game, is_desktop) = {
+        let (saved_path, active_game, is_desktop, audio_roles) = {
             let mut manager = capture_arc
                 .lock()
                 .map_err(|_| "Failed to acquire capture lock".to_string())?;
             let status_before = manager.status();
+            let audio_roles = manager.active_audio_roles();
             let path = manager.save_clip(&clips_dir, clip_duration)?;
             (
                 path,
                 status_before.active_game,
                 status_before.capture_mode == "desktop",
+                audio_roles,
             )
         };
 
@@ -995,6 +1104,7 @@ pub async fn save_replay_clip(
                     trim_start_sec: None,
                     trim_end_sec: None,
                     badges: vec![hotkey_badge],
+                    audio_track_roles: audio_roles,
                     ..Default::default()
                 },
             );
@@ -1009,27 +1119,25 @@ pub async fn save_replay_clip(
         let ffmpeg_enabled = ffmpeg::is_available();
         let probe_enabled = ffmpeg::ffprobe_available();
 
-        let mut local_probe_cache = probe_cache_arc
+        let probe_cache_snapshot = probe_cache_arc
             .lock()
             .map_err(|_| "Failed to acquire probe cache lock".to_string())?
             .clone();
-        let mut probe_cache_dirty = false;
 
-        let record = build_clip_record(
+        let (record, new_probe) = build_clip_record(
             &saved_path,
             false,
             &thumb_dir,
             probe_enabled,
             ffmpeg_enabled,
             &meta_snapshot,
-            &mut local_probe_cache,
-            &mut probe_cache_dirty,
+            &probe_cache_snapshot,
         )
         .ok_or_else(|| "Gespeicherter Clip konnte nicht eingelesen werden.".to_string())?;
 
-        if probe_cache_dirty {
+        if let Some((k, v)) = new_probe {
             if let Ok(mut guard) = probe_cache_arc.lock() {
-                *guard = local_probe_cache;
+                guard.insert(k, v);
                 let _ = settings::save_probe_cache(&guard);
             }
         }
@@ -1041,12 +1149,16 @@ pub async fn save_replay_clip(
 }
 
 #[tauri::command]
-pub fn get_capture_status(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
-    let mut manager = state
-        .capture
-        .lock()
-        .map_err(|_| "Failed to acquire capture lock".to_string())?;
-    Ok(manager.status())
+pub async fn get_capture_status(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
+    let capture_arc = Arc::clone(&state.capture);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut manager = capture_arc
+            .lock()
+            .map_err(|_| "Failed to acquire capture lock".to_string())?;
+        Ok(manager.status())
+    })
+    .await
+    .map_err(|e| format!("Failed to get capture status: {e}"))?
 }
 
 #[tauri::command]
@@ -1089,15 +1201,7 @@ pub fn reveal_file(file_path: String, state: State<'_, AppState>) -> Result<(), 
         .clips_folder
         .clone();
 
-    let target = PathBuf::from(&file_path);
-    if !target.is_file() {
-        return Err("Datei wurde nicht gefunden.".to_string());
-    }
-
-    let clips_dir = PathBuf::from(&clips_folder);
-    if !is_path_within_folder(&target, &clips_dir) {
-        return Err("Datei liegt außerhalb des Clipping-Ordners.".to_string());
-    }
+    let target = validate_clip_path(&file_path, &clips_folder)?;
 
     #[cfg(target_os = "windows")]
     {
@@ -1134,5 +1238,146 @@ mod tests {
         assert_eq!(format_resolution_label(2560, 1440), "1440p");
         assert_eq!(format_resolution_label(1920, 1080), "1080p");
         assert_eq!(format_resolution_label(0, 0), "—");
+    }
+
+    #[test]
+    fn is_path_within_folder_rejects_outside_and_traversal_paths() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("clipmaid_path_test_{pid}"));
+        let clips_dir = root.join("clips");
+        let outside_dir = root.join("outside");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(clips_dir.join("exports")).expect("create clips/exports");
+        fs::create_dir_all(&outside_dir).expect("create outside");
+
+        let valid_clip = clips_dir.join("match.mp4");
+        let valid_export = clips_dir.join("exports").join("export.mp4");
+        let outside_file = outside_dir.join("secret.mp4");
+        fs::write(&valid_clip, b"ok").expect("write valid_clip");
+        fs::write(&valid_export, b"ok").expect("write valid_export");
+        fs::write(&outside_file, b"no").expect("write outside_file");
+
+        assert!(is_path_within_folder(&valid_clip, &clips_dir));
+        assert!(is_path_within_folder(&valid_export, &clips_dir));
+        assert!(!is_path_within_folder(&outside_file, &clips_dir));
+
+        let traversal = clips_dir.join("..").join("outside").join("secret.mp4");
+        assert!(!is_path_within_folder(&traversal, &clips_dir));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_old_clips_preserves_favorites_and_recent_files() {
+        let pid = std::process::id();
+        let clips_dir = std::env::temp_dir().join(format!("clipmaid_cleanup_test_{pid}"));
+        let _ = fs::remove_dir_all(&clips_dir);
+        fs::create_dir_all(&clips_dir).expect("create clips_dir");
+
+        let old_clip = clips_dir.join("old_non_fav.mp4");
+        let old_fav = clips_dir.join("old_fav.mp4");
+        let recent_clip = clips_dir.join("recent.mp4");
+        fs::write(&old_clip, vec![1u8; 1024]).expect("write old_clip");
+        fs::write(&old_fav, vec![2u8; 2048]).expect("write old_fav");
+        fs::write(&recent_clip, vec![3u8; 512]).expect("write recent_clip");
+
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_clip)
+            .expect("open old_clip")
+            .set_modified(old_time)
+            .expect("backdate old_clip");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_fav)
+            .expect("open old_fav")
+            .set_modified(old_time)
+            .expect("backdate old_fav");
+
+        let mut meta_store = MetadataStore::new();
+        let old_key = settings::normalize_metadata_key(&old_clip);
+        let fav_key = settings::normalize_metadata_key(&old_fav);
+        meta_store.insert(old_key.clone(), ClipUserMetadata::default());
+        meta_store.insert(
+            fav_key.clone(),
+            ClipUserMetadata {
+                is_favorite: true,
+                ..Default::default()
+            },
+        );
+
+        let mut probe_cache = ProbeCacheStore::new();
+        let dummy_probe = crate::ffmpeg::VideoProbe {
+            duration_sec: 10.0,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            video_codec: "h264".to_string(),
+            audio_tracks: 1,
+        };
+        probe_cache.insert(
+            old_key.clone(),
+            ProbeCacheEntry {
+                size_bytes: 1024,
+                modified_epoch_secs: 1,
+                probe: dummy_probe.clone(),
+            },
+        );
+        probe_cache.insert(
+            fav_key.clone(),
+            ProbeCacheEntry {
+                size_bytes: 2048,
+                modified_epoch_secs: 1,
+                probe: dummy_probe,
+            },
+        );
+
+        let (result, removed_keys) =
+            cleanup_old_clips_in(&clips_dir, 30, &mut meta_store, &mut probe_cache);
+
+        assert_eq!(result.deleted_count, 1);
+        assert_eq!(result.freed_bytes, 1024);
+        assert_eq!(removed_keys, vec![old_key.clone()]);
+        assert!(!old_clip.exists());
+        assert!(old_fav.exists());
+        assert!(recent_clip.exists());
+        assert!(!meta_store.contains_key(&old_key));
+        assert!(meta_store.contains_key(&fav_key));
+        assert!(!probe_cache.contains_key(&old_key));
+        assert!(probe_cache.contains_key(&fav_key));
+
+        let _ = fs::remove_dir_all(&clips_dir);
+    }
+
+    #[test]
+    fn trim_export_request_preserves_zero_chat_volume_and_defaults_missing_to_100() {
+        let zero_json = r#"{
+            "file_path": "clip.mp4",
+            "start_sec": 0.0,
+            "end_sec": 5.0,
+            "preset": "discord_10mb",
+            "game_volume_pct": 100,
+            "chat_volume_pct": 0,
+            "chat_muted": false,
+            "mic_volume_pct": 100,
+            "mic_muted": false
+        }"#;
+        let parsed_zero: TrimExportRequest =
+            serde_json::from_str(zero_json).expect("zero chat_volume_pct JSON should parse");
+        assert_eq!(parsed_zero.chat_volume_pct, 0);
+
+        let missing_json = r#"{
+            "file_path": "clip.mp4",
+            "start_sec": 0.0,
+            "end_sec": 5.0,
+            "preset": "discord_10mb",
+            "game_volume_pct": 100,
+            "mic_volume_pct": 100,
+            "mic_muted": false
+        }"#;
+        let parsed_missing: TrimExportRequest =
+            serde_json::from_str(missing_json).expect("missing chat_volume_pct JSON should parse");
+        assert_eq!(parsed_missing.chat_volume_pct, 100);
     }
 }

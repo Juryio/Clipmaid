@@ -40,6 +40,7 @@ pub struct TrimExportParams {
     pub chat_muted: bool,
     pub mic_volume_pct: u32,
     pub mic_muted: bool,
+    pub audio_track_roles: Vec<String>,
     pub encoder: String,
 }
 
@@ -172,15 +173,6 @@ pub fn parse_target_height(resolution: &str) -> Option<u32> {
         .parse::<u32>()
         .ok()
         .filter(|&h| (360..=4320).contains(&h))
-}
-
-/// Resolves the output file extension (`"mp4"` or `"mkv"`) from the format setting.
-pub fn clip_extension_for_format(format: &str) -> &'static str {
-    if format.to_ascii_lowercase().contains("mkv") {
-        "mkv"
-    } else {
-        "mp4"
-    }
 }
 
 /// Parses FFmpeg DirectShow device list output and returns all `(audio)` capture device names.
@@ -787,8 +779,10 @@ pub fn build_video_filter(aspect_ratio: &str, max_height_720: bool) -> Option<St
 }
 
 /// Builds FFmpeg audio filter arguments for 1, 2, or 3+ audio tracks (`Audiogerät`, `Chatgerät`, `Mikrofon`).
+#[allow(clippy::too_many_arguments)]
 pub fn build_audio_filter(
     audio_tracks: usize,
+    audio_track_roles: &[String],
     game_volume_pct: u32,
     game_muted: bool,
     chat_volume_pct: u32,
@@ -799,6 +793,47 @@ pub fn build_audio_filter(
     let game_gain = gain_factor(game_volume_pct, game_muted);
     let chat_gain = gain_factor(chat_volume_pct, chat_muted);
     let mic_gain = gain_factor(mic_volume_pct, mic_muted);
+
+    if !audio_track_roles.is_empty() {
+        let count = audio_tracks.min(audio_track_roles.len());
+        if count == 0 {
+            return None;
+        }
+        let gains: Vec<f64> = audio_track_roles[..count]
+            .iter()
+            .map(|role| match role.as_str() {
+                "game" => game_gain,
+                "chat" => chat_gain,
+                "mic" => mic_gain,
+                _ => 1.0,
+            })
+            .collect();
+
+        if count == 1 {
+            return if (gains[0] - 1.0).abs() > 1e-6 {
+                Some((
+                    vec!["-af".to_string(), format!("volume={:.2}", gains[0])],
+                    false,
+                ))
+            } else {
+                None
+            };
+        }
+
+        let mut filter_parts = Vec::with_capacity(count + 1);
+        let mut inputs = String::new();
+        for (idx, gain) in gains.iter().enumerate() {
+            filter_parts.push(format!("[0:a:{idx}]volume={gain:.2}[a{idx}]"));
+            inputs.push_str(&format!("[a{idx}]"));
+        }
+        filter_parts.push(format!(
+            "{inputs}amix=inputs={count}:duration=first:dropout_transition=0[aout]"
+        ));
+        return Some((
+            vec!["-filter_complex".to_string(), filter_parts.join(";")],
+            true,
+        ));
+    }
 
     if audio_tracks >= 3 {
         let filter = format!(
@@ -912,6 +947,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         if audio_needs_processing && audio_tracks > 0 {
             if let Some((audio_args, is_complex)) = build_audio_filter(
                 audio_tracks,
+                &params.audio_track_roles,
                 params.game_volume_pct,
                 params.game_muted,
                 params.chat_volume_pct,
@@ -988,6 +1024,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
             if audio_tracks > 0 {
                 if let Some((audio_args, is_complex)) = build_audio_filter(
                     audio_tracks,
+                    &params.audio_track_roles,
                     params.game_volume_pct,
                     params.game_muted,
                     params.chat_volume_pct,
@@ -1133,17 +1170,24 @@ mod tests {
 
     #[test]
     fn builds_multi_track_audio_filters() {
-        assert!(build_audio_filter(1, 100, false, 100, false, 100, false).is_none());
+        assert!(build_audio_filter(1, &[], 100, false, 100, false, 100, false).is_none());
 
-        let single_muted = build_audio_filter(1, 100, true, 100, false, 100, false)
+        let single_muted = build_audio_filter(1, &[], 100, true, 100, false, 100, false)
             .expect("muted single track should return filter");
         assert_eq!(single_muted.0, vec!["-af", "volume=0.00"]);
         assert!(!single_muted.1);
 
-        let three_tracks = build_audio_filter(3, 80, false, 50, false, 100, true)
+        let three_tracks = build_audio_filter(3, &[], 80, false, 50, false, 100, true)
             .expect("3-track mix should return filter_complex");
         assert!(three_tracks.1);
         assert!(three_tracks.0[1].contains("amix=inputs=3"));
+
+        // Explicit 2-track roles ["game", "chat"] must ignore mic_muted and apply chat volume.
+        let roles_two_chat = vec!["game".to_string(), "chat".to_string()];
+        let two_chat = build_audio_filter(2, &roles_two_chat, 100, false, 45, false, 100, true)
+            .expect("2-track game+chat mix should return filter_complex");
+        assert!(two_chat.1);
+        assert!(two_chat.0[1].contains("[0:a:0]volume=1.00[a0];[0:a:1]volume=0.45[a1]"));
     }
 
     #[test]
@@ -1174,14 +1218,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_capture_resolution_and_container_format() {
+    fn parses_capture_resolution() {
         assert_eq!(parse_target_height("1080p"), Some(1080));
         assert_eq!(parse_target_height("1440p"), Some(1440));
         assert_eq!(parse_target_height("4K"), Some(2160));
         assert_eq!(parse_target_height("Original"), None);
         assert_eq!(parse_target_height("Nativ"), None);
-
-        assert_eq!(clip_extension_for_format("MP4 (AV1)"), "mp4");
-        assert_eq!(clip_extension_for_format("MKV (H.265)"), "mkv");
     }
 }

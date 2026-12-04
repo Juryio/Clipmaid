@@ -20,7 +20,6 @@ export interface ClipmaidSettings {
   clips_folder: string;
   max_storage_gb: number;
   auto_delete_days: number;
-  format: string;
   resolution: string;
   fps: number;
   encoder: string;
@@ -101,6 +100,7 @@ export interface ClipRecord {
   game_muted: boolean;
   chat_muted: boolean;
   mic_muted: boolean;
+  audio_track_roles: string[];
 }
 
 export interface UpdateClipMetadataRequest {
@@ -189,6 +189,7 @@ export interface ClipItem {
   thumbnailUrl?: string;
   videoUrl?: string;
   audioTracks?: number;
+  audioTrackRoles: string[];
   description: string;
   aspectRatio: AspectRatioMode;
   gameVolumePct: number;
@@ -202,15 +203,6 @@ export interface ClipItem {
 export interface StreakDay {
   label: string;
   status: "done" | "today" | "missed";
-}
-
-export interface FriendItem {
-  id: string;
-  initials: string;
-  name: string;
-  activity: string;
-  status: "ingame" | "online" | "offline";
-  sessionTimer?: string;
 }
 
 export interface ToastMessage {

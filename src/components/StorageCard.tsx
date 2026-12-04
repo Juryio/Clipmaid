@@ -89,8 +89,8 @@ export function StorageCard({
 
         <div className="flex items-center justify-center rounded-lg border border-white/[0.06] bg-[#181b25] px-2.5 py-2 text-[11px]">
           <span className="mr-1 text-zinc-400">Format:</span>
-          <span className="font-mono font-semibold text-zinc-100">
-            {settings.format}
+          <span className="truncate font-mono font-semibold text-zinc-100">
+            MP4 · {settings.encoder}
           </span>
         </div>
       </div>

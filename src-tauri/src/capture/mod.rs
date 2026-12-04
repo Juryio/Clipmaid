@@ -94,6 +94,7 @@ pub struct ReplayBufferManager {
     active_encoder: String,
     active_game: Option<String>,
     active_region: Option<CaptureRegion>,
+    active_audio_roles: Vec<String>,
     last_settings: Option<ClipmaidSettings>,
     fullscreen_lost_since: Option<Instant>,
     segment_seconds: u32,
@@ -127,6 +128,7 @@ impl ReplayBufferManager {
             active_encoder: String::new(),
             active_game: None,
             active_region: None,
+            active_audio_roles: Vec::new(),
             last_settings: None,
             fullscreen_lost_since: None,
             segment_seconds: 2,
@@ -159,14 +161,27 @@ impl ReplayBufferManager {
         }
     }
 
-    pub fn stop(&mut self) -> CaptureStatus {
-        self.is_armed = false;
-        self.fullscreen_lost_since = None;
-        self.cleanup_process_and_buffer();
+    pub fn active_audio_roles(&self) -> Vec<String> {
+        self.active_audio_roles.clone()
+    }
+
+    fn clear_session_fields(&mut self) {
         self.started_at_epoch_secs = None;
         self.active_encoder.clear();
         self.active_game = None;
         self.active_region = None;
+        self.active_audio_roles.clear();
+        self.fullscreen_lost_since = None;
+    }
+
+    fn reset_active_session(&mut self) {
+        self.cleanup_process_and_buffer();
+        self.clear_session_fields();
+    }
+
+    pub fn stop(&mut self) -> CaptureStatus {
+        self.is_armed = false;
+        self.reset_active_session();
         self.build_status_snapshot()
     }
 
@@ -181,11 +196,7 @@ impl ReplayBufferManager {
         self.fullscreen_lost_since = None;
 
         if self.is_armed && mode_changed {
-            self.cleanup_process_and_buffer();
-            self.started_at_epoch_secs = None;
-            self.active_encoder.clear();
-            self.active_game = None;
-            self.active_region = None;
+            self.reset_active_session();
         }
 
         if self.is_armed {
@@ -200,7 +211,6 @@ impl ReplayBufferManager {
         let needs_restart = self.last_settings.as_ref().is_some_and(|prev| {
             prev.selected_monitor_id != settings.selected_monitor_id
                 || prev.resolution != settings.resolution
-                || prev.format != settings.format
                 || prev.fps != settings.fps
                 || prev.encoder != settings.encoder
                 || prev.capture_cursor != settings.capture_cursor
@@ -217,11 +227,7 @@ impl ReplayBufferManager {
         self.last_settings = Some(settings.clone());
 
         if self.is_armed && needs_restart {
-            self.cleanup_process_and_buffer();
-            self.started_at_epoch_secs = None;
-            self.active_encoder.clear();
-            self.active_game = None;
-            self.active_region = None;
+            self.reset_active_session();
             #[cfg(target_os = "windows")]
             self.sync_capture_state()?;
         }
@@ -239,11 +245,7 @@ impl ReplayBufferManager {
                 .as_ref()
                 .is_some_and(|s| s.record_microphone)
         {
-            self.cleanup_process_and_buffer();
-            self.started_at_epoch_secs = None;
-            self.active_encoder.clear();
-            self.active_game = None;
-            self.active_region = None;
+            self.reset_active_session();
             #[cfg(target_os = "windows")]
             self.sync_capture_state()?;
         }
@@ -279,7 +281,11 @@ impl ReplayBufferManager {
             .clone();
 
         let needed_segments = ((duration_sec / self.segment_seconds.max(1)).max(1)) as usize;
-        let all_segments = collect_buffer_segments(&buffer_dir);
+        let mut all_segments = collect_buffer_segments(&buffer_dir);
+        if all_segments.len() > 1 {
+            // Skip the newest segment while FFmpeg is still actively writing to it.
+            all_segments.pop();
+        }
         let selected = select_trailing_segments(&all_segments, needed_segments);
 
         if selected.is_empty() {
@@ -306,11 +312,7 @@ impl ReplayBufferManager {
         fs::write(&manifest_path, manifest_content.as_bytes())
             .map_err(|e| format!("Concat-Manifest konnte nicht geschrieben werden: {e}"))?;
 
-        let ext = self
-            .last_settings
-            .as_ref()
-            .map(|s| ffmpeg::clip_extension_for_format(&s.format))
-            .unwrap_or("mp4");
+        let ext = "mp4";
 
         let mut out_path = clips_folder.join(format!("Clipmaid_{epoch}.{ext}"));
         let mut idx = 1u32;
@@ -323,10 +325,16 @@ impl ReplayBufferManager {
         ffmpeg::configure_no_window(&mut cmd);
         cmd.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
             .arg(&manifest_path)
-            .args(["-map", "0:v?", "-map", "0:a?", "-c", "copy"]);
-        if ext == "mp4" {
-            cmd.args(["-movflags", "+faststart"]);
-        }
+            .args([
+                "-map",
+                "0:v?",
+                "-map",
+                "0:a?",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ]);
         let output = cmd.arg(&out_path).stdin(Stdio::null()).output();
 
         let _ = fs::remove_file(&manifest_path);
@@ -399,18 +407,10 @@ impl ReplayBufferManager {
         } else if self.is_child_alive() {
             let lost_at = self.fullscreen_lost_since.get_or_insert_with(Instant::now);
             if lost_at.elapsed() >= Duration::from_secs(5) {
-                self.cleanup_process_and_buffer();
-                self.started_at_epoch_secs = None;
-                self.active_encoder.clear();
-                self.active_game = None;
-                self.active_region = None;
-                self.fullscreen_lost_since = None;
+                self.reset_active_session();
             }
         } else {
-            self.started_at_epoch_secs = None;
-            self.active_encoder.clear();
-            self.active_game = None;
-            self.active_region = None;
+            self.clear_session_fields();
         }
 
         Ok(())
@@ -446,7 +446,7 @@ impl ReplayBufferManager {
         let segment_wrap = (settings.replay_buffer_seconds / seg_secs).max(5) + 3;
 
         let mic_muted = self.mic_muted.load(Ordering::Relaxed);
-        let (child, audio_pipes, codec_used) = spawn_windows_replay_process(
+        let (child, audio_pipes, codec_used, audio_roles) = spawn_windows_replay_process(
             &session_dir,
             settings,
             &region,
@@ -462,16 +462,14 @@ impl ReplayBufferManager {
         self.active_encoder = codec_used;
         self.active_game = game_title;
         self.active_region = Some(region);
+        self.active_audio_roles = audio_roles;
         Ok(())
     }
 
     fn build_status_snapshot(&mut self) -> CaptureStatus {
         let recording = self.is_child_alive();
         if !recording && self.started_at_epoch_secs.is_some() {
-            self.started_at_epoch_secs = None;
-            self.active_encoder.clear();
-            self.active_game = None;
-            self.active_region = None;
+            self.clear_session_fields();
         }
 
         let buffer_segments = self
@@ -613,7 +611,7 @@ fn spawn_windows_replay_process(
     segment_seconds: u32,
     segment_wrap: u32,
     mic_muted: bool,
-) -> Result<(Child, Vec<WasapiLoopbackPipe>, String), String> {
+) -> Result<(Child, Vec<WasapiLoopbackPipe>, String, Vec<String>), String> {
     let available = ffmpeg::detect_hardware_encoders();
     let preferred_codec = ffmpeg::map_encoder_label_to_codec(&settings.encoder, &available);
     let ts_codec = if preferred_codec.starts_with("av1_") {
@@ -646,13 +644,14 @@ fn spawn_windows_replay_process(
         None
     };
 
-    let start_loopback_pipes = || -> Vec<WasapiLoopbackPipe> {
+    let start_loopback_pipes = || -> (Vec<WasapiLoopbackPipe>, Vec<String>) {
         let mut pipes = Vec::new();
+        let mut roles = Vec::new();
         let game_dev = settings.game_audio_device.trim();
         if !game_dev.eq_ignore_ascii_case("none") {
-            if let Ok(pipe) = WasapiLoopbackPipe::start(game_dev, Arc::new(AtomicBool::new(false)))
-            {
+            if let Ok(pipe) = WasapiLoopbackPipe::start(game_dev) {
                 pipes.push(pipe);
+                roles.push("game".to_string());
             }
         }
 
@@ -662,23 +661,23 @@ fn spawn_windows_replay_process(
             && !chat_dev.eq_ignore_ascii_case("default")
             && !chat_dev.eq_ignore_ascii_case(game_dev);
         if distinct_chat {
-            if let Ok(pipe) = WasapiLoopbackPipe::start(chat_dev, Arc::new(AtomicBool::new(false)))
-            {
+            if let Ok(pipe) = WasapiLoopbackPipe::start(chat_dev) {
                 pipes.push(pipe);
+                roles.push("chat".to_string());
             }
         }
-        pipes
+        (pipes, roles)
     };
 
     let build_and_spawn = |codec: &str,
                            use_ddagrab: bool,
                            include_loopback: bool,
                            mic: Option<&str>|
-     -> Result<(Child, Vec<WasapiLoopbackPipe>), String> {
-        let pipes = if include_loopback {
+     -> Result<(Child, Vec<WasapiLoopbackPipe>, Vec<String>), String> {
+        let (pipes, mut roles) = if include_loopback {
             start_loopback_pipes()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
@@ -751,6 +750,7 @@ fn spawn_windows_replay_process(
                 &format!("audio={mic_name}"),
             ]);
             audio_input_indices.push(next_input_idx);
+            roles.push("mic".to_string());
         }
 
         if use_ddagrab {
@@ -814,7 +814,7 @@ fn spawn_windows_replay_process(
         let child = cmd
             .spawn()
             .map_err(|e| format!("Aufnahme-Prozess konnte nicht gestartet werden: {e}"))?;
-        Ok((child, pipes))
+        Ok((child, pipes, roles))
     };
 
     let prefer_ddagrab = ffmpeg::supports_ddagrab();
@@ -842,7 +842,7 @@ fn spawn_windows_replay_process(
     };
 
     for (codec, use_dda, use_loopback, mic) in attempts {
-        if let Ok((mut child, pipes)) = build_and_spawn(codec, use_dda, use_loopback, mic) {
+        if let Ok((mut child, pipes, roles)) = build_and_spawn(codec, use_dda, use_loopback, mic) {
             thread::sleep(Duration::from_millis(260));
             if !matches!(child.try_wait(), Ok(Some(_))) {
                 let label = if codec == "libx264" {
@@ -850,7 +850,7 @@ fn spawn_windows_replay_process(
                 } else {
                     codec.to_string()
                 };
-                return Ok((child, pipes, label));
+                return Ok((child, pipes, label, roles));
             }
             // Process exited immediately; drop pipes and try next fallback.
             drop(pipes);

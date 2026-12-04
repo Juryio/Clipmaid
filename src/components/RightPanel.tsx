@@ -1,25 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Film, Flame, Pause, Play, Plus, Users } from "lucide-react";
+import { Check, Film, Flame, Pause, Play } from "lucide-react";
 import { fetchClipWaveform } from "../services/tauriBridge";
 import { formatDuration, formatShortTime } from "../utils/format";
-import type { ClipItem, FriendItem, StreakDay } from "../types/clipmaid";
+import type { ClipItem, StreakDay } from "../types/clipmaid";
 
 interface RightPanelProps {
   selectedClip: ClipItem | null;
   streakDays: StreakDay[];
   currentStreak: number;
-  friends: FriendItem[];
   onOpenEditor: (clip: ClipItem) => void;
-  onAddFriendClick: () => void;
 }
 
 export function RightPanel({
   selectedClip,
   streakDays,
   currentStreak,
-  friends,
   onOpenEditor,
-  onAddFriendClick,
 }: RightPanelProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -246,70 +242,6 @@ export function RightPanel({
             </p>
             <p className="mt-0.5 text-[11px] text-zinc-500">
               Wähle einen Clip oder importiere ein Video.
-            </p>
-          </div>
-        )}
-      </section>
-
-      {/* Friends list */}
-      <section className="flex flex-1 flex-col">
-        <div className="mb-3 flex items-center justify-between px-1">
-          <h2 className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
-            Freunde
-          </h2>
-          <button
-            type="button"
-            onClick={onAddFriendClick}
-            title="Freund hinzufügen"
-            className="flex h-5 w-5 items-center justify-center rounded text-zinc-400 transition hover:bg-white/[0.06] hover:text-white"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {friends.length > 0 ? (
-          <div className="space-y-1.5">
-            {friends.map((friend) => (
-              <div
-                key={friend.id}
-                className="flex items-center justify-between gap-2.5 rounded-xl px-2 py-2 transition hover:bg-white/[0.04]"
-              >
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#23283d] text-[11px] font-bold text-zinc-200">
-                    {friend.initials}
-                    <span
-                      className={`absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full border-2 border-[#0e1017] ${
-                        friend.status === "offline"
-                          ? "bg-zinc-600"
-                          : "bg-emerald-400"
-                      }`}
-                    />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold leading-tight text-zinc-200">
-                      {friend.name}
-                    </p>
-                    <p className="mt-0.5 truncate text-[11px] text-zinc-400">
-                      {friend.activity}
-                    </p>
-                  </div>
-                </div>
-                {friend.sessionTimer && (
-                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
-                    {friend.sessionTimer}
-                  </span>
-                )}
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.07] bg-[#13151e]/50 p-4 text-center">
-            <Users className="mb-1.5 h-5 w-5 text-zinc-600" />
-            <p className="text-xs font-medium text-zinc-400">
-              Noch keine Freunde verbunden
-            </p>
-            <p className="mt-0.5 text-[11px] text-zinc-500">
-              Lokal &amp; privat — Social-Features sind optional.
             </p>
           </div>
         )}
