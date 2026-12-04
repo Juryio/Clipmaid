@@ -1,21 +1,12 @@
-import {
-  type PointerEvent as ReactPointerEvent,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Camera,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Download,
   Film,
   FolderOpen,
   Maximize2,
-  Mic,
-  Monitor,
   MoreVertical,
   PanelRightClose,
   PanelRightOpen,
@@ -27,8 +18,6 @@ import {
   Scissors,
   SkipBack,
   SkipForward,
-  Smartphone,
-  Star,
   Upload,
   Volume2,
   VolumeX,
@@ -43,6 +32,8 @@ import type {
   TrimExportRequest,
   UpdateClipMetadataRequest,
 } from "../types/clipmaid";
+import { EditorInspector } from "./EditorInspector";
+import { EditorTimeline } from "./EditorTimeline";
 
 interface EditorViewProps {
   clip: ClipItem | null;
@@ -75,8 +66,6 @@ interface EditorViewProps {
   ) => Promise<ExportResult | null>;
 }
 
-type DragTarget = "playhead" | "start" | "end" | null;
-
 export function EditorView({
   clip,
   hasPrev,
@@ -92,8 +81,6 @@ export function EditorView({
 }: EditorViewProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const timelineRef = useRef<HTMLDivElement | null>(null);
-  const dragTargetRef = useRef<DragTarget>(null);
 
   const [trimStart, setTrimStart] = useState(clip?.trimStartSec ?? 0);
   const [trimEnd, setTrimEnd] = useState(clip?.trimEndSec ?? 0);
@@ -122,6 +109,7 @@ export function EditorView({
   const [isExporting, setIsExporting] = useState(false);
   const [lastExport, setLastExport] = useState<ExportResult | null>(null);
 
+  // Reset editor local state only when switching to a different clip
   useEffect(() => {
     setTrimStart(clip?.trimStartSec ?? 0);
     setTrimEnd(clip?.trimEndSec ?? 0);
@@ -137,7 +125,11 @@ export function EditorView({
     setMicVolume(clip?.micVolumePct ?? 100);
     setMicMuted(clip?.micMuted ?? false);
     setLastExport(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clip?.id]);
 
+  // Load multi-track waveforms only when clip identity or audio streams change
+  useEffect(() => {
     let cancelled = false;
     setTrackWaveforms([]);
     if (clip?.filePath) {
@@ -154,22 +146,7 @@ export function EditorView({
     return () => {
       cancelled = true;
     };
-  }, [
-    clip?.id,
-    clip?.filePath,
-    clip?.audioTracks,
-    clip?.trimStartSec,
-    clip?.trimEndSec,
-    clip?.aspectRatio,
-    clip?.title,
-    clip?.description,
-    clip?.gameVolumePct,
-    clip?.gameMuted,
-    clip?.chatVolumePct,
-    clip?.chatMuted,
-    clip?.micVolumePct,
-    clip?.micMuted,
-  ]);
+  }, [clip?.id, clip?.filePath, clip?.audioTracks]);
 
   // Keep video element volume/mute in sync
   useEffect(() => {
@@ -179,18 +156,6 @@ export function EditorView({
   }, [masterMuted, gameMuted, gameVolume]);
 
   const safeDuration = Math.max(1, clip?.durationSec ?? 1);
-
-  const rulerTicks = useMemo(() => {
-    const step = safeDuration <= 30 ? 5 : safeDuration <= 90 ? 10 : 15;
-    const ticks: number[] = [];
-    for (let s = 0; s <= safeDuration; s += step) {
-      ticks.push(s);
-    }
-    if (ticks[ticks.length - 1] !== safeDuration) {
-      ticks.push(safeDuration);
-    }
-    return ticks;
-  }, [safeDuration]);
 
   if (!clip) {
     return (
@@ -291,67 +256,6 @@ export function EditorView({
     }
   };
 
-  const secFromPointer = (clientX: number): number => {
-    const el = timelineRef.current;
-    if (!el) return playhead;
-    const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return Math.round(ratio * safeDuration);
-  };
-
-  const handleTimelinePointerDown = (
-    e: ReactPointerEvent<HTMLDivElement>,
-    target: DragTarget,
-  ) => {
-    e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragTargetRef.current = target;
-    const sec = secFromPointer(e.clientX);
-    if (target === "start") {
-      const next = Math.min(sec, Math.max(0, trimEnd - 1));
-      setTrimStart(next);
-      seekTo(next);
-    } else if (target === "end") {
-      const next = Math.max(sec, Math.min(safeDuration, trimStart + 1));
-      setTrimEnd(next);
-    } else if (target === "playhead") {
-      seekTo(sec);
-    }
-  };
-
-  const handleTimelinePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const target = dragTargetRef.current;
-    if (!target) return;
-    const sec = secFromPointer(e.clientX);
-    if (target === "start") {
-      const next = Math.min(sec, Math.max(0, trimEnd - 1));
-      setTrimStart(next);
-      seekTo(next);
-    } else if (target === "end") {
-      const next = Math.max(sec, Math.min(safeDuration, trimStart + 1));
-      setTrimEnd(next);
-    } else if (target === "playhead") {
-      seekTo(sec);
-    }
-  };
-
-  const handleTimelinePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragTargetRef.current) return;
-    dragTargetRef.current = null;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore if not captured
-    }
-    onSaveClipDetails(clip.id, {
-      trim_start_sec: Math.round(trimStart),
-      trim_end_sec: Math.round(trimEnd),
-    });
-  };
-
-  const startPct = (trimStart / safeDuration) * 100;
-  const endPct = (trimEnd / safeDuration) * 100;
-  const playheadPct = (playhead / safeDuration) * 100;
   const createdFormatted = new Date(clip.createdAtMs).toLocaleString("de-DE", {
     day: "2-digit",
     month: "short",
@@ -360,20 +264,33 @@ export function EditorView({
     minute: "2-digit",
   });
 
-  const audioTrackCount = clip.audioTracks ?? trackWaveforms.length;
-  const track1Wave = trackWaveforms[0] ?? [];
-  const track2Wave =
-    audioTrackCount >= 3 ? (trackWaveforms[1] ?? []) : [];
-  const track3Wave =
-    audioTrackCount >= 3
-      ? (trackWaveforms[2] ?? [])
-      : audioTrackCount === 2
-        ? (trackWaveforms[1] ?? [])
-        : [];
+  const roles = clip.audioTrackRoles;
+  let track1Wave: number[] = [];
+  let track2Wave: number[] = [];
+  let track3Wave: number[] = [];
+
+  if (roles.length > 0) {
+    const gameIdx = roles.indexOf("game");
+    const chatIdx = roles.indexOf("chat");
+    const micIdx = roles.indexOf("mic");
+    if (gameIdx >= 0) track1Wave = trackWaveforms[gameIdx] ?? [];
+    if (chatIdx >= 0) track2Wave = trackWaveforms[chatIdx] ?? [];
+    if (micIdx >= 0) track3Wave = trackWaveforms[micIdx] ?? [];
+  } else {
+    const audioTrackCount = clip.audioTracks ?? trackWaveforms.length;
+    track1Wave = trackWaveforms[0] ?? [];
+    track2Wave = audioTrackCount >= 3 ? (trackWaveforms[1] ?? []) : [];
+    track3Wave =
+      audioTrackCount >= 3
+        ? (trackWaveforms[2] ?? [])
+        : audioTrackCount === 2
+          ? (trackWaveforms[1] ?? [])
+          : [];
+  }
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden bg-[#0b0c10]">
-      {/* Top Clip Metadata Bar (SteelSeries Moments style) */}
+      {/* Top Clip Metadata Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#10121a] px-4 py-2 text-xs">
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="flex items-center gap-1">
@@ -509,140 +426,27 @@ export function EditorView({
           </button>
         </div>
 
-        {/* Right Inspector Panel (Canvas Size, Clip Details, Export) */}
         {inspectorOpen && (
-          <aside className="flex w-[270px] shrink-0 flex-col gap-4 overflow-y-auto border-l border-white/[0.06] bg-[#11131b] p-4">
-            {/* LEINWANDGRÖSSE */}
-            <div>
-              <h2 className="mb-2 text-[11px] font-bold tracking-wider text-zinc-400 uppercase">
-                Leinwandgröße
-              </h2>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAspectRatio("original");
-                    onSaveClipDetails(clip.id, { aspect_ratio: "original" });
-                  }}
-                  className={`flex flex-col items-center gap-1.5 rounded-xl border p-3 text-xs font-medium transition ${
-                    aspectRatio === "original"
-                      ? "border-emerald-400/70 bg-emerald-500/10 text-white"
-                      : "border-white/[0.07] bg-[#161923] text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  <Monitor className="h-5 w-5" />
-                  Original
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAspectRatio("9:16");
-                    onSaveClipDetails(clip.id, { aspect_ratio: "9:16" });
-                  }}
-                  className={`flex flex-col items-center gap-1.5 rounded-xl border p-3 text-xs font-medium transition ${
-                    aspectRatio === "9:16"
-                      ? "border-emerald-400/70 bg-emerald-500/10 text-white"
-                      : "border-white/[0.07] bg-[#161923] text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  <Smartphone className="h-5 w-5" />
-                  9:16
-                </button>
-              </div>
-            </div>
-
-            {/* CLIP-DETAILS */}
-            <div className="space-y-3 border-t border-white/[0.06] pt-3">
-              <h2 className="text-[11px] font-bold tracking-wider text-zinc-400 uppercase">
-                Clip-Details
-              </h2>
-
-              <label className="block text-[11px] text-zinc-400">
-                Titel
-                <input
-                  type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  onBlur={handleSaveEdits}
-                  className="mt-1 w-full rounded-lg border border-white/[0.08] bg-[#0e1017] px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-violet-500/60"
-                />
-              </label>
-
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] text-zinc-400">Favorit / Tag</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onSaveClipDetails(clip.id, { is_favorite: !clip.isFavorite })
-                  }
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs transition ${
-                    clip.isFavorite
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                      : "border-white/[0.08] bg-[#0e1017] text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  <Star
-                    className={`h-3.5 w-3.5 ${clip.isFavorite ? "fill-amber-400" : ""}`}
-                  />
-                  {clip.isFavorite ? "Favorit" : "Markieren"}
-                </button>
-              </div>
-
-              <label className="block text-[11px] text-zinc-400">
-                Beschreibung
-                <textarea
-                  rows={3}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  onBlur={handleSaveEdits}
-                  placeholder="Beschreibung hier eingeben"
-                  className="mt-1 w-full resize-none rounded-lg border border-white/[0.08] bg-[#0e1017] px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 outline-none focus:border-violet-500/60"
-                />
-              </label>
-            </div>
-
-            {/* EXPORT PRESET */}
-            <div className="space-y-2.5 border-t border-white/[0.06] pt-3">
-              <h2 className="text-[11px] font-bold tracking-wider text-zinc-400 uppercase">
-                Export-Ziel
-              </h2>
-              <select
-                value={exportPreset}
-                onChange={(e) =>
-                  setExportPreset(
-                    e.target.value as TrimExportRequest["preset"],
-                  )
-                }
-                className="w-full rounded-lg border border-white/[0.08] bg-[#0e1017] px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-violet-500/60"
-              >
-                <option value="discord_10mb">Discord (10 MB)</option>
-                <option value="discord_25mb">Discord Nitro (25 MB)</option>
-                <option value="lossless">Original Lossless (Stream Copy)</option>
-              </select>
-
-              {lastExport && (
-                <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-[11px] text-emerald-100">
-                  <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    Export fertig (
-                    {(lastExport.size_bytes / (1024 * 1024)).toFixed(2)} MB)
-                  </div>
-                  <p className="mt-1 truncate text-zinc-300">
-                    {lastExport.file_name}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => onRevealFile(lastExport.output_path)}
-                    className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-300 hover:underline"
-                  >
-                    <FolderOpen className="h-3 w-3" />
-                    Im Explorer öffnen
-                  </button>
-                </div>
-              )}
-            </div>
-          </aside>
+          <EditorInspector
+            clip={clip}
+            aspectRatio={aspectRatio}
+            title={title}
+            description={description}
+            exportPreset={exportPreset}
+            lastExport={lastExport}
+            onChangeAspectRatio={(mode) => {
+              setAspectRatio(mode);
+              onSaveClipDetails(clip.id, { aspect_ratio: mode });
+            }}
+            onChangeTitle={setTitle}
+            onChangeDescription={setDescription}
+            onCommitDetails={handleSaveEdits}
+            onToggleFavorite={() =>
+              onSaveClipDetails(clip.id, { is_favorite: !clip.isFavorite })
+            }
+            onChangeExportPreset={setExportPreset}
+            onRevealFile={onRevealFile}
+          />
         )}
       </div>
 
@@ -801,278 +605,58 @@ export function EditorView({
         </div>
       </div>
 
-      {/* Bottom 4-Lane Synchronized Multi-Track Timeline */}
-      <div className="flex shrink-0 border-t border-white/[0.06] bg-[#0e1017] select-none">
-        {/* Left Track Headers & Sliders */}
-        <div className="flex w-[210px] shrink-0 flex-col border-r border-white/[0.06] bg-[#10121a]">
-          <div className="flex h-7 items-center justify-between border-b border-white/[0.06] px-3 font-mono text-[11px] text-zinc-300">
-            <span>
-              {formatShortTime(playhead)} / {formatShortTime(clip.durationSec)}
-            </span>
-          </div>
-
-          <div className="flex h-10 items-center px-3 text-xs font-medium text-zinc-200 border-b border-white/[0.05]">
-            Clip-Spur
-          </div>
-
-          {/* Track 1: Audiogerät (Emerald) */}
-          <div className="flex h-11 flex-col justify-center border-b border-white/[0.05] px-3">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-medium text-emerald-400">Audiogerät</span>
-              <span className="font-mono text-[10px] text-zinc-400">
-                {gameMuted ? "Stumm" : `${gameVolume}%`}
-              </span>
-            </div>
-            <div className="mt-1 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !gameMuted;
-                  setGameMuted(next);
-                  onSaveClipDetails(clip.id, { game_muted: next });
-                }}
-                className="text-zinc-400 hover:text-white"
-              >
-                {gameMuted ? (
-                  <VolumeX className="h-3 w-3 text-rose-400" />
-                ) : (
-                  <Volume2 className="h-3 w-3 text-emerald-400" />
-                )}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={200}
-                disabled={gameMuted}
-                value={gameMuted ? 0 : gameVolume}
-                onChange={(e) => setGameVolume(Number(e.target.value))}
-                onMouseUp={() =>
-                  onSaveClipDetails(clip.id, { game_volume_pct: gameVolume })
-                }
-                className="h-1 flex-1 accent-emerald-400 disabled:opacity-40"
-              />
-            </div>
-          </div>
-
-          {/* Track 2: Chatgerät (Sky Blue) */}
-          <div className="flex h-11 flex-col justify-center border-b border-white/[0.05] px-3">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-medium text-sky-400">Chatgerät</span>
-              <span className="font-mono text-[10px] text-zinc-400">
-                {chatMuted ? "Stumm" : `${chatVolume}%`}
-              </span>
-            </div>
-            <div className="mt-1 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !chatMuted;
-                  setChatMuted(next);
-                  onSaveClipDetails(clip.id, { chat_muted: next });
-                }}
-                className="text-zinc-400 hover:text-white"
-              >
-                {chatMuted ? (
-                  <VolumeX className="h-3 w-3 text-rose-400" />
-                ) : (
-                  <Volume2 className="h-3 w-3 text-sky-400" />
-                )}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={200}
-                disabled={chatMuted}
-                value={chatMuted ? 0 : chatVolume}
-                onChange={(e) => setChatVolume(Number(e.target.value))}
-                onMouseUp={() =>
-                  onSaveClipDetails(clip.id, { chat_volume_pct: chatVolume })
-                }
-                className="h-1 flex-1 accent-sky-400 disabled:opacity-40"
-              />
-            </div>
-          </div>
-
-          {/* Track 3: Mikrofon (Amber) */}
-          <div className="flex h-11 flex-col justify-center px-3">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-medium text-amber-400">Mikrofon</span>
-              <span className="font-mono text-[10px] text-zinc-400">
-                {micMuted ? "Stumm" : `${micVolume}%`}
-              </span>
-            </div>
-            <div className="mt-1 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !micMuted;
-                  setMicMuted(next);
-                  onSaveClipDetails(clip.id, { mic_muted: next });
-                }}
-                className="text-zinc-400 hover:text-white"
-              >
-                {micMuted ? (
-                  <VolumeX className="h-3 w-3 text-rose-400" />
-                ) : (
-                  <Mic className="h-3 w-3 text-amber-400" />
-                )}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={200}
-                disabled={micMuted}
-                value={micMuted ? 0 : micVolume}
-                onChange={(e) => setMicVolume(Number(e.target.value))}
-                onMouseUp={() =>
-                  onSaveClipDetails(clip.id, { mic_volume_pct: micVolume })
-                }
-                className="h-1 flex-1 accent-amber-400 disabled:opacity-40"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Right Interactive Timeline Canvas */}
-        <div
-          ref={timelineRef}
-          onPointerDown={(e) => handleTimelinePointerDown(e, "playhead")}
-          onPointerMove={handleTimelinePointerMove}
-          onPointerUp={handleTimelinePointerUp}
-          className="relative flex-1 cursor-pointer overflow-hidden bg-[#0b0d13]"
-        >
-          {/* Ruler */}
-          <div className="relative h-7 border-b border-white/[0.06] bg-[#10121a]">
-            {rulerTicks.map((tick) => {
-              const leftPct = (tick / safeDuration) * 100;
-              return (
-                <div
-                  key={tick}
-                  style={{ left: `${leftPct}%` }}
-                  className="absolute top-0 flex h-full -translate-x-1/2 flex-col items-center justify-end pb-1"
-                >
-                  <span className="font-mono text-[10px] text-zinc-500">
-                    {formatShortTime(tick)}
-                  </span>
-                  <span className="mt-0.5 h-1.5 w-[1px] bg-zinc-600" />
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Lane 0: Video Trim Track */}
-          <div className="relative h-10 border-b border-white/[0.05] bg-[#131621]/60">
-            <div
-              style={{
-                left: `${startPct}%`,
-                width: `${Math.max(1, endPct - startPct)}%`,
-              }}
-              className="absolute inset-y-1 rounded border-y-2 border-emerald-400/80 bg-emerald-500/10"
-            />
-          </div>
-
-          {/* Lane 1: Audiogerät (Emerald) */}
-          <div
-            className={`relative flex h-11 items-center gap-[2px] border-b border-white/[0.05] px-1 transition ${
-              gameMuted ? "opacity-30" : "bg-emerald-950/25"
-            }`}
-          >
-            {track1Wave.length > 0 ? (
-              track1Wave.map((peak, idx) => (
-                <span
-                  key={idx}
-                  className="flex-1 rounded-full bg-emerald-400/80"
-                  style={{ height: `${Math.max(10, peak * 0.78)}%` }}
-                />
-              ))
-            ) : (
-              <div className="h-[2px] w-full rounded bg-emerald-500/40" />
-            )}
-          </div>
-
-          {/* Lane 2: Chatgerät (Sky Blue) */}
-          <div
-            className={`relative flex h-11 items-center gap-[2px] border-b border-white/[0.05] px-1 transition ${
-              chatMuted || track2Wave.length === 0
-                ? "opacity-45 bg-sky-950/15"
-                : "bg-sky-950/25"
-            }`}
-          >
-            {track2Wave.length > 0 ? (
-              track2Wave.map((peak, idx) => (
-                <span
-                  key={idx}
-                  className="flex-1 rounded-full bg-sky-400/85"
-                  style={{ height: `${Math.max(10, peak * 0.78)}%` }}
-                />
-              ))
-            ) : (
-              <div className="flex w-full items-center justify-center">
-                <span className="h-[2px] w-full rounded bg-sky-500/35" />
-              </div>
-            )}
-          </div>
-
-          {/* Lane 3: Mikrofon (Amber) */}
-          <div
-            className={`relative flex h-11 items-center gap-[2px] px-1 transition ${
-              micMuted || track3Wave.length === 0
-                ? "opacity-45 bg-amber-950/15"
-                : "bg-amber-950/25"
-            }`}
-          >
-            {track3Wave.length > 0 ? (
-              track3Wave.map((peak, idx) => (
-                <span
-                  key={idx}
-                  className="flex-1 rounded-full bg-amber-400/85"
-                  style={{ height: `${Math.max(10, peak * 0.78)}%` }}
-                />
-              ))
-            ) : (
-              <div className="h-[2px] w-full rounded bg-amber-500/35" />
-            )}
-          </div>
-
-          {/* Dimmed Excluded Left & Right Trim Zones */}
-          <div
-            style={{ width: `${startPct}%` }}
-            className="pointer-events-none absolute top-7 bottom-0 left-0 bg-black/55"
-          />
-          <div
-            style={{ left: `${endPct}%`, right: 0 }}
-            className="pointer-events-none absolute top-7 bottom-0 bg-black/55"
-          />
-
-          {/* Draggable Trim Start Bracket */}
-          <div
-            onPointerDown={(e) => handleTimelinePointerDown(e, "start")}
-            style={{ left: `${startPct}%` }}
-            title="Start-Schnittpunkt verschieben"
-            className="absolute top-7 bottom-0 z-10 w-2.5 -translate-x-1/2 cursor-ew-resize bg-emerald-400/90 hover:bg-emerald-300"
-          >
-            <div className="mx-auto mt-2 h-6 w-0.5 rounded bg-zinc-950/70" />
-          </div>
-
-          {/* Draggable Trim End Bracket */}
-          <div
-            onPointerDown={(e) => handleTimelinePointerDown(e, "end")}
-            style={{ left: `${endPct}%` }}
-            title="End-Schnittpunkt verschieben"
-            className="absolute top-7 bottom-0 z-10 w-2.5 -translate-x-1/2 cursor-ew-resize bg-emerald-400/90 hover:bg-emerald-300"
-          >
-            <div className="mx-auto mt-2 h-6 w-0.5 rounded bg-zinc-950/70" />
-          </div>
-
-          {/* Synchronized White Playhead Needle across all 4 lanes */}
-          <div
-            style={{ left: `${playheadPct}%` }}
-            className="pointer-events-none absolute top-5 bottom-0 z-20 w-[2px] -translate-x-1/2 bg-white shadow-[0_0_8px_rgba(255,255,255,0.65)]"
-          >
-            <div className="mx-auto -mt-0.5 h-2.5 w-2.5 rotate-45 bg-white" />
-          </div>
-        </div>
-      </div>
+      <EditorTimeline
+        durationSec={clip.durationSec}
+        safeDuration={safeDuration}
+        playhead={playhead}
+        trimStart={trimStart}
+        trimEnd={trimEnd}
+        gameVolume={gameVolume}
+        gameMuted={gameMuted}
+        chatVolume={chatVolume}
+        chatMuted={chatMuted}
+        micVolume={micVolume}
+        micMuted={micMuted}
+        track1Wave={track1Wave}
+        track2Wave={track2Wave}
+        track3Wave={track3Wave}
+        onSeek={seekTo}
+        onChangeTrimStart={setTrimStart}
+        onChangeTrimEnd={setTrimEnd}
+        onCommitTrim={(startSec, endSec) =>
+          onSaveClipDetails(clip.id, {
+            trim_start_sec: Math.round(startSec),
+            trim_end_sec: Math.round(endSec),
+          })
+        }
+        onChangeGameVolume={setGameVolume}
+        onCommitGameVolume={(vol) =>
+          onSaveClipDetails(clip.id, { game_volume_pct: vol })
+        }
+        onToggleGameMute={() => {
+          const next = !gameMuted;
+          setGameMuted(next);
+          onSaveClipDetails(clip.id, { game_muted: next });
+        }}
+        onChangeChatVolume={setChatVolume}
+        onCommitChatVolume={(vol) =>
+          onSaveClipDetails(clip.id, { chat_volume_pct: vol })
+        }
+        onToggleChatMute={() => {
+          const next = !chatMuted;
+          setChatMuted(next);
+          onSaveClipDetails(clip.id, { chat_muted: next });
+        }}
+        onChangeMicVolume={setMicVolume}
+        onCommitMicVolume={(vol) =>
+          onSaveClipDetails(clip.id, { mic_volume_pct: vol })
+        }
+        onToggleMicMute={() => {
+          const next = !micMuted;
+          setMicMuted(next);
+          onSaveClipDetails(clip.id, { mic_muted: next });
+        }}
+      />
     </div>
   );
 }

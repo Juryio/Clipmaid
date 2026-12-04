@@ -14,7 +14,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
-tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -23,8 +22,6 @@ windows = { version = "0.58", features = [
     "Graphics_Capture",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security",

@@ -4,7 +4,6 @@ export const DEFAULT_SETTINGS: ClipmaidSettings = {
   clips_folder: "",
   max_storage_gb: 250,
   auto_delete_days: 30,
-  format: "MP4 (AV1)",
   resolution: "1440p",
   fps: 60,
   encoder: "NVENC AV1",

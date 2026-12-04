@@ -10,10 +10,10 @@ pub mod settings;
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(commands::AppState::default())
-        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let state = app.state::<commands::AppState>();
             let current_settings = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
+            commands::allow_clips_folder_scope(app.handle(), &current_settings.clips_folder);
 
             if let Ok(mut hk) = state.hotkeys.lock() {
                 hk.start(app.handle().clone(), &current_settings);

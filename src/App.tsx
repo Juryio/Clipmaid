@@ -51,7 +51,6 @@ import type {
   ClipmaidSettings,
   ClipRecord,
   ExportResult,
-  FriendItem,
   MonitorInfo,
   NavTab,
   StorageStats,
@@ -102,6 +101,7 @@ function clipRecordToItem(record: ClipRecord): ClipItem {
     thumbnailUrl: toAssetUrl(record.thumbnail_path),
     videoUrl: toAssetUrl(record.file_path),
     audioTracks: record.audio_tracks,
+    audioTrackRoles: record.audio_track_roles ?? [],
     description: record.description ?? "",
     aspectRatio: record.aspect_ratio === "9:16" ? "9:16" : "original",
     gameVolumePct: record.game_volume_pct ?? 100,
@@ -144,9 +144,18 @@ export default function App() {
   const [showRightPanel, setShowRightPanel] = useState(true);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
-  const friends: FriendItem[] = [];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const blobUrlsRef = useRef<Set<string>>(new Set());
+  const isSavingClipRef = useRef(false);
+
+  useEffect(() => {
+    const urls = blobUrlsRef.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
 
   const pushToast = useCallback(
     (text: string, tone: ToastMessage["tone"] = "info") => {
@@ -255,7 +264,8 @@ export default function App() {
   }, [isRecording]);
 
   const handleSaveReplayClip = useCallback(async () => {
-    if (!isRecording || isSavingClip) return;
+    if (isSavingClipRef.current) return;
+    isSavingClipRef.current = true;
     setIsSavingClip(true);
     try {
       const record = await saveReplayClip(settings.replay_buffer_seconds);
@@ -273,9 +283,10 @@ export default function App() {
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
     } finally {
+      isSavingClipRef.current = false;
       setIsSavingClip(false);
     }
-  }, [isRecording, isSavingClip, pushToast, settings.replay_buffer_seconds]);
+  }, [pushToast, settings.replay_buffer_seconds]);
 
   const handleToggleDesktopCapture = useCallback(async () => {
     const nextEnabled = !settings.desktop_capture_enabled;
@@ -311,6 +322,20 @@ export default function App() {
     }
   }, [pushToast]);
 
+  const hotkeyHandlersRef = useRef({
+    saveClip: handleSaveReplayClip,
+    toggleDesktop: handleToggleDesktopCapture,
+    toggleMicMute: handleToggleMicMute,
+  });
+
+  useEffect(() => {
+    hotkeyHandlersRef.current = {
+      saveClip: handleSaveReplayClip,
+      toggleDesktop: handleToggleDesktopCapture,
+      toggleMicMute: handleToggleMicMute,
+    };
+  }, [handleSaveReplayClip, handleToggleDesktopCapture, handleToggleMicMute]);
+
   // Native Windows global hotkeys (work even while fullscreen games have focus)
   useEffect(() => {
     let active = true;
@@ -319,11 +344,11 @@ export default function App() {
     void onGlobalHotkey((action) => {
       if (!active) return;
       if (action === "save_clip") {
-        void handleSaveReplayClip();
+        void hotkeyHandlersRef.current.saveClip();
       } else if (action === "toggle_desktop_capture") {
-        void handleToggleDesktopCapture();
+        void hotkeyHandlersRef.current.toggleDesktop();
       } else if (action === "toggle_mic_mute") {
-        void handleToggleMicMute();
+        void hotkeyHandlersRef.current.toggleMicMute();
       }
     }).then((fn) => {
       if (active) {
@@ -337,11 +362,7 @@ export default function App() {
       active = false;
       if (unlisten) unlisten();
     };
-  }, [
-    handleSaveReplayClip,
-    handleToggleDesktopCapture,
-    handleToggleMicMute,
-  ]);
+  }, []);
 
   const selectedClip = useMemo(
     () => clips.find((c) => c.id === selectedClipId) ?? clips[0] ?? null,
@@ -520,6 +541,11 @@ export default function App() {
       return;
     }
 
+    if (target.videoUrl?.startsWith("blob:")) {
+      URL.revokeObjectURL(target.videoUrl);
+      blobUrlsRef.current.delete(target.videoUrl);
+    }
+
     setClips((prev) => {
       const next = prev.filter((c) => c.id !== clipId);
       if (selectedClipId === clipId) {
@@ -647,6 +673,7 @@ export default function App() {
     if (!file) return;
 
     const url = URL.createObjectURL(file);
+    blobUrlsRef.current.add(url);
     const sizeMb = Math.max(1, Math.round(file.size / (1024 * 1024)));
     const cleanTitle = file.name.replace(/\.[^/.]+$/, "");
     const clipId = `import-${Date.now()}`;
@@ -654,6 +681,11 @@ export default function App() {
     const probe = document.createElement("video");
     probe.preload = "metadata";
     probe.src = url;
+    probe.onerror = () => {
+      URL.revokeObjectURL(url);
+      blobUrlsRef.current.delete(url);
+      pushToast("Videodatei konnte nicht geladen werden.", "warning");
+    };
     probe.onloadedmetadata = () => {
       const durationSec = Math.max(1, Math.round(probe.duration || 0));
       const resolution =
@@ -675,6 +707,7 @@ export default function App() {
         isFavorite: false,
         badges: [{ label: "Import", tone: "desktop" }],
         videoUrl: url,
+        audioTrackRoles: [],
         description: "",
         aspectRatio: "original",
         gameVolumePct: 100,
@@ -736,11 +769,6 @@ export default function App() {
           onToggleAutoClip={() => void handleToggleAutoClip()}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
-          unreadNotifications={0}
-          onNotificationClick={() =>
-            pushToast("Keine neuen Benachrichtigungen.", "info")
-          }
-          onlineFriendsCount={friends.length}
           showRightPanel={showRightPanel}
           onToggleRightPanel={() => setShowRightPanel((v) => !v)}
         />
@@ -940,11 +968,7 @@ export default function App() {
               selectedClip={selectedClip}
               streakDays={streakDays}
               currentStreak={currentStreak}
-              friends={friends}
               onOpenEditor={handleOpenEditor}
-              onAddFriendClick={() =>
-                pushToast("Freundes-System ist noch nicht verbunden.", "info")
-              }
             />
           )}
         </div>

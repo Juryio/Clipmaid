@@ -34,7 +34,6 @@ pub struct ClipmaidSettings {
     pub clips_folder: String,
     pub max_storage_gb: f64,
     pub auto_delete_days: u32,
-    pub format: String,
     pub resolution: String,
     pub fps: u32,
     pub encoder: String,
@@ -66,7 +65,6 @@ impl Default for ClipmaidSettings {
             clips_folder: default_clips_folder(),
             max_storage_gb: 250.0,
             auto_delete_days: 30,
-            format: "MP4 (AV1)".to_string(),
             resolution: "1440p".to_string(),
             fps: 60,
             encoder: "NVENC AV1".to_string(),
@@ -105,6 +103,7 @@ pub struct ClipUserMetadata {
     pub game_muted: bool,
     pub chat_muted: bool,
     pub mic_muted: bool,
+    pub audio_track_roles: Vec<String>,
 }
 
 pub type MetadataStore = HashMap<String, ClipUserMetadata>;
@@ -210,12 +209,40 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
     fs::write(&tmp_path, json.as_bytes())
         .map_err(|e| format!("Failed to write temp config '{}': {e}", tmp_path.display()))?;
 
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let src: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src.as_ptr()),
+                PCWSTR(dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|e| format!("Failed to finalize config '{}': {e}", path.display()))?;
     }
 
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("Failed to finalize config '{}': {e}", path.display()))?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(&tmp_path, path)
+            .map_err(|e| format!("Failed to finalize config '{}': {e}", path.display()))?;
+    }
 
     Ok(())
 }
@@ -332,7 +359,6 @@ mod tests {
             clips_folder: "D:/Captures/Games".to_string(),
             max_storage_gb: 500.0,
             auto_delete_days: 14,
-            format: "MP4 (H.265)".to_string(),
             resolution: "1080p".to_string(),
             fps: 120,
             encoder: "NVENC HEVC".to_string(),
@@ -380,6 +406,7 @@ mod tests {
                 game_muted: false,
                 chat_muted: false,
                 mic_muted: true,
+                audio_track_roles: vec!["game".to_string(), "mic".to_string()],
             },
         );
 

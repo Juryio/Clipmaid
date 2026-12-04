@@ -9,7 +9,7 @@ mod imp {
     use std::sync::mpsc;
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
@@ -42,20 +42,18 @@ mod imp {
         pub sample_rate: u32,
         pub channels: u16,
         stop_flag: Arc<AtomicBool>,
-        muted_flag: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
 
     impl WasapiLoopbackPipe {
         /// Starts a WASAPI loopback capture thread for `device_id` (`"default"` or empty for system default).
         /// Returns once the audio endpoint format is probed and the named pipe is listening.
-        pub fn start(device_id: &str, muted_flag: Arc<AtomicBool>) -> Result<Self, String> {
+        pub fn start(device_id: &str) -> Result<Self, String> {
             let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
             let pipe_path = format!(r"\\.\pipe\clipmaid_wasapi_{}_{}", std::process::id(), seq);
 
             let stop_flag = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop_flag);
-            let thread_muted = Arc::clone(&muted_flag);
             let thread_pipe_path = pipe_path.clone();
             let target_device = device_id.trim().to_string();
 
@@ -64,13 +62,7 @@ mod imp {
             let handle = thread::Builder::new()
                 .name(format!("clipmaid-wasapi-{seq}"))
                 .spawn(move || {
-                    run_loopback_thread(
-                        &target_device,
-                        &thread_pipe_path,
-                        thread_stop,
-                        thread_muted,
-                        ready_tx,
-                    );
+                    run_loopback_thread(&target_device, &thread_pipe_path, thread_stop, ready_tx);
                 })
                 .map_err(|e| format!("Failed to spawn WASAPI loopback thread: {e}"))?;
 
@@ -84,13 +76,8 @@ mod imp {
                 sample_rate,
                 channels,
                 stop_flag,
-                muted_flag,
                 handle: Some(handle),
             })
-        }
-
-        pub fn set_muted(&self, muted: bool) {
-            self.muted_flag.store(muted, Ordering::Relaxed);
         }
     }
 
@@ -152,7 +139,6 @@ mod imp {
         device_id: &str,
         pipe_path: &str,
         stop_flag: Arc<AtomicBool>,
-        muted_flag: Arc<AtomicBool>,
         ready_tx: mpsc::Sender<Result<(&'static str, u32, u16), String>>,
     ) {
         unsafe {
@@ -163,8 +149,7 @@ mod imp {
                 return;
             }
 
-            let result =
-                run_loopback_inner(device_id, pipe_path, &stop_flag, &muted_flag, &ready_tx);
+            let result = run_loopback_inner(device_id, pipe_path, &stop_flag, &ready_tx);
             if let Err(err) = result {
                 let _ = ready_tx.send(Err(err));
             }
@@ -179,7 +164,6 @@ mod imp {
         device_id: &str,
         pipe_path: &str,
         stop_flag: &AtomicBool,
-        muted_flag: &AtomicBool,
         ready_tx: &mpsc::Sender<Result<(&'static str, u32, u16), String>>,
     ) -> Result<(), String> {
         let enumerator: IMMDeviceEnumerator =
@@ -262,20 +246,27 @@ mod imp {
             return Ok(());
         }
 
-        // 10ms silence chunk to keep FFmpeg audio clock advancing when desktop is silent.
-        let frames_per_10ms = ((sample_rate as usize) / 100).max(1);
-        let silence_10ms = vec![0u8; frames_per_10ms * block_align];
         let mut silence_buf: Vec<u8> = Vec::new();
+        let mut last_idle_tick = Instant::now();
 
         'capture: while !stop_flag.load(Ordering::Relaxed) {
             let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
 
             if packet_len == 0 {
-                // Render endpoint is currently idle; emit 10ms of silence so FFmpeg never stalls.
-                if !write_all_pipe(pipe_handle, &silence_10ms) {
+                // Render endpoint is currently idle; emit wall-clock silence so FFmpeg stays in sync.
+                thread::sleep(Duration::from_millis(10));
+                let elapsed = last_idle_tick.elapsed();
+                last_idle_tick = Instant::now();
+                let silence_frames = ((f64::from(sample_rate) * elapsed.as_secs_f64()).round()
+                    as usize)
+                    .clamp(1, (sample_rate as usize) / 4);
+                let byte_len = silence_frames * block_align;
+                if silence_buf.len() < byte_len {
+                    silence_buf.resize(byte_len, 0);
+                }
+                if !write_all_pipe(pipe_handle, &silence_buf[..byte_len]) {
                     break 'capture;
                 }
-                thread::sleep(Duration::from_millis(10));
                 continue;
             }
 
@@ -292,9 +283,8 @@ mod imp {
                 }
 
                 let byte_len = (num_frames as usize) * block_align;
-                let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                    || muted_flag.load(Ordering::Relaxed)
-                    || data_ptr.is_null();
+                let is_silent =
+                    (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
 
                 let write_ok = if byte_len == 0 {
                     true
@@ -317,6 +307,7 @@ mod imp {
                 packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
             }
 
+            last_idle_tick = Instant::now();
             thread::sleep(Duration::from_millis(5));
         }
 
@@ -341,9 +332,6 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
-
     pub struct WasapiLoopbackPipe {
         pub pipe_path: String,
         pub ffmpeg_format: &'static str,
@@ -352,11 +340,9 @@ mod imp {
     }
 
     impl WasapiLoopbackPipe {
-        pub fn start(_device_id: &str, _muted_flag: Arc<AtomicBool>) -> Result<Self, String> {
+        pub fn start(_device_id: &str) -> Result<Self, String> {
             Err("WASAPI loopback is only supported on Windows".to_string())
         }
-
-        pub fn set_muted(&self, _muted: bool) {}
     }
 }
 
