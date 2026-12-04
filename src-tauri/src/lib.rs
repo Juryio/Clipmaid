@@ -30,6 +30,12 @@ pub fn run() {
                 });
             }
 
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.center();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
