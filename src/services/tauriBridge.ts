@@ -173,6 +173,41 @@ export async function fetchClipTrackWaveforms(
   }
 }
 
+export async function fetchClipFilmstrip(
+  filePath?: string,
+  frames = 10,
+): Promise<string | undefined> {
+  if (!filePath || !isTauri()) return undefined;
+  try {
+    const path = await invoke<string>("get_clip_filmstrip", {
+      filePath,
+      frames,
+    });
+    return toAssetUrl(path);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function fetchClipAudioPreviewTracks(
+  filePath?: string,
+  trackCount = 0,
+): Promise<(string | undefined)[]> {
+  if (!filePath || !isTauri()) return [];
+  try {
+    const paths = await invoke<(string | null)[]>(
+      "get_clip_audio_preview_tracks",
+      {
+        filePath,
+        trackCount,
+      },
+    );
+    return paths.map((p) => toAssetUrl(p));
+  } catch {
+    return [];
+  }
+}
+
 export async function captureFrameSnapshot(
   filePath: string,
   timestampSec: number,

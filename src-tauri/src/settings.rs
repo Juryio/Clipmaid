@@ -85,15 +85,15 @@ impl Default for ClipmaidSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct ClipUserMetadata {
     pub title: Option<String>,
     pub game: Option<String>,
     pub category: Option<String>,
     pub is_favorite: bool,
-    pub trim_start_sec: Option<u32>,
-    pub trim_end_sec: Option<u32>,
+    pub trim_start_sec: Option<f64>,
+    pub trim_end_sec: Option<f64>,
     pub badges: Vec<String>,
     pub description: Option<String>,
     pub aspect_ratio: Option<String>,
@@ -395,8 +395,8 @@ mod tests {
                 game: Some("Valorant".to_string()),
                 category: Some("gaming".to_string()),
                 is_favorite: true,
-                trim_start_sec: Some(5),
-                trim_end_sec: Some(25),
+                trim_start_sec: Some(5.0),
+                trim_end_sec: Some(25.0),
                 badges: vec!["F8".to_string()],
                 description: Some("Ace on A-Site".to_string()),
                 aspect_ratio: Some("9:16".to_string()),
@@ -415,5 +415,20 @@ mod tests {
         assert_eq!(loaded, store);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_integer_trim_metadata_deserializes_as_float() {
+        let legacy_meta = r#"{
+            "d:/clips/match.mp4": {
+                "trim_start_sec": 3,
+                "trim_end_sec": 18
+            }
+        }"#;
+        let parsed: MetadataStore =
+            serde_json::from_str(legacy_meta).expect("legacy integer trim metadata should parse");
+        let entry = parsed.get("d:/clips/match.mp4").expect("entry exists");
+        assert_eq!(entry.trim_start_sec, Some(3.0));
+        assert_eq!(entry.trim_end_sec, Some(18.0));
     }
 }

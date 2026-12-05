@@ -82,7 +82,7 @@ function clipRecordToItem(record: ClipRecord): ClipItem {
   return {
     id: record.id,
     game: record.game,
-    gameColor: record.category === "desktop" ? "#94a3b8" : "#a78bfa",
+    gameColor: record.category === "desktop" ? "desktop" : "gaming",
     title: record.title,
     category: record.category === "desktop" ? "desktop" : "gaming",
     durationSec: record.duration_sec,
@@ -132,6 +132,7 @@ export default function App() {
     capture_devices: [],
   });
   const [clips, setClips] = useState<ClipItem[]>([]);
+  const [isLoadingClips, setIsLoadingClips] = useState(true);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [filter, setFilter] = useState<ClipFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -171,25 +172,29 @@ export default function App() {
   );
 
   const refreshLibrary = useCallback(async () => {
-    const [records, stats] = await Promise.all([
-      fetchClips(),
-      fetchStorageStats(),
-    ]);
-    const items = records.map(clipRecordToItem);
-    setClips((prev) => {
-      const localUrls = prev.filter((c) => !c.filePath && c.videoUrl);
-      const merged = [...items, ...localUrls];
-      setSelectedClipId((currentId) => {
-        if (currentId && merged.some((c) => c.id === currentId)) {
-          return currentId;
-        }
-        return merged[0]?.id ?? null;
+    try {
+      const [records, stats] = await Promise.all([
+        fetchClips(),
+        fetchStorageStats(),
+      ]);
+      const items = records.map(clipRecordToItem);
+      setClips((prev) => {
+        const localUrls = prev.filter((c) => !c.filePath && c.videoUrl);
+        const merged = [...items, ...localUrls];
+        setSelectedClipId((currentId) => {
+          if (currentId && merged.some((c) => c.id === currentId)) {
+            return currentId;
+          }
+          return merged[0]?.id ?? null;
+        });
+        return merged;
       });
-      return merged;
-    });
-    if (stats) {
-      setStorageStats(stats);
-      setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
+      if (stats) {
+        setStorageStats(stats);
+        setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
+      }
+    } finally {
+      setIsLoadingClips(false);
     }
   }, []);
 
@@ -296,12 +301,6 @@ export default function App() {
       setCaptureStatus(status);
       setIsArmed(status.is_armed);
       setIsRecording(status.is_recording);
-      pushToast(
-        nextEnabled
-          ? "Desktop-Erfassungsmodus AN (nimmt gewählten Monitor auf)"
-          : "Desktop-Erfassungsmodus AUS (nur Vollbildanwendungen)",
-        "info",
-      );
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
     }
@@ -418,7 +417,6 @@ export default function App() {
       setCaptureStatus(status);
       setIsArmed(false);
       setIsRecording(false);
-      pushToast("Aufnahme-Überwachung gestoppt", "info");
       return;
     }
 
@@ -430,7 +428,7 @@ export default function App() {
       pushToast(
         settings.desktop_capture_enabled
           ? "Desktop-Replay-Buffer gestartet (F8 zum Clippen)"
-          : "Vollbild-Überwachung aktiv — startet Aufnahme bei Vollbild-App",
+          : "Vollbild-Überwachung aktiv - startet Aufnahme bei Vollbild-App",
         "success",
       );
     } catch (err) {
@@ -443,10 +441,6 @@ export default function App() {
     try {
       const saved = await persistSettings(next);
       setSettings(saved);
-      pushToast(
-        saved.auto_clip_enabled ? "Auto-Clip aktiviert" : "Auto-Clip pausiert",
-        "info",
-      );
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
     }
@@ -644,7 +638,7 @@ export default function App() {
       const result = await trimAndExportClip({
         file_path: clip.filePath,
         start_sec: params.startSec,
-        end_sec: Math.max(params.startSec + 1, params.endSec),
+        end_sec: Math.max(params.startSec + 0.2, params.endSec),
         preset,
         aspect_ratio: params.aspectRatio,
         game_volume_pct: params.gameVolumePct,
@@ -687,14 +681,17 @@ export default function App() {
       pushToast("Videodatei konnte nicht geladen werden.", "warning");
     };
     probe.onloadedmetadata = () => {
-      const durationSec = Math.max(1, Math.round(probe.duration || 0));
+      const durationSec = Math.max(
+        1,
+        Math.round((probe.duration || 0) * 10) / 10,
+      );
       const resolution =
-        probe.videoHeight > 0 ? `${probe.videoHeight}p` : "—";
+        probe.videoHeight > 0 ? `${probe.videoHeight}p` : "-";
 
       const imported: ClipItem = {
         id: clipId,
         game: "Importiertes Video",
-        gameColor: "#a78bfa",
+        gameColor: "desktop",
         title: cleanTitle,
         category: "desktop",
         durationSec,
@@ -744,7 +741,7 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[#0b0c10] text-zinc-100">
+    <div className="flex h-full w-full overflow-hidden bg-paper text-ink">
       {/* Hidden file input for local video import */}
       <input
         ref={fileInputRef}
@@ -815,10 +812,10 @@ export default function App() {
               <section className="mt-6">
                 <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
-                    <h2 className="text-[15px] font-bold tracking-tight text-white">
+                    <h2 className="min-w-0 break-words text-[15px] font-medium text-ink">
                       Kürzliche Clips
                     </h2>
-                    <span className="rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-300">
+                    <span className="border border-rule bg-paper-2 px-2 py-0.5 text-xs font-medium tabular-nums text-ink-2">
                       {clips.length}
                     </span>
                   </div>
@@ -839,18 +836,19 @@ export default function App() {
                           key={item.id}
                           type="button"
                           onClick={() => setFilter(item.id)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                          className={`inline-flex h-8 items-center gap-1.5 whitespace-nowrap px-3 text-xs font-medium transition-colors ${
                             active
-                              ? "bg-violet-600 text-white shadow-[0_0_14px_rgba(124,58,237,0.4)]"
-                              : "border border-white/[0.07] bg-[#141720] text-zinc-400 hover:border-white/[0.14] hover:text-zinc-200"
+                              ? "bg-accent text-accent-ink"
+                              : "border border-rule-2 bg-paper-2 text-muted hover:bg-paper-3 hover:text-ink"
                           }`}
                         >
                           {item.id === "favorites" && (
                             <Star
+                              aria-hidden="true"
                               className={`h-3 w-3 ${
                                 active
-                                  ? "fill-amber-300 text-amber-300"
-                                  : "fill-amber-400 text-amber-400"
+                                  ? "fill-accent-ink text-accent-ink"
+                                  : "fill-warning text-warning"
                               }`}
                             />
                           )}
@@ -862,36 +860,50 @@ export default function App() {
                 </div>
 
                 {/* Clips Grid + Import Card */}
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {filteredClips.map((clip) => (
-                    <ClipCard
-                      key={clip.id}
-                      clip={clip}
-                      isSelected={clip.id === selectedClip?.id}
-                      onSelect={(c) => setSelectedClipId(c.id)}
-                      onOpenEditor={handleOpenEditor}
-                      onToggleFavorite={(id) => void handleToggleFavorite(id)}
-                      onShare={handleShareClip}
-                      onDelete={(id) => void handleDeleteClip(id)}
-                      onRevealFile={(c) =>
-                        c.filePath ? void handleRevealFilePath(c.filePath) : undefined
-                      }
-                    />
-                  ))}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-[repeat(2,minmax(0,1fr))] lg:grid-cols-[repeat(3,minmax(0,1fr))]">
+                  {isLoadingClips && clips.length === 0
+                    ? Array.from({ length: 3 }).map((_, idx) => (
+                        <div
+                          key={`clip-skeleton-${idx}`}
+                          aria-hidden="true"
+                          className="flex flex-col border border-rule bg-paper-2"
+                        >
+                          <div className="aspect-video w-full animate-pulse bg-paper-3" />
+                          <div className="space-y-2 p-3">
+                            <div className="h-3.5 w-3/4 animate-pulse bg-paper-3" />
+                            <div className="h-3 w-1/2 animate-pulse bg-paper-3" />
+                          </div>
+                        </div>
+                      ))
+                    : filteredClips.map((clip) => (
+                        <ClipCard
+                          key={clip.id}
+                          clip={clip}
+                          isSelected={clip.id === selectedClip?.id}
+                          onSelect={(c) => setSelectedClipId(c.id)}
+                          onOpenEditor={handleOpenEditor}
+                          onToggleFavorite={(id) => void handleToggleFavorite(id)}
+                          onShare={handleShareClip}
+                          onDelete={(id) => void handleDeleteClip(id)}
+                          onRevealFile={(c) =>
+                            c.filePath ? void handleRevealFilePath(c.filePath) : undefined
+                          }
+                        />
+                      ))}
 
                   {/* Import Video Card */}
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="group flex min-h-[248px] flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-white/[0.1] bg-[#11131b]/75 p-6 text-zinc-400 transition hover:border-violet-500/50 hover:bg-[#151824] hover:text-zinc-100"
+                    className="nowrap-btn group flex min-h-[248px] flex-col items-center justify-center gap-2.5 whitespace-nowrap border border-dashed border-rule-2 bg-paper-2 p-6 text-muted transition-colors hover:border-accent hover:bg-paper-3 hover:text-ink"
                   >
-                    <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/[0.08] bg-[#181b26] text-zinc-400 transition group-hover:border-violet-500/40 group-hover:text-violet-300">
-                      <Upload className="h-5 w-5" />
+                    <span className="flex h-11 w-11 items-center justify-center border border-rule bg-paper-3 text-muted transition-colors group-hover:border-accent group-hover:text-accent">
+                      <Upload className="h-5 w-5" aria-hidden="true" />
                     </span>
-                    <span className="text-xs font-semibold">
+                    <span className="whitespace-nowrap text-xs font-medium">
                       Video importieren
                     </span>
-                    <span className="text-[11px] text-zinc-500">
+                    <span className="text-xs text-muted">
                       MP4, MKV, WebM oder MOV
                     </span>
                   </button>
@@ -903,6 +915,7 @@ export default function App() {
           {activeTab === "library" && (
             <LibraryView
               clips={clips}
+              isLoading={isLoadingClips}
               selectedClipId={selectedClip?.id ?? null}
               onSelectClip={(c) => setSelectedClipId(c.id)}
               onOpenEditor={handleOpenEditor}
@@ -978,18 +991,19 @@ export default function App() {
       {toast && (
         <div
           key={toast.id}
-          className="fixed right-5 bottom-5 z-50 flex items-center gap-2 rounded-xl border border-white/[0.1] bg-[#181b27]/95 px-4 py-2.5 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur-md"
+          className="fixed right-5 bottom-5 z-50 flex items-center gap-2.5 border border-rule-2 bg-paper-3 px-4 py-2.5 text-xs font-medium text-ink shadow-card"
         >
           <span
-            className={`h-2 w-2 rounded-full ${
+            aria-hidden="true"
+            className={`h-2 w-2 shrink-0 ${
               toast.tone === "success"
-                ? "bg-emerald-400"
+                ? "bg-success"
                 : toast.tone === "warning"
-                  ? "bg-amber-400"
-                  : "bg-violet-400"
+                  ? "bg-warning"
+                  : "bg-accent"
             }`}
           />
-          {toast.text}
+          <span>{toast.text}</span>
         </div>
       )}
     </div>

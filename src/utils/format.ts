@@ -90,6 +90,15 @@ export function formatShortTime(totalSeconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+export function formatTimecode(totalSeconds: number): string {
+  const safe = Math.max(0, totalSeconds);
+  const tenthsTotal = Math.round(safe * 10);
+  const mins = Math.floor(tenthsTotal / 600);
+  const secs = Math.floor((tenthsTotal % 600) / 10);
+  const tenths = tenthsTotal % 10;
+  return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
+
 export function formatSessionClock(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
   const hrs = Math.floor(safe / 3600);

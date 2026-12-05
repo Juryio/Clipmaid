@@ -6,6 +6,7 @@ import { ClipCard } from "./ClipCard";
 interface LibraryViewProps {
   clips: ClipItem[];
   selectedClipId: string | null;
+  isLoading?: boolean;
   onSelectClip: (clip: ClipItem) => void;
   onOpenEditor: (clip: ClipItem) => void;
   onToggleFavorite: (clipId: string) => void;
@@ -18,6 +19,7 @@ interface LibraryViewProps {
 export function LibraryView({
   clips,
   selectedClipId,
+  isLoading = false,
   onSelectClip,
   onOpenEditor,
   onToggleFavorite,
@@ -51,14 +53,12 @@ export function LibraryView({
     <div className="flex flex-1 flex-col gap-5 overflow-y-auto p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-500/15 text-violet-400">
-            <Film className="h-4.5 w-4.5" />
+          <div className="flex h-9 w-9 items-center justify-center bg-accent-soft text-accent">
+            <Film className="h-4 w-4" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-lg font-bold leading-tight text-white">
-              Clip-Bibliothek
-            </h1>
-            <p className="text-xs text-zinc-400">
+            <h1 className="display-head text-xl text-ink">Clip-Bibliothek</h1>
+            <p className="text-xs text-muted tabular-nums">
               {sortedClips.length} Clips verfügbar
             </p>
           </div>
@@ -67,10 +67,11 @@ export function LibraryView({
         <div className="flex items-center gap-2">
           <select
             value={sortBy}
+            aria-label="Clips sortieren"
             onChange={(e) =>
               setSortBy(e.target.value as "recent" | "size" | "duration")
             }
-            className="rounded-lg border border-white/[0.08] bg-[#141720] px-3 py-1.5 text-xs text-zinc-200 outline-none focus:border-violet-500/50"
+            className="h-8 border border-rule-2 bg-paper px-3 text-xs text-ink transition-colors hover:bg-paper-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <option value="recent">Sortieren: Neueste</option>
             <option value="size">Sortieren: Dateigröße</option>
@@ -80,9 +81,9 @@ export function LibraryView({
           <button
             type="button"
             onClick={onTriggerImport}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-violet-500"
+            className="inline-flex h-8 items-center gap-1.5 bg-accent px-3 text-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <Upload className="h-3.5 w-3.5" />
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             Importieren
           </button>
         </div>
@@ -96,10 +97,10 @@ export function LibraryView({
               key={game}
               type="button"
               onClick={() => setSelectedGame(game)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              className={`px-3 py-1.5 text-xs font-medium transition-colors ${
                 selectedGame === game
-                  ? "bg-violet-600 text-white"
-                  : "border border-white/[0.07] bg-[#13151e] text-zinc-400 hover:text-zinc-200"
+                  ? "bg-ink text-paper"
+                  : "border border-rule-2 bg-paper text-muted hover:bg-paper-2 hover:text-ink"
               }`}
             >
               {game}
@@ -108,13 +109,34 @@ export function LibraryView({
         </div>
       )}
 
-      {sortedClips.length > 0 ? (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {sortedClips.map((clip) => (
+      {isLoading && clips.length === 0 ? (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[repeat(2,minmax(0,1fr))] xl:grid-cols-[repeat(3,minmax(0,1fr))]">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <div
+              key={idx}
+              aria-hidden="true"
+              className="flex flex-col border border-rule bg-paper-2 animate-pulse"
+            >
+              <div className="aspect-video w-full bg-frame" />
+              <div className="flex flex-col gap-2 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="h-3 w-20 bg-paper-3" />
+                  <div className="h-3 w-12 bg-paper-3" />
+                </div>
+                <div className="h-4 w-3/4 bg-paper-3" />
+                <div className="h-3 w-1/2 bg-paper-3" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : sortedClips.length > 0 ? (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-[repeat(2,minmax(0,1fr))] xl:grid-cols-[repeat(3,minmax(0,1fr))]">
+          {sortedClips.map((clip, idx) => (
             <ClipCard
               key={clip.id}
               clip={clip}
               isSelected={clip.id === selectedClipId}
+              priority={idx < 3}
               onSelect={onSelectClip}
               onOpenEditor={onOpenEditor}
               onToggleFavorite={onToggleFavorite}
@@ -125,21 +147,21 @@ export function LibraryView({
           ))}
         </div>
       ) : (
-        <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-[#11131b]/70 p-10 text-center">
-          <Film className="mb-3 h-8 w-8 text-zinc-600" />
-          <p className="text-sm font-semibold text-zinc-200">
+        <div className="flex flex-1 flex-col items-center justify-center border border-dashed border-rule-2 bg-paper-2 p-10 text-center">
+          <Film className="mb-3 h-8 w-8 text-muted" aria-hidden="true" />
+          <p className="text-sm font-medium text-ink">
             Deine Bibliothek ist noch leer
           </p>
-          <p className="mt-1 max-w-sm text-xs text-zinc-500">
+          <p className="mt-1 max-w-sm text-xs text-muted">
             Sobald du Clips aufnimmst oder lokale Videos importierst, erscheinen
             sie hier.
           </p>
           <button
             type="button"
             onClick={onTriggerImport}
-            className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-violet-500"
+            className="mt-4 inline-flex h-8 items-center gap-1.5 bg-accent px-3.5 text-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <Upload className="h-3.5 w-3.5" />
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             Erstes Video importieren
           </button>
         </div>

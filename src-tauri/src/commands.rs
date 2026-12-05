@@ -68,15 +68,15 @@ pub struct ClipRecord {
     pub category: String,
     pub size_bytes: u64,
     pub modified_epoch_secs: u64,
-    pub duration_sec: u32,
+    pub duration_sec: f64,
     pub width: u32,
     pub height: u32,
     pub resolution: String,
     pub fps: u32,
     pub audio_tracks: usize,
     pub is_favorite: bool,
-    pub trim_start_sec: u32,
-    pub trim_end_sec: u32,
+    pub trim_start_sec: f64,
+    pub trim_end_sec: f64,
     pub badges: Vec<String>,
     pub description: String,
     pub aspect_ratio: String,
@@ -95,8 +95,8 @@ pub struct UpdateClipMetadataRequest {
     pub title: Option<String>,
     pub game: Option<String>,
     pub is_favorite: Option<bool>,
-    pub trim_start_sec: Option<u32>,
-    pub trim_end_sec: Option<u32>,
+    pub trim_start_sec: Option<f64>,
+    pub trim_end_sec: Option<f64>,
     pub description: Option<String>,
     pub aspect_ratio: Option<String>,
     pub game_volume_pct: Option<u32>,
@@ -230,7 +230,9 @@ fn remove_cached_thumbnails_for(video_path: &Path, thumb_dir: &Path) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with(&prefix) && name.ends_with(".jpg") {
+                    if name.starts_with(&prefix)
+                        && (name.ends_with(".jpg") || name.ends_with(".m4a"))
+                    {
                         let _ = fs::remove_file(p);
                     }
                 }
@@ -297,8 +299,8 @@ fn build_clip_record(
 
     let duration_sec = probe
         .as_ref()
-        .map(|p| p.duration_sec.round().max(0.0) as u32)
-        .unwrap_or(0);
+        .map(|p| (p.duration_sec.max(0.0) * 10.0).round() / 10.0)
+        .unwrap_or(0.0);
     let width = probe.as_ref().map(|p| p.width).unwrap_or(0);
     let height = probe.as_ref().map(|p| p.height).unwrap_or(0);
     let fps = probe.as_ref().map(|p| p.fps).unwrap_or(0);
@@ -320,11 +322,11 @@ fn build_clip_record(
 
     let trim_start_sec = user_meta
         .and_then(|m| m.trim_start_sec)
-        .unwrap_or(0)
-        .min(duration_sec);
+        .unwrap_or(0.0)
+        .clamp(0.0, duration_sec.max(0.0));
     let trim_end_sec = user_meta
         .and_then(|m| m.trim_end_sec)
-        .filter(|&end| end > trim_start_sec && (duration_sec == 0 || end <= duration_sec))
+        .filter(|&end| end > trim_start_sec && (duration_sec <= 0.0 || end <= duration_sec))
         .unwrap_or(duration_sec);
 
     let mut badges = user_meta.map(|m| m.badges.clone()).unwrap_or_default();
@@ -895,6 +897,62 @@ pub async fn get_clip_track_waveforms(
     })
     .await
     .map_err(|e| format!("Track waveform extraction failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_clip_filmstrip(
+    file_path: String,
+    frames: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let target = validate_clip_path(&file_path, &clips_folder)?;
+    let thumb_dir = PathBuf::from(&clips_folder).join(".clipmaid_thumbs");
+    let frame_count = frames.unwrap_or(10);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ffmpeg::is_available() {
+            return Err("FFmpeg is not available".to_string());
+        }
+        let duration_sec = ffmpeg::probe_video(&target)
+            .map(|p| p.duration_sec)
+            .unwrap_or(0.0);
+        ffmpeg::generate_filmstrip(&target, &thumb_dir, duration_sec, frame_count)
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Filmstrip generation task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_clip_audio_preview_tracks(
+    file_path: String,
+    track_count: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<Option<String>>, String> {
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let target = validate_clip_path(&file_path, &clips_folder)?;
+    let cache_dir = PathBuf::from(&clips_folder).join(".clipmaid_thumbs");
+    let count = track_count.unwrap_or(0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ffmpeg::is_available() {
+            return Ok(Vec::new());
+        }
+        ffmpeg::extract_audio_preview_tracks(&target, &cache_dir, count)
+    })
+    .await
+    .map_err(|e| format!("Audio preview extraction failed: {e}"))?
 }
 
 #[tauri::command]

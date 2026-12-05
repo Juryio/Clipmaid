@@ -58,36 +58,37 @@ export function TopBar({
   const captureMode = captureStatus?.capture_mode ?? "idle";
 
   const statusBadgeText = !isArmed
-    ? "AUFNAHME AUS"
+    ? "Aufnahme aus"
     : captureMode === "desktop"
-      ? "DESKTOP ERFASSUNG"
+      ? "Desktop-Erfassung"
       : captureMode === "fullscreen_active"
-        ? "VOLLBILD AKTIV"
-        : "WARTE AUF VOLLBILD";
+        ? "Vollbild aktiv"
+        : "Warte auf Vollbild";
 
   return (
-    <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.06] bg-[#0e1017]/95 pl-5 pr-2 select-none">
+    <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-rule bg-paper-2 pl-5 pr-2 select-none">
       {/* Left capture controls */}
       <div className="flex items-center gap-2">
         <button
           type="button"
           onClick={onToggleArmed}
-          className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[11px] font-semibold tracking-wider uppercase transition ${
+          className={`inline-flex h-8 items-center gap-2 rounded-none border px-3 text-xs font-medium transition-colors ${
             isRecording
-              ? "border-emerald-500/30 bg-[#141821] text-zinc-100 hover:border-emerald-500/50"
+              ? "border-success bg-paper text-ink hover:bg-paper-3"
               : isArmed
-                ? "border-amber-500/30 bg-[#171922] text-amber-200 hover:border-amber-500/50"
-                : "border-white/[0.08] bg-[#141720] text-zinc-400 hover:text-zinc-200"
+                ? "border-warning bg-paper text-warning hover:bg-paper-3"
+                : "border-rule-2 bg-paper text-muted hover:bg-paper-3 hover:text-ink"
           }`}
           title="Aufnahme-Überwachung / Replay-Buffer starten oder stoppen"
         >
           <span
-            className={`h-2 w-2 rounded-full ${
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 rounded-none ${
               isRecording
-                ? "bg-emerald-400 animate-rec-dot"
+                ? "bg-success animate-rec-dot"
                 : isArmed
-                  ? "bg-amber-400"
-                  : "bg-zinc-600"
+                  ? "bg-warning"
+                  : "bg-muted"
             }`}
           />
           {statusBadgeText}
@@ -96,22 +97,23 @@ export function TopBar({
         <button
           type="button"
           onClick={onToggleDesktopCapture}
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-            desktopCaptureEnabled
-              ? "border-violet-500/35 bg-violet-500/12 text-violet-200 hover:bg-violet-500/20"
-              : "border-white/[0.07] bg-[#141720] text-zinc-300 hover:border-white/[0.14]"
-          }`}
+          className="inline-flex h-8 items-center gap-1.5 rounded-none border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink-2 transition-colors hover:bg-paper-3"
           title={
             desktopCaptureEnabled
               ? "Desktop-Erfassung ist AN (nimmt den gewählten Monitor komplett auf)"
               : "Desktop-Erfassung ist AUS (nimmt nur Vollbild-Spiele/Anwendungen auf)"
           }
         >
-          <Monitor className="h-3.5 w-3.5 text-violet-400" />
+          <Monitor
+            className={`h-3.5 w-3.5 ${
+              desktopCaptureEnabled ? "text-accent" : "text-muted"
+            }`}
+            aria-hidden="true"
+          />
           <span>Desktop:</span>
           <span
-            className={`font-semibold ${
-              desktopCaptureEnabled ? "text-emerald-400" : "text-zinc-400"
+            className={`font-medium ${
+              desktopCaptureEnabled ? "text-accent" : "text-muted"
             }`}
           >
             {desktopCaptureEnabled ? "AN" : "AUS"}
@@ -121,13 +123,13 @@ export function TopBar({
         <button
           type="button"
           onClick={onToggleAutoClip}
-          className="hidden items-center gap-1.5 rounded-lg border border-white/[0.07] bg-[#141720] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/[0.14] md:inline-flex"
+          className="hidden h-8 items-center gap-1.5 rounded-none border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink-2 transition-colors hover:bg-paper-3 md:inline-flex"
           title="Auto-Clip Erkennung umschalten"
         >
           <span>Auto-Clip</span>
           <span
-            className={`font-semibold ${
-              autoClipEnabled ? "text-emerald-400" : "text-zinc-500"
+            className={`font-medium ${
+              autoClipEnabled ? "text-accent" : "text-muted"
             }`}
           >
             {autoClipEnabled ? "AN" : "AUS"}
@@ -145,13 +147,16 @@ export function TopBar({
       {/* Right search, utility actions & native window controls */}
       <div className="flex items-center gap-2">
         <div className="relative w-48 lg:w-60">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <Search
+            className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+            aria-hidden="true"
+          />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder="Clips & Games suchen..."
-            className="w-full rounded-lg border border-white/[0.07] bg-[#141720] py-1.5 pr-3 pl-8 text-xs text-zinc-200 placeholder-zinc-500 outline-none transition focus:border-violet-500/50 focus:bg-[#171b26]"
+            className="h-8 w-full rounded-none border border-muted bg-paper pr-3 pl-8 text-xs text-ink placeholder:text-muted transition-colors focus:border-accent"
           />
         </div>
 
@@ -163,25 +168,25 @@ export function TopBar({
               ? "Seitenleiste ausblenden"
               : "Seitenleiste einblenden"
           }
-          className={`relative flex h-8 w-8 items-center justify-center rounded-lg border transition ${
+          className={`relative flex h-8 w-8 items-center justify-center rounded-none border transition-colors ${
             showRightPanel
-              ? "border-violet-500/35 bg-violet-500/10 text-zinc-100"
-              : "border-white/[0.07] bg-[#141720] text-zinc-400 hover:text-zinc-100"
+              ? "border-accent bg-accent-soft text-ink"
+              : "border-rule-2 bg-paper text-muted hover:bg-paper-3 hover:text-ink"
           }`}
         >
-          <PanelRight className="h-3.5 w-3.5" />
+          <PanelRight className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
 
         {/* Frameless window controls: Minimize, Maximize/Restore, Close */}
-        <div className="ml-1 flex items-center border-l border-white/[0.07] pl-1.5">
+        <div className="ml-1 flex items-center border-l border-rule pl-1.5">
           <button
             type="button"
             onClick={() => void minimizeAppWindow()}
             title="Minimieren"
             aria-label="Fenster minimieren"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.07] hover:text-white"
+            className="flex h-8 w-8 items-center justify-center rounded-none text-muted transition-colors hover:bg-paper-3 hover:text-ink"
           >
-            <Minus className="h-3.5 w-3.5" />
+            <Minus className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
 
           <button
@@ -189,12 +194,12 @@ export function TopBar({
             onClick={() => void handleToggleMaximize()}
             title={isMaximized ? "Wiederherstellen" : "Maximieren"}
             aria-label={isMaximized ? "Fenster wiederherstellen" : "Fenster maximieren"}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-white/[0.07] hover:text-white"
+            className="flex h-8 w-8 items-center justify-center rounded-none text-muted transition-colors hover:bg-paper-3 hover:text-ink"
           >
             {isMaximized ? (
-              <Copy className="h-3 w-3" />
+              <Copy className="h-3 w-3" aria-hidden="true" />
             ) : (
-              <Square className="h-3 w-3" />
+              <Square className="h-3 w-3" aria-hidden="true" />
             )}
           </button>
 
@@ -203,9 +208,9 @@ export function TopBar({
             onClick={() => void closeAppWindow()}
             title="Schließen"
             aria-label="Clipmaid schließen"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-rose-500/80 hover:text-white"
+            className="flex h-8 w-8 items-center justify-center rounded-none text-muted transition-colors hover:bg-error hover:text-accent-ink"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       </div>

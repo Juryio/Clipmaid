@@ -1,4 +1,5 @@
-import { Film, Home, Play, Scissors, Settings } from "lucide-react";
+import { Film, Home, Scissors, Settings } from "lucide-react";
+import clipmaidLogo from "../assets/clipmaid-logo.png";
 import type { NavTab } from "../types/clipmaid";
 
 interface SidebarProps {
@@ -18,15 +19,19 @@ export function Sidebar({ activeTab, onSelectTab }: SidebarProps) {
   ];
 
   return (
-    <aside className="flex w-[64px] shrink-0 flex-col items-center border-r border-white/[0.06] bg-[#0e1017] py-3.5 select-none">
+    <aside className="flex w-[64px] shrink-0 flex-col items-center border-r border-rule bg-paper-2 py-3.5 select-none">
       {/* Brand mark */}
       <button
         type="button"
         onClick={() => onSelectTab("dashboard")}
         title="Clipmaid"
-        className="group mb-6 flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 text-white shadow-[0_0_20px_rgba(124,58,237,0.45)] transition hover:brightness-110"
+        className="mb-6 flex h-10 w-10 items-center justify-center rounded-none border border-rule-2 bg-paper transition-colors hover:border-accent"
       >
-        <Play className="h-4.5 w-4.5 translate-x-[1px] fill-current" />
+        <img
+          src={clipmaidLogo}
+          alt="Clipmaid"
+          className="h-9 w-9 object-cover"
+        />
       </button>
 
       {/* Primary navigation */}
@@ -41,42 +46,32 @@ export function Sidebar({ activeTab, onSelectTab }: SidebarProps) {
               onClick={() => onSelectTab(item.id)}
               title={item.label}
               aria-label={item.label}
-              className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition ${
+              className={`relative flex h-10 w-10 items-center justify-center rounded-none transition-colors ${
                 isActive
-                  ? "bg-violet-600 text-white shadow-[0_0_18px_rgba(124,58,237,0.45)]"
-                  : "text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200"
+                  ? "border-l-2 border-accent bg-paper-3 text-ink"
+                  : "text-muted hover:bg-paper-3 hover:text-ink"
               }`}
             >
-              <Icon className="h-4.5 w-4.5" />
+              <Icon className="h-4.5 w-4.5" aria-hidden="true" />
             </button>
           );
         })}
       </nav>
 
-      {/* Bottom settings + profile */}
-      <div className="flex flex-col items-center gap-3">
+      {/* Bottom settings */}
+      <div className="flex flex-col items-center">
         <button
           type="button"
           onClick={() => onSelectTab("settings")}
           title="Einstellungen"
           aria-label="Einstellungen"
-          className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
+          className={`flex h-10 w-10 items-center justify-center rounded-none transition-colors ${
             activeTab === "settings"
-              ? "bg-violet-600 text-white shadow-[0_0_18px_rgba(124,58,237,0.45)]"
-              : "text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200"
+              ? "border-l-2 border-accent bg-paper-3 text-ink"
+              : "text-muted hover:bg-paper-3 hover:text-ink"
           }`}
         >
-          <Settings className="h-4.5 w-4.5" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onSelectTab("settings")}
-          title="Clipmaid Profil (Online)"
-          className="relative flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.08] bg-[#171a24] text-xs font-semibold tracking-tight text-zinc-200 transition hover:border-violet-500/40"
-        >
-          CM
-          <span className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#0e1017] bg-emerald-400" />
+          <Settings className="h-4.5 w-4.5" aria-hidden="true" />
         </button>
       </div>
     </aside>

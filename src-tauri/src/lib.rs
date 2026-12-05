@@ -45,6 +45,8 @@ pub fn run() {
             commands::cleanup_old_clips,
             commands::get_clip_waveform,
             commands::get_clip_track_waveforms,
+            commands::get_clip_filmstrip,
+            commands::get_clip_audio_preview_tracks,
             commands::capture_frame_snapshot,
             commands::trim_and_export_clip,
             commands::start_replay_buffer,

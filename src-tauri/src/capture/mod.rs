@@ -69,6 +69,7 @@ pub struct CaptureStatus {
     pub active_game: Option<String>,
     pub active_monitor: Option<String>,
     pub is_mic_muted: bool,
+    pub active_audio_roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,18 +239,6 @@ impl ReplayBufferManager {
     pub fn toggle_mic_mute(&mut self) -> Result<CaptureStatus, String> {
         let next_muted = !self.mic_muted.load(Ordering::Relaxed);
         self.mic_muted.store(next_muted, Ordering::SeqCst);
-
-        if self.is_armed
-            && self
-                .last_settings
-                .as_ref()
-                .is_some_and(|s| s.record_microphone)
-        {
-            self.reset_active_session();
-            #[cfg(target_os = "windows")]
-            self.sync_capture_state()?;
-        }
-
         Ok(self.build_status_snapshot())
     }
 
@@ -445,14 +434,13 @@ impl ReplayBufferManager {
         let seg_secs = self.segment_seconds.max(1);
         let segment_wrap = (settings.replay_buffer_seconds / seg_secs).max(5) + 3;
 
-        let mic_muted = self.mic_muted.load(Ordering::Relaxed);
         let (child, audio_pipes, codec_used, audio_roles) = spawn_windows_replay_process(
             &session_dir,
             settings,
             &region,
             seg_secs,
             segment_wrap,
-            mic_muted,
+            Arc::clone(&self.mic_muted),
         )?;
         let _ = fs::write(buffer_root.join("capture.pid"), child.id().to_string());
         self.child = Some(child);
@@ -504,6 +492,7 @@ impl ReplayBufferManager {
             active_game: self.active_game.clone(),
             active_monitor: self.active_region.as_ref().map(|r| r.label.clone()),
             is_mic_muted: self.mic_muted.load(Ordering::Relaxed),
+            active_audio_roles: self.active_audio_roles.clone(),
         }
     }
 
@@ -610,7 +599,7 @@ fn spawn_windows_replay_process(
     region: &CaptureRegion,
     segment_seconds: u32,
     segment_wrap: u32,
-    mic_muted: bool,
+    mic_muted: Arc<AtomicBool>,
 ) -> Result<(Child, Vec<WasapiLoopbackPipe>, String, Vec<String>), String> {
     let available = ffmpeg::detect_hardware_encoders();
     let preferred_codec = ffmpeg::map_encoder_label_to_codec(&settings.encoder, &available);
@@ -629,53 +618,67 @@ fn spawn_windows_replay_process(
     let fps = settings.fps.clamp(15, 120);
     let gop = fps * segment_seconds;
     let segment_pattern = buffer_dir.join("seg_%03d.ts");
+    let log_path = buffer_dir.join("ffmpeg_capture.log");
     let draw_mouse = if settings.capture_cursor { "1" } else { "0" };
     let bitrate = quality_bitrate_arg(&settings.video_quality);
     let target_height = ffmpeg::parse_target_height(&settings.resolution)
         .filter(|&h| region.height == 0 || h < region.height);
 
-    let mic_device = if settings.record_microphone && !mic_muted {
-        if !settings.mic_audio_device.is_empty() && settings.mic_audio_device != "default" {
-            Some(settings.mic_audio_device.clone())
-        } else {
-            ffmpeg::list_dshow_audio_devices().into_iter().next()
-        }
-    } else {
-        None
-    };
-
-    let start_loopback_pipes = || -> (Vec<WasapiLoopbackPipe>, Vec<String>) {
+    let start_audio_pipes = |include_mic: bool| -> (Vec<WasapiLoopbackPipe>, Vec<String>) {
         let mut pipes = Vec::new();
         let mut roles = Vec::new();
+
         let game_dev = settings.game_audio_device.trim();
+        let mut game_endpoint_id = None;
         if !game_dev.eq_ignore_ascii_case("none") {
-            if let Ok(pipe) = WasapiLoopbackPipe::start(game_dev) {
-                pipes.push(pipe);
-                roles.push("game".to_string());
+            game_endpoint_id = WasapiLoopbackPipe::resolve_endpoint_id(false, false, game_dev);
+            match WasapiLoopbackPipe::start_loopback(game_dev, false) {
+                Ok(pipe) => {
+                    pipes.push(pipe);
+                    roles.push("game".to_string());
+                }
+                Err(err) => eprintln!("Clipmaid WASAPI game loopback failed: {err}"),
             }
         }
 
         let chat_dev = settings.chat_audio_device.trim();
-        let distinct_chat = !chat_dev.is_empty()
-            && !chat_dev.eq_ignore_ascii_case("none")
-            && !chat_dev.eq_ignore_ascii_case("default")
-            && !chat_dev.eq_ignore_ascii_case(game_dev);
-        if distinct_chat {
-            if let Ok(pipe) = WasapiLoopbackPipe::start(chat_dev) {
-                pipes.push(pipe);
-                roles.push("chat".to_string());
+        if !chat_dev.eq_ignore_ascii_case("none") {
+            let chat_endpoint_id = WasapiLoopbackPipe::resolve_endpoint_id(false, true, chat_dev);
+            let is_distinct = chat_endpoint_id
+                .as_ref()
+                .is_some_and(|cid| game_endpoint_id.as_ref() != Some(cid));
+            if is_distinct {
+                match WasapiLoopbackPipe::start_loopback(chat_dev, true) {
+                    Ok(pipe) => {
+                        pipes.push(pipe);
+                        roles.push("chat".to_string());
+                    }
+                    Err(err) => eprintln!("Clipmaid WASAPI chat loopback failed: {err}"),
+                }
             }
         }
+
+        let mic_dev = settings.mic_audio_device.trim();
+        if include_mic && settings.record_microphone && !mic_dev.eq_ignore_ascii_case("none") {
+            match WasapiLoopbackPipe::start_microphone(mic_dev, Arc::clone(&mic_muted)) {
+                Ok(pipe) => {
+                    pipes.push(pipe);
+                    roles.push("mic".to_string());
+                }
+                Err(err) => eprintln!("Clipmaid WASAPI microphone capture failed: {err}"),
+            }
+        }
+
         (pipes, roles)
     };
 
     let build_and_spawn = |codec: &str,
                            use_ddagrab: bool,
-                           include_loopback: bool,
-                           mic: Option<&str>|
+                           include_audio: bool,
+                           include_mic: bool|
      -> Result<(Child, Vec<WasapiLoopbackPipe>, Vec<String>), String> {
-        let (pipes, mut roles) = if include_loopback {
-            start_loopback_pipes()
+        let (pipes, roles) = if include_audio {
+            start_audio_pipes(include_mic)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -721,11 +724,9 @@ fn spawn_windows_replay_process(
             next_input_idx += 1;
         }
 
-        // Track 1 (+ optional Track 2): Native WASAPI Loopback PCM via Named Pipes
+        // Native WASAPI Loopback & Microphone PCM streams via Named Pipes
         for pipe in &pipes {
             cmd.args([
-                "-thread_queue_size",
-                "512",
                 "-f",
                 pipe.ffmpeg_format,
                 "-ar",
@@ -737,20 +738,6 @@ fn spawn_windows_replay_process(
             ]);
             audio_input_indices.push(next_input_idx);
             next_input_idx += 1;
-        }
-
-        // Optional Track 2/3: Microphone via DirectShow
-        if let Some(mic_name) = mic {
-            cmd.args([
-                "-thread_queue_size",
-                "512",
-                "-f",
-                "dshow",
-                "-i",
-                &format!("audio={mic_name}"),
-            ]);
-            audio_input_indices.push(next_input_idx);
-            roles.push("mic".to_string());
         }
 
         if use_ddagrab {
@@ -791,7 +778,7 @@ fn spawn_windows_replay_process(
         }
 
         if !audio_input_indices.is_empty() {
-            cmd.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2"]);
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]);
         }
 
         cmd.args([
@@ -806,10 +793,15 @@ fn spawn_windows_replay_process(
             "-segment_format",
             "mpegts",
         ])
-        .arg(&segment_pattern)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .arg(&segment_pattern);
+
+        let stderr_stdio = fs::File::create(&log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(stderr_stdio);
 
         let child = cmd
             .spawn()
@@ -818,39 +810,59 @@ fn spawn_windows_replay_process(
     };
 
     let prefer_ddagrab = ffmpeg::supports_ddagrab();
-    let attempts: Vec<(&str, bool, bool, Option<&str>)> = {
-        let mut list = Vec::new();
+    let want_mic = settings.record_microphone;
+    let mut attempts: Vec<(&str, bool, bool, bool)> = Vec::new();
+    // 1. Audio-enabled attempts first (ddagrab -> gdigrab -> libx264)
+    if prefer_ddagrab {
+        attempts.push((ts_codec, true, true, want_mic));
+        if want_mic {
+            attempts.push((ts_codec, true, true, false));
+        }
+    }
+    attempts.push((ts_codec, false, true, want_mic));
+    if want_mic {
+        attempts.push((ts_codec, false, true, false));
+    }
+    if ts_codec != "libx264" {
         if prefer_ddagrab {
-            list.push((ts_codec, true, true, mic_device.as_deref()));
-            if mic_device.is_some() {
-                list.push((ts_codec, true, true, None));
-            }
+            attempts.push(("libx264", true, true, want_mic));
         }
-        list.push((ts_codec, false, true, mic_device.as_deref()));
-        if mic_device.is_some() {
-            list.push((ts_codec, false, true, None));
+        attempts.push(("libx264", false, true, want_mic));
+        if want_mic {
+            attempts.push(("libx264", false, true, false));
         }
-        list.push((ts_codec, false, false, None));
-        if ts_codec != "libx264" {
-            if prefer_ddagrab {
-                list.push(("libx264", true, true, None));
-            }
-            list.push(("libx264", false, true, None));
-            list.push(("libx264", false, false, None));
-        }
-        list
-    };
+    }
+    // 2. Last-resort video-only fallbacks
+    attempts.push((ts_codec, false, false, false));
+    if ts_codec != "libx264" {
+        attempts.push(("libx264", false, false, false));
+    }
 
-    for (codec, use_dda, use_loopback, mic) in attempts {
-        if let Ok((mut child, pipes, roles)) = build_and_spawn(codec, use_dda, use_loopback, mic) {
-            thread::sleep(Duration::from_millis(260));
-            if !matches!(child.try_wait(), Ok(Some(_))) {
+    for (codec, use_dda, use_audio, use_mic) in attempts {
+        if let Ok((mut child, pipes, roles)) = build_and_spawn(codec, use_dda, use_audio, use_mic) {
+            let mut exited_early = false;
+            for _ in 0..9 {
+                thread::sleep(Duration::from_millis(50));
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited_early = true;
+                    break;
+                }
+            }
+            if !exited_early {
                 let label = if codec == "libx264" {
                     "Software (x264)".to_string()
                 } else {
                     codec.to_string()
                 };
                 return Ok((child, pipes, label, roles));
+            }
+            if let Ok(err_log) = fs::read_to_string(&log_path) {
+                let trimmed = err_log.trim();
+                if !trimmed.is_empty() {
+                    eprintln!(
+                        "Clipmaid FFmpeg capture attempt ({codec}, ddagrab={use_dda}, audio={use_audio}, mic={use_mic}) exited: {trimmed}"
+                    );
+                }
             }
             // Process exited immediately; drop pipes and try next fallback.
             drop(pipes);
@@ -1072,21 +1084,12 @@ pub fn list_monitors(preview_dir: Option<&Path>) -> Vec<MonitorInfo> {
     }
 }
 
-/// Lists real Windows playback audio devices (WASAPI) and capture/microphone devices (DirectShow).
+/// Lists real Windows playback and capture/microphone audio devices via WASAPI.
 pub fn list_audio_devices() -> AudioDevicesSnapshot {
     #[cfg(target_os = "windows")]
     {
-        let playback_devices = enumerate_wasapi_playback_devices();
-        let capture_devices = ffmpeg::list_dshow_audio_devices()
-            .into_iter()
-            .enumerate()
-            .map(|(idx, name)| AudioDeviceInfo {
-                id: name.clone(),
-                name,
-                kind: "capture".to_string(),
-                is_default: idx == 0,
-            })
-            .collect();
+        let playback_devices = enumerate_wasapi_devices(false);
+        let capture_devices = enumerate_wasapi_devices(true);
 
         AudioDevicesSnapshot {
             playback_devices,
@@ -1101,15 +1104,23 @@ pub fn list_audio_devices() -> AudioDevicesSnapshot {
 }
 
 #[cfg(target_os = "windows")]
-fn enumerate_wasapi_playback_devices() -> Vec<AudioDeviceInfo> {
+fn enumerate_wasapi_devices(is_capture: bool) -> Vec<AudioDeviceInfo> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::Media::Audio::{
-        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        eCapture, eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_MULTITHREADED, STGM_READ,
+    };
+
+    let data_flow = if is_capture { eCapture } else { eRender };
+    let kind_label = if is_capture { "capture" } else { "playback" };
+    let fallback_prefix = if is_capture {
+        "Mikrofon"
+    } else {
+        "Audiogerät"
     };
 
     let mut devices = Vec::new();
@@ -1122,7 +1133,7 @@ fn enumerate_wasapi_playback_devices() -> Vec<AudioDeviceInfo> {
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
             {
                 let default_id = enumerator
-                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .GetDefaultAudioEndpoint(data_flow, eConsole)
                     .ok()
                     .and_then(|dev| dev.GetId().ok())
                     .map(|pwstr| {
@@ -1131,7 +1142,8 @@ fn enumerate_wasapi_playback_devices() -> Vec<AudioDeviceInfo> {
                         s
                     });
 
-                if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                if let Ok(collection) =
+                    enumerator.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE)
                 {
                     let count = collection.GetCount().unwrap_or(0);
                     for i in 0..count {
@@ -1153,13 +1165,13 @@ fn enumerate_wasapi_playback_devices() -> Vec<AudioDeviceInfo> {
                             .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
                             .map(|prop| prop.to_string())
                             .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| format!("Audiogerät {}", i + 1));
+                            .unwrap_or_else(|| format!("{fallback_prefix} {}", i + 1));
 
                         let is_default = default_id.as_ref().is_some_and(|d| d == &id);
                         devices.push(AudioDeviceInfo {
                             id,
                             name: friendly,
-                            kind: "playback".to_string(),
+                            kind: kind_label.to_string(),
                             is_default,
                         });
                     }
