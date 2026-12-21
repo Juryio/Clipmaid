@@ -1,19 +1,26 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::capture::{
     self, AudioAppSession, AudioDevicesSnapshot, CaptureStatus, DriveInfo, ManualRecorder,
     ManualRecordingStatus, MonitorInfo, ReplayBufferManager, ScreenshotResult,
 };
-use crate::ffmpeg::{self, ExportResult, TrimExportParams};
+use crate::ffmpeg::{
+    self,
+    studio_export::{
+        self, FilmstripLodTile, ImportedMediaInfo, TimelineExportPayload, WaveformLodData,
+    },
+    ExportResult, TrimExportParams,
+};
 use crate::hotkeys::HotkeysManager;
 use crate::notify;
 use crate::settings::{
@@ -39,6 +46,8 @@ pub struct AppState {
     pub capture: Arc<Mutex<ReplayBufferManager>>,
     pub manual_recorder: Arc<Mutex<ManualRecorder>>,
     pub hotkeys: Arc<Mutex<HotkeysManager>>,
+    pub cache_dir: Arc<Mutex<PathBuf>>,
+    pub allowed_media_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl Default for AppState {
@@ -50,6 +59,10 @@ impl Default for AppState {
             capture: Arc::new(Mutex::new(ReplayBufferManager::new())),
             manual_recorder: Arc::new(Mutex::new(ManualRecorder::new())),
             hotkeys: Arc::new(Mutex::new(HotkeysManager::new())),
+            cache_dir: Arc::new(Mutex::new(
+                std::env::temp_dir().join("clipmaid_editor"),
+            )),
+            allowed_media_paths: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }
@@ -123,6 +136,14 @@ fn default_volume_pct() -> u32 {
     100
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_zoom_pct() -> f64 {
+    100.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrimExportRequest {
     pub file_path: String,
@@ -144,6 +165,28 @@ pub struct TrimExportRequest {
     pub track_volumes: HashMap<String, u32>,
     #[serde(default)]
     pub track_mutes: HashMap<String, bool>,
+    #[serde(default)]
+    pub segments: Vec<ffmpeg::ExportSegment>,
+    #[serde(default)]
+    pub text_overlays: Vec<ffmpeg::ExportTextOverlay>,
+    #[serde(default)]
+    pub filter_preset: String,
+    #[serde(default)]
+    pub brightness: f64,
+    #[serde(default = "default_one")]
+    pub contrast: f64,
+    #[serde(default = "default_one")]
+    pub saturation: f64,
+    #[serde(default = "default_one")]
+    pub speed: f64,
+    #[serde(default)]
+    pub fade_in_sec: f64,
+    #[serde(default)]
+    pub fade_out_sec: f64,
+    #[serde(default = "default_zoom_pct")]
+    pub zoom_pct: f64,
+    #[serde(default)]
+    pub flip_h: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +205,16 @@ fn is_supported_video_file(path: &Path) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+fn classify_media_kind(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mkv" | "webm" | "mov" => Some("video"),
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" => Some("audio"),
+        "png" | "jpg" | "jpeg" | "webp" => Some("image"),
+        _ => None,
+    }
 }
 
 fn format_resolution_label(width: u32, height: u32) -> String {
@@ -234,6 +287,142 @@ fn validate_clip_path(file_path: &str, clips_folder: &str) -> Result<PathBuf, St
         );
     }
     Ok(target)
+}
+
+pub fn validate_media_path(
+    file_path: &str,
+    clips_folder: &str,
+    allowed_media_paths: &HashSet<PathBuf>,
+    cache_dir: &Path,
+) -> Result<PathBuf, String> {
+    let target = PathBuf::from(file_path);
+    if !target.is_file() {
+        return Err("Mediendatei wurde nicht gefunden.".to_string());
+    }
+    let canon_target = fs::canonicalize(&target)
+        .map_err(|_| "Mediendatei konnte nicht aufgelöst werden.".to_string())?;
+
+    if (!clips_folder.trim().is_empty()
+        && is_path_within_folder(&canon_target, Path::new(clips_folder)))
+        || is_path_within_folder(&canon_target, cache_dir)
+        || allowed_media_paths.contains(&canon_target)
+    {
+        return Ok(canon_target);
+    }
+
+    Err(
+        "Sicherheitsprüfung fehlgeschlagen: Datei liegt außerhalb autorisierter Ordner."
+            .to_string(),
+    )
+}
+
+fn validate_state_media_path(
+    file_path: &str,
+    state: &State<'_, AppState>,
+) -> Result<PathBuf, String> {
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let cache_dir = state
+        .cache_dir
+        .lock()
+        .map_err(|_| "Failed to acquire cache dir lock".to_string())?
+        .clone();
+    let allowed_paths = state
+        .allowed_media_paths
+        .lock()
+        .map_err(|_| "Failed to acquire allowed media paths lock".to_string())?;
+    validate_media_path(file_path, &clips_folder, &allowed_paths, &cache_dir)
+}
+
+fn register_allowed_media_path(
+    path: &Path,
+    app_handle: &AppHandle,
+    state: &State<'_, AppState>,
+) -> Result<PathBuf, String> {
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("Datei '{}' konnte nicht aufgelöst werden: {e}", path.display()))?;
+    if !canon.is_file() {
+        return Err(format!("Datei '{}' existiert nicht.", path.display()));
+    }
+    {
+        let mut guard = state
+            .allowed_media_paths
+            .lock()
+            .map_err(|_| "Failed to acquire allowed media paths lock".to_string())?;
+        guard.insert(canon.clone());
+    }
+    let _ = app_handle.asset_protocol_scope().allow_file(&canon);
+    Ok(canon)
+}
+
+fn probe_media_file_info(
+    path: &Path,
+    meta_store: &MetadataStore,
+) -> Result<ImportedMediaInfo, String> {
+    let kind = classify_media_kind(path).ok_or_else(|| {
+        format!(
+            "Nicht unterstütztes Dateiformat: '{}'",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unbekannt")
+        )
+    })?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("media")
+        .to_string();
+    let file_path = path.to_string_lossy().to_string();
+    let key = settings::normalize_metadata_key(path);
+    let audio_track_roles = meta_store
+        .get(&key)
+        .map(|m| m.audio_track_roles.clone())
+        .unwrap_or_default();
+
+    if kind == "image" {
+        let (width, height) = studio_export::probe_image_dimensions(path).unwrap_or((1920, 1080));
+        return Ok(ImportedMediaInfo {
+            file_path,
+            file_name,
+            kind: kind.to_string(),
+            duration_sec: 5.0,
+            width,
+            height,
+            fps: 0,
+            audio_tracks: 0,
+            audio_track_roles,
+        });
+    }
+
+    let probe = ffmpeg::probe_video(path).unwrap_or(ffmpeg::VideoProbe {
+        duration_sec: 0.0,
+        width: 0,
+        height: 0,
+        fps: 0,
+        video_codec: String::new(),
+        audio_tracks: usize::from(kind == "audio"),
+    });
+
+    Ok(ImportedMediaInfo {
+        file_path,
+        file_name,
+        kind: kind.to_string(),
+        duration_sec: probe.duration_sec.max(0.0),
+        width: if kind == "audio" { 0 } else { probe.width },
+        height: if kind == "audio" { 0 } else { probe.height },
+        fps: if kind == "audio" { 0 } else { probe.fps },
+        audio_tracks: if kind == "audio" {
+            probe.audio_tracks.max(1)
+        } else {
+            probe.audio_tracks
+        },
+        audio_track_roles,
+    })
 }
 
 fn remove_cached_thumbnails_for(video_path: &Path, thumb_dir: &Path) {
@@ -919,28 +1108,97 @@ pub fn update_clip_metadata(
     if let Some(ratio) = request.aspect_ratio {
         entry.aspect_ratio = Some(ratio);
     }
-    if request.game_volume_pct.is_some() {
-        entry.game_volume_pct = request.game_volume_pct;
+    let has_vols = request.track_volumes.is_some();
+    let has_mutes = request.track_mutes.is_some();
+
+    if let Some(vol) = request.game_volume_pct {
+        entry.game_volume_pct = Some(vol);
+        if !has_vols
+            && (entry.audio_track_roles.iter().any(|r| r == "game")
+                || entry.track_volumes.contains_key("game"))
+        {
+            entry.track_volumes.insert("game".to_string(), vol);
+        }
     }
-    if request.chat_volume_pct.is_some() {
-        entry.chat_volume_pct = request.chat_volume_pct;
+    if let Some(vol) = request.chat_volume_pct {
+        entry.chat_volume_pct = Some(vol);
+        if !has_vols
+            && (entry.audio_track_roles.iter().any(|r| r == "chat")
+                || entry.track_volumes.contains_key("chat"))
+        {
+            entry.track_volumes.insert("chat".to_string(), vol);
+        }
     }
-    if request.mic_volume_pct.is_some() {
-        entry.mic_volume_pct = request.mic_volume_pct;
+    if let Some(vol) = request.mic_volume_pct {
+        entry.mic_volume_pct = Some(vol);
+        if !has_vols
+            && (entry.audio_track_roles.iter().any(|r| r == "mic")
+                || entry.track_volumes.contains_key("mic"))
+        {
+            entry.track_volumes.insert("mic".to_string(), vol);
+        }
     }
     if let Some(muted) = request.game_muted {
         entry.game_muted = muted;
+        if !has_mutes
+            && (entry.audio_track_roles.iter().any(|r| r == "game")
+                || entry.track_mutes.contains_key("game"))
+        {
+            entry.track_mutes.insert("game".to_string(), muted);
+        }
     }
     if let Some(muted) = request.chat_muted {
         entry.chat_muted = muted;
+        if !has_mutes
+            && (entry.audio_track_roles.iter().any(|r| r == "chat")
+                || entry.track_mutes.contains_key("chat"))
+        {
+            entry.track_mutes.insert("chat".to_string(), muted);
+        }
     }
     if let Some(muted) = request.mic_muted {
         entry.mic_muted = muted;
+        if !has_mutes
+            && (entry.audio_track_roles.iter().any(|r| r == "mic")
+                || entry.track_mutes.contains_key("mic"))
+        {
+            entry.track_mutes.insert("mic".to_string(), muted);
+        }
     }
     if let Some(vols) = request.track_volumes {
+        if request.game_volume_pct.is_none() {
+            if let Some(&v) = vols.get("game") {
+                entry.game_volume_pct = Some(v);
+            }
+        }
+        if request.chat_volume_pct.is_none() {
+            if let Some(&v) = vols.get("chat") {
+                entry.chat_volume_pct = Some(v);
+            }
+        }
+        if request.mic_volume_pct.is_none() {
+            if let Some(&v) = vols.get("mic") {
+                entry.mic_volume_pct = Some(v);
+            }
+        }
         entry.track_volumes = vols;
     }
     if let Some(mutes) = request.track_mutes {
+        if request.game_muted.is_none() {
+            if let Some(&m) = mutes.get("game") {
+                entry.game_muted = m;
+            }
+        }
+        if request.chat_muted.is_none() {
+            if let Some(&m) = mutes.get("chat") {
+                entry.chat_muted = m;
+            }
+        }
+        if request.mic_muted.is_none() {
+            if let Some(&m) = mutes.get("mic") {
+                entry.mic_muted = m;
+            }
+        }
         entry.track_mutes = mutes;
     }
 
@@ -1072,13 +1330,7 @@ pub async fn get_clip_waveform(
     bars: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<u8>, String> {
-    let clips_folder = state
-        .settings
-        .lock()
-        .map_err(|_| "Failed to acquire settings lock".to_string())?
-        .clips_folder
-        .clone();
-    let target = validate_clip_path(&file_path, &clips_folder)?;
+    let target = validate_state_media_path(&file_path, &state)?;
     let bar_count = bars.unwrap_or(32);
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -1098,13 +1350,7 @@ pub async fn get_clip_track_waveforms(
     bars: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let clips_folder = state
-        .settings
-        .lock()
-        .map_err(|_| "Failed to acquire settings lock".to_string())?
-        .clips_folder
-        .clone();
-    let target = validate_clip_path(&file_path, &clips_folder)?;
+    let target = validate_state_media_path(&file_path, &state)?;
     let count = track_count.unwrap_or(0);
     let bar_count = bars.unwrap_or(64);
 
@@ -1130,7 +1376,7 @@ pub async fn get_clip_filmstrip(
         .map_err(|_| "Failed to acquire settings lock".to_string())?
         .clips_folder
         .clone();
-    let target = validate_clip_path(&file_path, &clips_folder)?;
+    let target = validate_state_media_path(&file_path, &state)?;
     let thumb_dir = PathBuf::from(&clips_folder).join(".clipmaid_thumbs");
     let frame_count = frames.unwrap_or(10);
 
@@ -1160,7 +1406,7 @@ pub async fn get_clip_audio_preview_tracks(
         .map_err(|_| "Failed to acquire settings lock".to_string())?
         .clips_folder
         .clone();
-    let target = validate_clip_path(&file_path, &clips_folder)?;
+    let target = validate_state_media_path(&file_path, &state)?;
     let cache_dir = PathBuf::from(&clips_folder).join(".clipmaid_thumbs");
     let count = track_count.unwrap_or(0);
 
@@ -1186,7 +1432,7 @@ pub async fn capture_frame_snapshot(
         .map_err(|_| "Failed to acquire settings lock".to_string())?
         .clips_folder
         .clone();
-    let target = validate_clip_path(&file_path, &output_dir)?;
+    let target = validate_state_media_path(&file_path, &state)?;
 
     tauri::async_runtime::spawn_blocking(move || {
         ffmpeg::capture_frame_snapshot(&target, timestamp_sec, Path::new(&output_dir))
@@ -1236,6 +1482,17 @@ pub async fn trim_and_export_clip(
         track_volumes: request.track_volumes,
         track_mutes: request.track_mutes,
         encoder: current_settings.encoder,
+        segments: request.segments,
+        text_overlays: request.text_overlays,
+        filter_preset: request.filter_preset,
+        brightness: request.brightness,
+        contrast: request.contrast,
+        saturation: request.saturation,
+        speed: request.speed,
+        fade_in_sec: request.fade_in_sec,
+        fade_out_sec: request.fade_out_sec,
+        zoom_pct: request.zoom_pct,
+        flip_h: request.flip_h,
     };
 
     tauri::async_runtime::spawn_blocking(move || ffmpeg::trim_and_export(&params))
@@ -1671,8 +1928,9 @@ pub fn open_clips_folder(state: State<'_, AppState>) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         let win_path = path.to_string_lossy().replace('/', "\\");
+        let clean_path = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
         Command::new("explorer")
-            .arg(&win_path)
+            .arg(clean_path)
             .spawn()
             .map_err(|e| format!("Failed to open Explorer: {e}"))?;
         Ok(folder)
@@ -1686,21 +1944,16 @@ pub fn open_clips_folder(state: State<'_, AppState>) -> Result<String, String> {
 
 #[tauri::command]
 pub fn reveal_file(file_path: String, state: State<'_, AppState>) -> Result<(), String> {
-    let clips_folder = state
-        .settings
-        .lock()
-        .map_err(|_| "Failed to acquire settings lock".to_string())?
-        .clips_folder
-        .clone();
-
-    let target = validate_clip_path(&file_path, &clips_folder)?;
+    let target = validate_state_media_path(&file_path, &state)?;
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+
         let win_path = target.to_string_lossy().replace('/', "\\");
-        let select_arg = format!("/select,{win_path}");
+        let clean_path = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
         Command::new("explorer")
-            .arg(select_arg)
+            .raw_arg(format!("/select,\"{clean_path}\""))
             .spawn()
             .map_err(|e| format!("Explorer konnte nicht geöffnet werden: {e}"))?;
         Ok(())
@@ -1711,6 +1964,287 @@ pub fn reveal_file(file_path: String, state: State<'_, AppState>) -> Result<(), 
         let _ = target;
         Ok(())
     }
+}
+
+static OVERLAY_PNG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[tauri::command]
+pub async fn pick_media_files(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ImportedMediaInfo>, String> {
+    let raw_paths = tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "windows")]
+        {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; \
+                 $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
+                 $dlg.Title = 'Medien für Clipmaid Studio importieren'; \
+                 $dlg.Filter = 'Mediendateien (*.mp4;*.mkv;*.webm;*.mov;*.mp3;*.wav;*.ogg;*.flac;*.m4a;*.aac;*.png;*.jpg;*.jpeg;*.webp)|*.mp4;*.mkv;*.webm;*.mov;*.mp3;*.wav;*.ogg;*.flac;*.m4a;*.aac;*.png;*.jpg;*.jpeg;*.webp'; \
+                 $dlg.Multiselect = $true; \
+                 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+                   [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                   foreach ($f in $dlg.FileNames) { [Console]::Out.WriteLine($f) } \
+                 }";
+            let mut cmd = Command::new("powershell");
+            ffmpeg::configure_no_window(&mut cmd);
+            let out = cmd
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .output()
+                .map_err(|e| format!("Medien-Dialog konnte nicht geöffnet werden: {e}"))?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            Ok::<Vec<String>, String>(
+                text.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect(),
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok::<Vec<String>, String>(Vec::new())
+        }
+    })
+    .await
+    .map_err(|e| format!("Media picker failed: {e}"))??;
+
+    if raw_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut canon_paths = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        if let Ok(canon) = register_allowed_media_path(Path::new(&raw), &app_handle, &state) {
+            canon_paths.push(canon);
+        }
+    }
+
+    let meta_snapshot = state
+        .metadata
+        .lock()
+        .map_err(|_| "Failed to acquire metadata lock".to_string())?
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut results = Vec::with_capacity(canon_paths.len());
+        for path in canon_paths {
+            if let Ok(info) = probe_media_file_info(&path, &meta_snapshot) {
+                results.push(info);
+            }
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("Failed to probe selected media files: {e}"))?
+}
+
+#[tauri::command]
+pub async fn probe_media_asset(
+    file_path: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ImportedMediaInfo, String> {
+    let raw = PathBuf::from(&file_path);
+    if classify_media_kind(&raw).is_none() {
+        return Err("Nicht unterstütztes Medienformat.".to_string());
+    }
+    let canon = register_allowed_media_path(&raw, &app_handle, &state)?;
+    let meta_snapshot = state
+        .metadata
+        .lock()
+        .map_err(|_| "Failed to acquire metadata lock".to_string())?
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || probe_media_file_info(&canon, &meta_snapshot))
+        .await
+        .map_err(|e| format!("Media probe task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_clip_filmstrip_lod(
+    file_path: String,
+    interval_sec: f64,
+    timestamp_sec: f64,
+    state: State<'_, AppState>,
+) -> Result<FilmstripLodTile, String> {
+    let target = validate_state_media_path(&file_path, &state)?;
+    let cache_dir = state
+        .cache_dir
+        .lock()
+        .map_err(|_| "Failed to acquire cache dir lock".to_string())?
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        studio_export::generate_filmstrip_lod_tile(&target, &cache_dir, interval_sec, timestamp_sec)
+    })
+    .await
+    .map_err(|e| format!("Filmstrip LOD task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_clip_waveform_lod(
+    file_path: String,
+    stream_index: Option<usize>,
+    samples_per_peak: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<WaveformLodData, String> {
+    let target = validate_state_media_path(&file_path, &state)?;
+    let cache_dir = state
+        .cache_dir
+        .lock()
+        .map_err(|_| "Failed to acquire cache dir lock".to_string())?
+        .clone();
+    let s_idx = stream_index.unwrap_or(0);
+    let spp = samples_per_peak.unwrap_or(256);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        studio_export::extract_waveform_lod_peaks(&target, &cache_dir, s_idx, spp)
+    })
+    .await
+    .map_err(|e| format!("Waveform LOD task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn generate_reversed_proxy(
+    file_path: String,
+    start_sec: f64,
+    end_sec: f64,
+    include_audio: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let target = validate_state_media_path(&file_path, &state)?;
+    let cache_dir = state
+        .cache_dir
+        .lock()
+        .map_err(|_| "Failed to acquire cache dir lock".to_string())?
+        .clone();
+    let with_audio = include_audio.unwrap_or(true);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        studio_export::generate_reversed_proxy(&target, &cache_dir, start_sec, end_sec, with_audio)
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Reverse proxy task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn write_temp_overlay_png(
+    file_name_hint: String,
+    png_bytes: Vec<u8>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if png_bytes.is_empty() {
+        return Err("PNG payload is empty".to_string());
+    }
+    let cache_dir = state
+        .cache_dir
+        .lock()
+        .map_err(|_| "Failed to acquire cache dir lock".to_string())?
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let overlay_dir = cache_dir.join("overlays");
+        fs::create_dir_all(&overlay_dir)
+            .map_err(|e| format!("Failed to create overlay cache dir: {e}"))?;
+        let clean_hint: String = file_name_hint
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect();
+        let stem = if clean_hint.is_empty() {
+            "txt"
+        } else {
+            clean_hint.as_str()
+        };
+        let seq = OVERLAY_PNG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = overlay_dir.join(format!("tmp_{stem}_{}_{}.png", std::process::id(), seq));
+        fs::write(&path, &png_bytes)
+            .map_err(|e| format!("Failed to write temp overlay PNG: {e}"))?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Overlay write task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_timeline_project(
+    mut payload: TimelineExportPayload,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ExportResult, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    let cache_dir = state
+        .cache_dir
+        .lock()
+        .map_err(|_| "Failed to acquire cache dir lock".to_string())?
+        .clone();
+    let allowed_paths = state
+        .allowed_media_paths
+        .lock()
+        .map_err(|_| "Failed to acquire allowed media paths lock".to_string())?
+        .clone();
+
+    for input in &mut payload.inputs {
+        let validated = validate_media_path(
+            &input.file_path,
+            &current_settings.clips_folder,
+            &allowed_paths,
+            &cache_dir,
+        )?;
+        input.file_path = validated.to_string_lossy().to_string();
+    }
+    for clip in &mut payload.clips {
+        if let Some(png) = &clip.raster_png_path {
+            let validated = validate_media_path(
+                png,
+                &current_settings.clips_folder,
+                &allowed_paths,
+                &cache_dir,
+            )?;
+            clip.raster_png_path = Some(validated.to_string_lossy().to_string());
+        }
+    }
+
+    let output_dir = PathBuf::from(&current_settings.clips_folder);
+    let encoder = current_settings.encoder.clone();
+    let emitter = app_handle.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        studio_export::export_timeline_with_progress(
+            &payload,
+            &output_dir,
+            &encoder,
+            &cache_dir,
+            |progress| {
+                let _ = emitter.emit("clipmaid://export-progress", progress);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Studio export task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn save_editor_project(
+    project_id: String,
+    project_json: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        settings::save_editor_project_json(&project_id, &project_json)
+    })
+    .await
+    .map_err(|e| format!("Save editor project failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn load_editor_project(project_id: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || settings::load_editor_project_json(&project_id))
+        .await
+        .map_err(|e| format!("Load editor project failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -1871,5 +2405,62 @@ mod tests {
         let parsed_missing: TrimExportRequest =
             serde_json::from_str(missing_json).expect("missing chat_volume_pct JSON should parse");
         assert_eq!(parsed_missing.chat_volume_pct, 100);
+    }
+
+    #[test]
+    fn validate_media_path_authorizes_clips_cache_and_allowed_set_and_rejects_others() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("clipmaid_media_auth_test_{pid}"));
+        let clips_dir = root.join("clips");
+        let cache_dir = root.join("cache");
+        let external_dir = root.join("external");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&clips_dir).expect("create clips");
+        fs::create_dir_all(&cache_dir).expect("create cache");
+        fs::create_dir_all(&external_dir).expect("create external");
+
+        let clip_file = clips_dir.join("game.mp4");
+        let cache_file = cache_dir.join("tmp_txt.png");
+        let imported_file = external_dir.join("song.mp3");
+        let forbidden_file = external_dir.join("secret.mp4");
+        fs::write(&clip_file, b"ok").expect("write clip");
+        fs::write(&cache_file, b"ok").expect("write cache");
+        fs::write(&imported_file, b"ok").expect("write imported");
+        fs::write(&forbidden_file, b"no").expect("write forbidden");
+
+        let mut allowed = HashSet::new();
+        allowed.insert(fs::canonicalize(&imported_file).expect("canon imported"));
+
+        let clips_str = clips_dir.to_string_lossy().to_string();
+        assert!(validate_media_path(
+            &clip_file.to_string_lossy(),
+            &clips_str,
+            &allowed,
+            &cache_dir
+        )
+        .is_ok());
+        assert!(validate_media_path(
+            &cache_file.to_string_lossy(),
+            &clips_str,
+            &allowed,
+            &cache_dir
+        )
+        .is_ok());
+        assert!(validate_media_path(
+            &imported_file.to_string_lossy(),
+            &clips_str,
+            &allowed,
+            &cache_dir
+        )
+        .is_ok());
+        assert!(validate_media_path(
+            &forbidden_file.to_string_lossy(),
+            &clips_str,
+            &allowed,
+            &cache_dir
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

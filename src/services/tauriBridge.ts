@@ -11,13 +11,18 @@ import type {
   ClipmaidSettings,
   ClipRecord,
   DriveInfo,
+  ExportProgressPayload,
   ExportResult,
+  FilmstripLodTile,
+  ImportedMediaInfo,
   ManualRecordingStatus,
   MonitorInfo,
   ScreenshotResult,
   StorageStats,
+  TimelineExportPayload,
   TrimExportRequest,
   UpdateClipMetadataRequest,
+  WaveformLodData,
 } from "../types/clipmaid";
 
 const FALLBACK_APP_INFO: AppInfo = {
@@ -452,4 +457,140 @@ export async function revealFileInExplorer(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function pickMediaFiles(): Promise<ImportedMediaInfo[]> {
+  if (!isTauri()) return [];
+  try {
+    return await invoke<ImportedMediaInfo[]>("pick_media_files");
+  } catch {
+    return [];
+  }
+}
+
+export async function probeMediaAsset(
+  filePath: string,
+): Promise<ImportedMediaInfo | null> {
+  if (!filePath || !isTauri()) return null;
+  try {
+    return await invoke<ImportedMediaInfo>("probe_media_asset", { filePath });
+  } catch {
+    return null;
+  }
+}
+
+export async function getClipFilmstripLod(
+  filePath: string,
+  intervalSec: number,
+  timestampSec: number,
+): Promise<FilmstripLodTile | null> {
+  if (!filePath || !isTauri()) return null;
+  try {
+    const tile = await invoke<FilmstripLodTile>("get_clip_filmstrip_lod", {
+      filePath,
+      intervalSec,
+      timestampSec,
+    });
+    return {
+      ...tile,
+      tile_url: toAssetUrl(tile.tile_path),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getClipWaveformLod(
+  filePath: string,
+  streamIndex?: number,
+  samplesPerPeak?: number,
+): Promise<WaveformLodData | null> {
+  if (!filePath || !isTauri()) return null;
+  try {
+    return await invoke<WaveformLodData>("get_clip_waveform_lod", {
+      filePath,
+      streamIndex: streamIndex ?? null,
+      samplesPerPeak: samplesPerPeak ?? null,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function generateReversedProxy(
+  filePath: string,
+  startSec: number,
+  endSec: number,
+  includeAudio = true,
+): Promise<string | null> {
+  if (!filePath || !isTauri()) return null;
+  return await invoke<string>("generate_reversed_proxy", {
+    filePath,
+    startSec,
+    endSec,
+    includeAudio,
+  });
+}
+
+export async function writeTempOverlayPng(
+  fileNameHint: string,
+  pngBytes: Uint8Array,
+): Promise<string> {
+  if (!isTauri()) {
+    throw new Error(
+      "Overlay-Rasterisierung ist nur in der installierten Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<string>("write_temp_overlay_png", {
+    fileNameHint,
+    pngBytes: Array.from(pngBytes),
+  });
+}
+
+export async function exportTimelineProject(
+  payload: TimelineExportPayload,
+): Promise<ExportResult> {
+  if (!isTauri()) {
+    throw new Error(
+      "FFmpeg-Studio-Export ist nur in der installierten Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<ExportResult>("export_timeline_project", { payload });
+}
+
+export async function saveEditorProject(
+  projectId: string,
+  projectJson: string,
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  return await invoke<string>("save_editor_project", {
+    projectId,
+    projectJson,
+  });
+}
+
+export async function loadEditorProject(
+  projectId: string,
+): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<string | null>("load_editor_project", { projectId });
+  } catch {
+    return null;
+  }
+}
+
+export async function onExportProgress(
+  handler: (payload: ExportProgressPayload) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const unlisten = await listen<ExportProgressPayload>(
+    "clipmaid://export-progress",
+    (event) => {
+      if (event.payload && typeof event.payload.progress_pct === "number") {
+        handler(event.payload);
+      }
+    },
+  );
+  return unlisten;
 }

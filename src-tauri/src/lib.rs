@@ -30,6 +30,18 @@ pub fn run() {
             let current_settings = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
             commands::allow_clips_folder_scope(app.handle(), &current_settings.clips_folder);
 
+            if let Ok(base_cache) = app.path().app_cache_dir() {
+                let editor_cache_dir = base_cache.join("clipmaid_editor");
+                if std::fs::create_dir_all(&editor_cache_dir).is_ok() {
+                    if let Ok(mut guard) = state.cache_dir.lock() {
+                        *guard = editor_cache_dir.clone();
+                    }
+                    let _ = app
+                        .asset_protocol_scope()
+                        .allow_directory(&editor_cache_dir, true);
+                }
+            }
+
             if let Ok(mut hk) = state.hotkeys.lock() {
                 hk.start(app.handle().clone(), &current_settings);
             }
@@ -111,6 +123,15 @@ pub fn run() {
             commands::test_notification_overlay,
             commands::open_clips_folder,
             commands::reveal_file,
+            commands::pick_media_files,
+            commands::probe_media_asset,
+            commands::get_clip_filmstrip_lod,
+            commands::get_clip_waveform_lod,
+            commands::generate_reversed_proxy,
+            commands::write_temp_overlay_png,
+            commands::export_timeline_project,
+            commands::save_editor_project,
+            commands::load_editor_project,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Clipmaid");

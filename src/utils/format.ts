@@ -121,6 +121,23 @@ export function formatTimecode(totalSeconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
 }
 
+export function formatRulerTime(totalSeconds: number, showFrames: boolean, fps = 60): string {
+  const safe = Math.max(0, totalSeconds);
+  const whole = Math.floor(safe);
+  const hrs = Math.floor(whole / 3600);
+  const mins = Math.floor((whole % 3600) / 60);
+  const secs = whole % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const base =
+    hrs > 0
+      ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}`
+      : `${pad(mins)}:${pad(secs)}`;
+  if (!showFrames) return base;
+  const f = fps > 0 ? fps : 60;
+  const frames = Math.floor((safe - whole) * f + 1e-6) % Math.max(1, Math.round(f));
+  return `${base}:${pad(frames)}`;
+}
+
 export function formatSessionClock(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
   const hrs = Math.floor(safe / 3600);

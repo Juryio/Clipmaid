@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub mod studio_export;
+
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
@@ -26,6 +28,53 @@ pub struct VideoProbe {
     pub fps: u32,
     pub video_codec: String,
     pub audio_tracks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default)]
+    pub transition_out: String,
+    #[serde(default)]
+    pub transition_duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportTextOverlay {
+    pub text: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default = "default_center_pct")]
+    pub x_pct: f64,
+    #[serde(default = "default_center_pct")]
+    pub y_pct: f64,
+    #[serde(default = "default_font_size")]
+    pub font_size: f64,
+    #[serde(default = "default_text_color")]
+    pub color: String,
+    #[serde(default = "default_bg_color")]
+    pub bg_color: String,
+    #[serde(default)]
+    pub bg_opacity: f64,
+    #[serde(default = "default_true_bool")]
+    pub bold: bool,
+}
+
+fn default_center_pct() -> f64 {
+    50.0
+}
+fn default_font_size() -> f64 {
+    48.0
+}
+fn default_text_color() -> String {
+    "#FFFFFF".to_string()
+}
+fn default_bg_color() -> String {
+    "#000000".to_string()
+}
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +95,17 @@ pub struct TrimExportParams {
     pub track_volumes: HashMap<String, u32>,
     pub track_mutes: HashMap<String, bool>,
     pub encoder: String,
+    pub segments: Vec<ExportSegment>,
+    pub text_overlays: Vec<ExportTextOverlay>,
+    pub filter_preset: String,
+    pub brightness: f64,
+    pub contrast: f64,
+    pub saturation: f64,
+    pub speed: f64,
+    pub fade_in_sec: f64,
+    pub fade_out_sec: f64,
+    pub zoom_pct: f64,
+    pub flip_h: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,7 +157,7 @@ pub fn resolve_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn new_command(binary_name: &str) -> Command {
+pub(crate) fn new_command(binary_name: &str) -> Command {
     let mut cmd = Command::new(resolve_binary(binary_name));
     configure_no_window(&mut cmd);
     cmd
@@ -151,6 +211,121 @@ pub fn supports_ddagrab() -> bool {
             false
         }
     })
+}
+
+/// Available HDR→SDR tone-mapping filter pipelines in the local FFmpeg build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrTonemapFilter {
+    LibPlacebo,
+    ZscaleTonemap,
+    None,
+}
+
+/// Parses `ffmpeg -hide_banner -filters` output to determine the best available HDR→SDR filter.
+pub fn parse_hdr_tonemap_filter(filters_output: &str) -> HdrTonemapFilter {
+    let mut has_libplacebo = false;
+    let mut has_zscale = false;
+    let mut has_tonemap = false;
+
+    for line in filters_output.lines() {
+        let mut parts = line.split_whitespace();
+        let _flags = parts.next();
+        if let Some(name) = parts.next() {
+            match name {
+                "libplacebo" => has_libplacebo = true,
+                "zscale" => has_zscale = true,
+                "tonemap" => has_tonemap = true,
+                _ => {}
+            }
+        }
+    }
+
+    if has_libplacebo {
+        HdrTonemapFilter::LibPlacebo
+    } else if has_zscale && has_tonemap {
+        HdrTonemapFilter::ZscaleTonemap
+    } else {
+        HdrTonemapFilter::None
+    }
+}
+
+/// Checks (and caches) which HDR→SDR tone-mapping filter is available in the local FFmpeg build.
+pub fn detect_hdr_tonemap_filter() -> HdrTonemapFilter {
+    static CACHED: OnceLock<HdrTonemapFilter> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if let Ok(output) = new_command("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .stdin(Stdio::null())
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return parse_hdr_tonemap_filter(&stdout);
+            }
+        }
+        HdrTonemapFilter::None
+    })
+}
+
+/// Builds the FFmpeg `ddagrab` filtergraph string for video capture, using HDR→SDR
+/// tone-mapping to BT.709 `yuv420p` when `hdr_active` is true and a tone-map filter is available.
+pub fn build_ddagrab_capture_filter(
+    output_idx: usize,
+    fps: u32,
+    draw_mouse: bool,
+    target_height: Option<u32>,
+    hdr_active: bool,
+    tonemap: HdrTonemapFilter,
+) -> String {
+    let dm = if draw_mouse { "1" } else { "0" };
+    let scale_expr = if let Some(h) = target_height {
+        format!("scale=-2:{h}:out_color_matrix=bt709:out_range=tv,format=yuv420p")
+    } else {
+        "scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuv420p".to_string()
+    };
+
+    if !hdr_active || tonemap == HdrTonemapFilter::None {
+        return format!(
+            "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse={dm},hwdownload,format=bgra,{scale_expr}[vout]"
+        );
+    }
+
+    match tonemap {
+        HdrTonemapFilter::ZscaleTonemap => format!(
+            "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse={dm}:output_fmt=16bit:allow_fallback=1,hwdownload,format=rgbaf16le,zscale=p=bt709:m=gbr:t=linear:r=full:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:m=bt709:t=bt709:r=tv,{scale_expr}[vout]"
+        ),
+        HdrTonemapFilter::LibPlacebo => format!(
+            "ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse={dm}:output_fmt=16bit:allow_fallback=1,hwdownload,format=rgbaf16le,libplacebo=tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,{scale_expr}[vout]"
+        ),
+        HdrTonemapFilter::None => unreachable!(),
+    }
+}
+
+/// Builds the FFmpeg `ddagrab` filtergraph string for 4K PNG screenshots, using HDR→SDR
+/// tone-mapping when `hdr_active` is true and a tone-map filter is available.
+pub fn build_ddagrab_screenshot_filter(
+    output_idx: usize,
+    draw_mouse: bool,
+    hdr_active: bool,
+    tonemap: HdrTonemapFilter,
+) -> String {
+    let dm = if draw_mouse { "1" } else { "0" };
+
+    if !hdr_active || tonemap == HdrTonemapFilter::None {
+        return format!(
+            "ddagrab=output_idx={output_idx}:framerate=30:draw_mouse={dm},hwdownload,format=bgra,scale=3840:2160:flags=lanczos"
+        );
+    }
+
+    match tonemap {
+        HdrTonemapFilter::ZscaleTonemap => format!(
+            "ddagrab=output_idx={output_idx}:framerate=30:draw_mouse={dm}:output_fmt=16bit:allow_fallback=1,hwdownload,format=rgbaf16le,zscale=p=bt709:m=gbr:t=linear:r=full:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:m=gbr:t=bt709:r=full,scale=3840:2160:flags=lanczos,format=rgb24"
+        ),
+        HdrTonemapFilter::LibPlacebo => format!(
+            "ddagrab=output_idx={output_idx}:framerate=30:draw_mouse={dm}:output_fmt=16bit:allow_fallback=1,hwdownload,format=rgbaf16le,libplacebo=tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=full,scale=3840:2160:flags=lanczos,format=rgb24"
+        ),
+        HdrTonemapFilter::None => unreachable!(),
+    }
 }
 
 /// Parses a target capture resolution setting (e.g. `"1080p"`, `"1440p"`, `"2160p"`, `"4K"`)
@@ -471,7 +646,7 @@ fn cached_asset_path(video_path: &Path, cache_dir: &Path, suffix: &str) -> PathB
 
 static TEMP_ASSET_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn unique_temp_asset_path(cache_dir: &Path, stem: &str, ext: &str) -> PathBuf {
+pub(crate) fn unique_temp_asset_path(cache_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let seq = TEMP_ASSET_SEQ.fetch_add(1, Ordering::Relaxed);
     let clean_ext = ext.trim_start_matches('.');
     cache_dir.join(format!(
@@ -481,7 +656,7 @@ fn unique_temp_asset_path(cache_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn finalize_temp_asset(tmp_path: &Path, final_path: &Path) -> Result<(), String> {
+pub(crate) fn finalize_temp_asset(tmp_path: &Path, final_path: &Path) -> Result<(), String> {
     if fs::rename(tmp_path, final_path).is_ok() {
         return Ok(());
     }
@@ -962,7 +1137,7 @@ pub fn calculate_target_video_bitrate_kbps(
     video_kbps.clamp(250.0, 50_000.0) as u32
 }
 
-fn current_epoch_secs() -> u64 {
+pub(crate) fn current_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1151,8 +1326,509 @@ pub fn build_audio_filter(
     None
 }
 
-/// Trims and exports a clip using lossless stream copy (when no crop/audio mix is needed)
-/// or re-encoding with vertical `9:16` crop and/or Discord target size compression.
+/// Escapes special characters for FFmpeg `drawtext` filter expressions.
+pub fn escape_drawtext(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('\r', "")
+        .replace('\n', "\\n")
+        .replace(':', "\\:")
+        .replace('\'', "\\'")
+        .replace('%', "\\%")
+}
+
+/// Validates and whitelists a hex color (`#RRGGBB`) for FFmpeg filter strings.
+pub(crate) fn sanitize_hex_color(input: &str, fallback: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        format!("0x{}", &trimmed[1..])
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// Whitelists supported FFmpeg `xfade` transition names.
+pub fn sanitize_transition(name: &str) -> &'static str {
+    match name.trim() {
+        "fade" => "fade",
+        "fadeblack" => "fadeblack",
+        "wipeleft" => "wipeleft",
+        "wiperight" => "wiperight",
+        "slideleft" => "slideleft",
+        "slideright" => "slideright",
+        "circleopen" => "circleopen",
+        "dissolve" => "dissolve",
+        "zoomin" => "zoomin",
+        _ => "none",
+    }
+}
+
+/// Builds a chained `atempo` audio filter string for any speed in `0.25..=4.0`.
+pub fn build_atempo_chain(speed: f64) -> Option<String> {
+    let s = speed.clamp(0.25, 4.0);
+    if (s - 1.0).abs() < 0.01 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut remaining = s;
+    while remaining > 2.0 {
+        parts.push("atempo=2.000".to_string());
+        remaining /= 2.0;
+    }
+    while remaining < 0.5 {
+        parts.push("atempo=0.500".to_string());
+        remaining /= 0.5;
+    }
+    parts.push(format!("atempo={remaining:.3}"));
+    Some(parts.join(","))
+}
+
+/// Combines a named filter preset with manual brightness/contrast/saturation into FFmpeg `eq` filters.
+pub fn build_color_filter(
+    preset: &str,
+    brightness: f64,
+    contrast: f64,
+    saturation: f64,
+) -> Option<String> {
+    let (pb, pc, ps, extra) = match preset.trim() {
+        "cinematic" => (-0.03, 1.16, 0.88, Some("colorbalance=rs=0.04:bs=-0.04")),
+        "vivid" => (0.02, 1.12, 1.38, None),
+        "warm" => (0.02, 1.05, 1.15, Some("colorbalance=rs=0.08:gs=0.02:bs=-0.06")),
+        "cool" => (0.0, 1.06, 0.96, Some("colorbalance=rs=-0.05:bs=0.08")),
+        "bw" => (0.0, 1.15, 0.0, None),
+        "vintage" => (0.04, 0.92, 0.72, Some("colorbalance=rs=0.09:gs=0.04:bs=-0.08")),
+        "crisp" => (0.0, 1.22, 1.12, None),
+        _ => (0.0, 1.0, 1.0, None),
+    };
+
+    let b = (pb + brightness).clamp(-0.6, 0.6);
+    let c = (pc * contrast).clamp(0.3, 2.5);
+    let s = (ps * saturation).clamp(0.0, 3.0);
+
+    let eq_needed = b.abs() > 0.005 || (c - 1.0).abs() > 0.005 || (s - 1.0).abs() > 0.005;
+    let mut filters = Vec::new();
+    if eq_needed {
+        filters.push(format!("eq=brightness={b:.3}:contrast={c:.3}:saturation={s:.3}"));
+    }
+    if let Some(ex) = extra {
+        filters.push(ex.to_string());
+    }
+    if filters.is_empty() {
+        None
+    } else {
+        Some(filters.join(","))
+    }
+}
+
+/// Builds aspect-ratio crop, horizontal flip, zoom, and optional 720p downscale filters.
+pub fn build_aspect_transform_filter(
+    aspect_ratio: &str,
+    zoom_pct: f64,
+    flip_h: bool,
+    downscale_720: bool,
+) -> Option<String> {
+    let mut filters = Vec::new();
+    if flip_h {
+        filters.push("hflip".to_string());
+    }
+    match aspect_ratio.trim() {
+        "9:16" => filters.push("crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:(iw-min(iw\\,ih*9/16))/2:0".to_string()),
+        "1:1" => filters.push("crop=trunc(min(iw\\,ih)/2)*2:trunc(min(iw\\,ih)/2)*2:(iw-min(iw\\,ih))/2:(ih-min(iw\\,ih))/2".to_string()),
+        "4:5" => filters.push("crop=trunc(min(iw\\,ih*4/5)/2)*2:trunc(ih/2)*2:(iw-min(iw\\,ih*4/5))/2:0".to_string()),
+        _ => {}
+    }
+    let z = zoom_pct.clamp(100.0, 200.0);
+    if z > 100.5 {
+        let factor = z / 100.0;
+        filters.push(format!(
+            "crop=trunc(iw/{factor:.3}/2)*2:trunc(ih/{factor:.3}/2)*2:(iw-iw/{factor:.3})/2:(ih-ih/{factor:.3})/2,scale=trunc(iw*{factor:.3}/2)*2:trunc(ih*{factor:.3}/2)*2"
+        ));
+    }
+    if downscale_720 {
+        filters.push("scale=-2:min(ih\\,720)".to_string());
+    }
+    filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+    Some(filters.join(","))
+}
+
+/// Builds FFmpeg `drawtext` filters for all text overlays mapped onto the output timeline.
+pub fn build_drawtext_filters(overlays: &[ExportTextOverlay], speed: f64) -> Vec<String> {
+    let s = speed.clamp(0.25, 4.0);
+    #[cfg(target_os = "windows")]
+    let font_regular = "C\\:/Windows/Fonts/segoeui.ttf";
+    #[cfg(target_os = "windows")]
+    let font_bold = "C\\:/Windows/Fonts/segoeuib.ttf";
+    #[cfg(not(target_os = "windows"))]
+    let font_regular = "";
+    #[cfg(not(target_os = "windows"))]
+    let font_bold = "";
+
+    let mut result = Vec::new();
+    for ov in overlays {
+        let text = ov.text.trim();
+        if text.is_empty() || ov.end_sec <= ov.start_sec {
+            continue;
+        }
+        let escaped = escape_drawtext(text);
+        let t0 = (ov.start_sec.max(0.0)) / s;
+        let t1 = (ov.end_sec.max(ov.start_sec + 0.1)) / s;
+        let font_size = ov.font_size.clamp(14.0, 140.0).round() as u32;
+        let fg = sanitize_hex_color(&ov.color, "0xFFFFFF");
+        let bg = sanitize_hex_color(&ov.bg_color, "0x000000");
+        let x_ratio = (ov.x_pct.clamp(0.0, 100.0)) / 100.0;
+        let y_ratio = (ov.y_pct.clamp(0.0, 100.0)) / 100.0;
+        let font_file = if ov.bold { font_bold } else { font_regular };
+        let font_opt = if !font_file.is_empty() {
+            format!("fontfile='{font_file}':")
+        } else {
+            String::new()
+        };
+        let box_opt = if ov.bg_opacity > 0.02 {
+            let alpha = ov.bg_opacity.clamp(0.0, 1.0);
+            format!(":box=1:boxcolor={bg}@{alpha:.2}:boxborderw=14")
+        } else {
+            String::new()
+        };
+        result.push(format!(
+            "drawtext={font_opt}text='{escaped}':fontsize={font_size}:fontcolor={fg}:shadowcolor=0x000000@0.6:shadowx=2:shadowy=2{box_opt}:x=(w-text_w)*{x_ratio:.3}:y=(h-text_h)*{y_ratio:.3}:enable='between(t,{t0:.3},{t1:.3})'"
+        ));
+    }
+    result
+}
+
+/// Computes effective output duration (seconds) after segment trimming, transition overlaps, and speed.
+pub fn compute_effective_duration(segments: &[ExportSegment], speed: f64) -> f64 {
+    if segments.is_empty() {
+        return 0.1;
+    }
+    let mut total = (segments[0].end_sec - segments[0].start_sec).max(0.1);
+    for i in 0..segments.len().saturating_sub(1) {
+        let cur_dur = (segments[i].end_sec - segments[i].start_sec).max(0.1);
+        let next_dur = (segments[i + 1].end_sec - segments[i + 1].start_sec).max(0.1);
+        let trans = sanitize_transition(&segments[i].transition_out);
+        let overlap = if trans != "none" {
+            segments[i]
+                .transition_duration_sec
+                .clamp(0.1, (cur_dur.min(next_dur) * 0.45).max(0.1))
+        } else {
+            0.0
+        };
+        total = (total + next_dur - overlap).max(0.1);
+    }
+    (total / speed.clamp(0.25, 4.0)).max(0.1)
+}
+
+fn resolve_track_gains(
+    audio_tracks: usize,
+    audio_track_roles: &[String],
+    params: &TrimExportParams,
+) -> Vec<f64> {
+    let game_gain = gain_factor(params.game_volume_pct, params.game_muted);
+    let chat_gain = gain_factor(params.chat_volume_pct, params.chat_muted);
+    let mic_gain = gain_factor(params.mic_volume_pct, params.mic_muted);
+    let count = audio_tracks;
+    if count == 0 {
+        return Vec::new();
+    }
+    if !audio_track_roles.is_empty() {
+        return (0..count)
+            .map(|idx| {
+                let role = audio_track_roles
+                    .get(idx)
+                    .map(String::as_str)
+                    .unwrap_or("game");
+                let muted = params.track_mutes.get(role).copied();
+                let vol = params.track_volumes.get(role).copied();
+                if let (Some(m), Some(v)) = (muted, vol) {
+                    return gain_factor(v, m);
+                }
+                if muted == Some(true) {
+                    return 0.0;
+                }
+                if let Some(v) = vol {
+                    return gain_factor(v, false);
+                }
+                match role {
+                    "game" => game_gain,
+                    "chat" => chat_gain,
+                    "mic" => mic_gain,
+                    _ => 1.0,
+                }
+            })
+            .collect();
+    }
+    if count >= 3 {
+        let mut g = vec![game_gain, chat_gain, mic_gain];
+        g.resize(count, 1.0);
+        g
+    } else if count == 2 {
+        let second = if params.mic_muted || params.mic_volume_pct != 100 {
+            mic_gain
+        } else {
+            chat_gain
+        };
+        vec![game_gain, second]
+    } else {
+        vec![game_gain]
+    }
+}
+
+/// Builds a unified CapCut-style FFmpeg `-filter_complex` graph supporting multi-segment cuts,
+/// `xfade`/`acrossfade` transitions, multi-track audio mixing, speed, color grading, aspect/zoom/flip,
+/// text overlays, and intro/outro fades.
+pub fn build_studio_filter_complex(
+    segments: &[ExportSegment],
+    audio_tracks: usize,
+    params: &TrimExportParams,
+    downscale_720: bool,
+) -> (String, bool) {
+    let mut parts = Vec::new();
+    let has_audio = audio_tracks > 0;
+    let gains = resolve_track_gains(audio_tracks, &params.audio_track_roles, params);
+
+    for (i, seg) in segments.iter().enumerate() {
+        let s = seg.start_sec.max(0.0);
+        let e = seg.end_sec.max(s + 0.1);
+        parts.push(format!(
+            "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[sv{i}]"
+        ));
+        if has_audio {
+            if audio_tracks == 1 {
+                parts.push(format!(
+                    "[0:a:0]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS,volume={:.2}[sa{i}]",
+                    gains[0]
+                ));
+            } else {
+                let mut mix_inputs = String::new();
+                for (t_idx, gain) in gains.iter().enumerate() {
+                    parts.push(format!(
+                        "[0:a:{t_idx}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS,volume={gain:.2}[sa{i}_{t_idx}]"
+                    ));
+                    mix_inputs.push_str(&format!("[sa{i}_{t_idx}]"));
+                }
+                parts.push(format!(
+                    "{mix_inputs}amix=inputs={audio_tracks}:duration=first:dropout_transition=0[sa{i}]"
+                ));
+            }
+        }
+    }
+
+    let mut cur_v = "sv0".to_string();
+    let mut cur_a = "sa0".to_string();
+    let mut cur_dur = (segments[0].end_sec - segments[0].start_sec).max(0.1);
+
+    for i in 0..segments.len().saturating_sub(1) {
+        let next_idx = i + 1;
+        let next_dur = (segments[next_idx].end_sec - segments[next_idx].start_sec).max(0.1);
+        let trans = sanitize_transition(&segments[i].transition_out);
+        let out_v = format!("xv{next_idx}");
+        let out_a = format!("xa{next_idx}");
+
+        if trans != "none" {
+            let max_overlap = (cur_dur.min(next_dur) * 0.45).max(0.1);
+            let dur = segments[i]
+                .transition_duration_sec
+                .clamp(0.1, max_overlap);
+            let offset = (cur_dur - dur).max(0.0);
+            parts.push(format!(
+                "[{cur_v}][sv{next_idx}]xfade=transition={trans}:duration={dur:.3}:offset={offset:.3}[{out_v}]"
+            ));
+            if has_audio {
+                parts.push(format!(
+                    "[{cur_a}][sa{next_idx}]acrossfade=d={dur:.3}[{out_a}]"
+                ));
+            }
+            cur_dur = (cur_dur + next_dur - dur).max(0.1);
+        } else if has_audio {
+            parts.push(format!(
+                "[{cur_v}][{cur_a}][sv{next_idx}][sa{next_idx}]concat=n=2:v=1:a=1[{out_v}][{out_a}]"
+            ));
+            cur_dur = (cur_dur + next_dur).max(0.1);
+        } else {
+            parts.push(format!(
+                "[{cur_v}][sv{next_idx}]concat=n=2:v=1:a=0[{out_v}]"
+            ));
+            cur_dur = (cur_dur + next_dur).max(0.1);
+        }
+        cur_v = out_v;
+        cur_a = out_a;
+    }
+
+    let speed = params.speed.clamp(0.25, 4.0);
+    let mut v_post: Vec<String> = Vec::new();
+    if (speed - 1.0).abs() >= 0.01 {
+        v_post.push(format!("setpts=PTS/{speed:.4}"));
+    }
+    if let Some(transform) = build_aspect_transform_filter(
+        &params.aspect_ratio,
+        params.zoom_pct,
+        params.flip_h,
+        downscale_720,
+    ) {
+        v_post.push(transform);
+    }
+    if let Some(color) = build_color_filter(
+        &params.filter_preset,
+        params.brightness,
+        params.contrast,
+        params.saturation,
+    ) {
+        v_post.push(color);
+    }
+    for dt in build_drawtext_filters(&params.text_overlays, speed) {
+        v_post.push(dt);
+    }
+
+    let out_dur = (cur_dur / speed).max(0.1);
+    let fade_in = params.fade_in_sec.clamp(0.0, (out_dur * 0.45).max(0.0));
+    let fade_out = params.fade_out_sec.clamp(0.0, (out_dur * 0.45).max(0.0));
+    if fade_in > 0.04 {
+        v_post.push(format!("fade=t=in:st=0:d={fade_in:.3}"));
+    }
+    if fade_out > 0.04 {
+        let st = (out_dur - fade_out).max(0.0);
+        v_post.push(format!("fade=t=out:st={st:.3}:d={fade_out:.3}"));
+    }
+    v_post.push("format=yuv420p".to_string());
+    parts.push(format!("[{cur_v}]{}[vout]", v_post.join(",")));
+
+    if has_audio {
+        let mut a_post: Vec<String> = Vec::new();
+        if let Some(atempo) = build_atempo_chain(speed) {
+            a_post.push(atempo);
+        }
+        if fade_in > 0.04 {
+            a_post.push(format!("afade=t=in:st=0:d={fade_in:.3}"));
+        }
+        if fade_out > 0.04 {
+            let st = (out_dur - fade_out).max(0.0);
+            a_post.push(format!("afade=t=out:st={st:.3}:d={fade_out:.3}"));
+        }
+        if a_post.is_empty() {
+            parts.push(format!("[{cur_a}]anull[aout]"));
+        } else {
+            parts.push(format!("[{cur_a}]{}[aout]", a_post.join(",")));
+        }
+    }
+
+    (parts.join(";"), has_audio)
+}
+
+/// Maps an export preset ID to a concise, filename-safe quality label.
+pub fn export_preset_quality_label(preset: &str) -> &'static str {
+    match preset {
+        "lossless" => "Lossless",
+        "high_quality" | "high" => "Hohe Qualitaet",
+        "discord_10mb" => "Discord 10MB",
+        "discord_25mb" => "Discord 25MB",
+        _ => "Export",
+    }
+}
+
+/// Formats a Windows-safe clip filename:
+/// - raw: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS.mp4`
+/// - exported: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<Quality>).mp4`
+pub fn format_numbered_clip_filename(
+    clip_num: u32,
+    timestamp: &str,
+    quality_label: Option<&str>,
+) -> String {
+    match quality_label {
+        Some(q) if !q.trim().is_empty() => format!("Clip Nr {clip_num} - {timestamp} ({q}).mp4"),
+        _ => format!("Clip Nr {clip_num} - {timestamp}.mp4"),
+    }
+}
+
+/// Formats a Windows-safe exported clip filename: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS.mp4`.
+pub fn format_export_filename(clip_num: u32, timestamp: &str) -> String {
+    format_numbered_clip_filename(clip_num, timestamp, None)
+}
+
+/// Returns the local timestamp formatted for filenames (`YYYY-MM-DD HH-MM-SS`).
+pub(crate) fn local_timestamp_for_filename() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st = unsafe { GetLocalTime() };
+        format!(
+            "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let secs = current_epoch_secs() as i64;
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        let hour = rem / 3_600;
+        let minute = (rem % 3_600) / 60;
+        let second = rem % 60;
+        // Howard Hinnant civil_from_days
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        format!("{year:04}-{m:02}-{d:02} {hour:02}-{minute:02}-{second:02}")
+    }
+}
+
+/// Computes the next sequential clip path in `dir`:
+/// - `quality_label = None`: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS.mp4`
+/// - `quality_label = Some(q)`: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<q>).mp4`
+pub(crate) fn next_numbered_clip_path(dir: &Path, quality_label: Option<&str>) -> PathBuf {
+    let mut max_num = 0u32;
+    let mut mp4_count = 0u32;
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+            {
+                continue;
+            }
+            mp4_count += 1;
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if let Some(rest) = stem.strip_prefix("Clip Nr ") {
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(n) = digits.parse::<u32>() {
+                        max_num = max_num.max(n);
+                    }
+                }
+            }
+        }
+    }
+
+    let timestamp = local_timestamp_for_filename();
+    let mut num = max_num.max(mp4_count) + 1;
+    let mut output_path = dir.join(format_numbered_clip_filename(num, &timestamp, quality_label));
+    while output_path.exists() {
+        num += 1;
+        output_path = dir.join(format_numbered_clip_filename(num, &timestamp, quality_label));
+    }
+    output_path
+}
+
+/// Computes the next sequential export path in `exports_dir` with quality label:
+/// `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<Quality>).mp4`.
+pub(crate) fn next_export_clip_path(exports_dir: &Path, preset: &str) -> PathBuf {
+    next_numbered_clip_path(exports_dir, Some(export_preset_quality_label(preset)))
+}
+
+/// Trims and exports a clip using lossless stream copy (when no studio edits are active)
+/// or full CapCut-style studio transcoding with multi-segment cuts, transitions, text overlays,
+/// color grading, speed, aspect ratio, zoom, flip, and fades.
 pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String> {
     if !params.input_path.is_file() {
         return Err(format!(
@@ -1161,7 +1837,23 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         ));
     }
 
-    if params.end_sec <= params.start_sec {
+    let segments: Vec<ExportSegment> = if !params.segments.is_empty() {
+        params
+            .segments
+            .iter()
+            .filter(|s| s.end_sec > s.start_sec + 0.05)
+            .cloned()
+            .collect()
+    } else {
+        vec![ExportSegment {
+            start_sec: params.start_sec.max(0.0),
+            end_sec: params.end_sec,
+            transition_out: "none".to_string(),
+            transition_duration_sec: 0.0,
+        }]
+    };
+
+    if segments.is_empty() || segments.iter().any(|s| s.end_sec <= s.start_sec) {
         return Err("End time must be greater than start time".to_string());
     }
 
@@ -1173,42 +1865,35 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
     fs::create_dir_all(&exports_dir)
         .map_err(|e| format!("Failed to create exports directory: {e}"))?;
 
-    let stem = params
-        .input_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
-
     let preset_slug = match params.preset.as_str() {
         "discord_10mb" => "discord10mb",
         "discord_25mb" => "discord25mb",
+        "high_quality" => "hq",
         _ => "lossless",
     };
 
-    let ratio_suffix = if params.aspect_ratio == "9:16" {
-        "_9x16"
-    } else {
-        ""
-    };
+    let output_path = next_export_clip_path(&exports_dir, &params.preset);
 
-    let epoch = current_epoch_secs();
-    let mut output_path =
-        exports_dir.join(format!("{stem}_{preset_slug}{ratio_suffix}_{epoch}.mp4"));
-    let mut suffix = 1u32;
-    while output_path.exists() {
-        output_path = exports_dir.join(format!(
-            "{stem}_{preset_slug}{ratio_suffix}_{epoch}_{suffix}.mp4"
-        ));
-        suffix += 1;
-    }
-
-    let start_str = format!("{:.3}", params.start_sec.max(0.0));
-    let clip_duration = (params.end_sec - params.start_sec).max(0.1);
-    let duration_str = format!("{clip_duration:.3}");
+    let start_str = format!("{:.3}", segments[0].start_sec.max(0.0));
+    let clip_duration = compute_effective_duration(&segments, params.speed);
+    let raw_single_duration = (segments[0].end_sec - segments[0].start_sec).max(0.1);
+    let duration_str = format!("{raw_single_duration:.3}");
 
     let probe = probe_video(&params.input_path).ok();
     let audio_tracks = probe.as_ref().map(|p| p.audio_tracks).unwrap_or(1);
-    let needs_vertical_crop = params.aspect_ratio.trim() == "9:16";
+    let has_studio_edits = segments.len() > 1
+        || !params.text_overlays.iter().all(|t| t.text.trim().is_empty())
+        || (!params.filter_preset.trim().is_empty() && params.filter_preset.trim() != "none")
+        || params.brightness.abs() > 0.005
+        || (params.contrast - 1.0).abs() > 0.005
+        || (params.saturation - 1.0).abs() > 0.005
+        || (params.speed - 1.0).abs() >= 0.01
+        || params.fade_in_sec > 0.04
+        || params.fade_out_sec > 0.04
+        || params.zoom_pct > 100.5
+        || params.flip_h
+        || params.aspect_ratio.trim() != "original" && !params.aspect_ratio.trim().is_empty();
+
     let audio_needs_processing = params.game_volume_pct != 100
         || params.game_muted
         || params.chat_volume_pct != 100
@@ -1219,7 +1904,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         || !params.track_mutes.is_empty()
         || audio_tracks >= 2;
 
-    if preset_slug == "lossless" && !needs_vertical_crop {
+    if preset_slug == "lossless" && !has_studio_edits {
         let mut cmd = new_command("ffmpeg");
         cmd.args([
             "-v",
@@ -1287,55 +1972,26 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         };
 
         let downscale_720 = target_bitrate_kbps.is_some_and(|kbps| kbps < 2500);
-        let video_filter = build_video_filter(&params.aspect_ratio, downscale_720);
         let audio_kbps: u32 = if target_bitrate_kbps.is_some() {
             128
         } else {
             192
         };
 
+        let (studio_graph, has_mapped_audio) =
+            build_studio_filter_complex(&segments, audio_tracks, params, downscale_720);
+
         let available_encoders = detect_hardware_encoders();
         let preferred_codec = map_encoder_label_to_codec(&params.encoder, &available_encoders);
 
         let run_transcode = |codec: &str| -> Result<(), String> {
             let mut cmd = new_command("ffmpeg");
-            cmd.args([
-                "-v",
-                "error",
-                "-y",
-                "-ss",
-                &start_str,
-                "-t",
-                &duration_str,
-                "-i",
-            ])
-            .arg(&params.input_path);
+            cmd.args(["-v", "error", "-y", "-i"])
+                .arg(&params.input_path)
+                .args(["-filter_complex", &studio_graph, "-map", "[vout]"]);
 
-            let mut used_complex_audio = false;
-            if audio_tracks > 0 {
-                if let Some((audio_args, is_complex)) = build_audio_filter_with_tracks(
-                    audio_tracks,
-                    &params.audio_track_roles,
-                    params.game_volume_pct,
-                    params.game_muted,
-                    params.chat_volume_pct,
-                    params.chat_muted,
-                    params.mic_volume_pct,
-                    params.mic_muted,
-                    &params.track_volumes,
-                    &params.track_mutes,
-                ) {
-                    cmd.args(audio_args);
-                    used_complex_audio = is_complex;
-                }
-            }
-
-            if used_complex_audio {
-                cmd.args(["-map", "0:v:0", "-map", "[aout]"]);
-            }
-
-            if let Some(vf) = &video_filter {
-                cmd.args(["-vf", vf]);
+            if has_mapped_audio {
+                cmd.args(["-map", "[aout]"]);
             }
 
             cmd.args(["-c:v", codec]);
@@ -1361,7 +2017,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
                 cmd.args(["-b:v", "18M", "-pix_fmt", "yuv420p"]);
             }
 
-            if audio_tracks > 0 {
+            if has_mapped_audio {
                 let audio_br = format!("{audio_kbps}k");
                 cmd.args(["-c:a", "aac", "-b:a", &audio_br, "-ac", "2"]);
             } else {
@@ -1527,5 +2183,173 @@ mod tests {
         assert_ne!(p1, p2);
         assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("m4a"));
         assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("m4a"));
+    }
+
+    #[test]
+    fn escapes_drawtext_and_builds_atempo_chain() {
+        assert_eq!(escape_drawtext("100%: Bob's\\Win\nGG"), "100\\%\\: Bob\\'s\\\\Win\\nGG");
+        assert_eq!(build_atempo_chain(1.0), None);
+        assert_eq!(build_atempo_chain(0.25), Some("atempo=0.500,atempo=0.500".to_string()));
+        assert_eq!(build_atempo_chain(4.0), Some("atempo=2.000,atempo=2.000".to_string()));
+        assert_eq!(build_atempo_chain(1.5), Some("atempo=1.500".to_string()));
+    }
+
+    #[test]
+    fn builds_studio_filter_graph_with_xfade_and_text() {
+        let segments = vec![
+            ExportSegment {
+                start_sec: 0.0,
+                end_sec: 5.0,
+                transition_out: "fadeblack".to_string(),
+                transition_duration_sec: 0.6,
+            },
+            ExportSegment {
+                start_sec: 7.0,
+                end_sec: 12.0,
+                transition_out: "none".to_string(),
+                transition_duration_sec: 0.0,
+            },
+        ];
+        let params = TrimExportParams {
+            input_path: PathBuf::from("test.mp4"),
+            output_dir: PathBuf::from("."),
+            start_sec: 0.0,
+            end_sec: 12.0,
+            preset: "high_quality".to_string(),
+            aspect_ratio: "9:16".to_string(),
+            game_volume_pct: 100,
+            game_muted: false,
+            chat_volume_pct: 100,
+            chat_muted: false,
+            mic_volume_pct: 100,
+            mic_muted: false,
+            audio_track_roles: vec!["game".to_string(), "chat".to_string()],
+            track_volumes: HashMap::new(),
+            track_mutes: HashMap::new(),
+            encoder: "Software (x264)".to_string(),
+            segments: segments.clone(),
+            text_overlays: vec![ExportTextOverlay {
+                text: "ACE!".to_string(),
+                start_sec: 1.0,
+                end_sec: 3.0,
+                x_pct: 50.0,
+                y_pct: 20.0,
+                font_size: 64.0,
+                color: "#FFFFFF".to_string(),
+                bg_color: "#000000".to_string(),
+                bg_opacity: 0.5,
+                bold: true,
+            }],
+            filter_preset: "cinematic".to_string(),
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            speed: 1.0,
+            fade_in_sec: 0.5,
+            fade_out_sec: 0.5,
+            zoom_pct: 120.0,
+            flip_h: true,
+        };
+        let (graph, has_audio) = build_studio_filter_complex(&segments, 2, &params, false);
+        assert!(has_audio);
+        assert!(graph.contains("xfade=transition=fadeblack:duration=0.600:offset=4.400"));
+        assert!(graph.contains("acrossfade=d=0.600"));
+        assert!(graph.contains("drawtext="));
+        assert!(graph.contains("text='ACE!'"));
+        assert!(graph.contains("hflip"));
+        assert!(graph.contains("fade=t=in:st=0:d=0.500"));
+    }
+
+    #[test]
+    fn parses_hdr_tonemap_filter_capabilities() {
+        let with_placebo = " ... libplacebo V->V Apply libplacebo\n .S zscale V->V Resize\n .S tonemap V->V Tonemap\n";
+        assert_eq!(parse_hdr_tonemap_filter(with_placebo), HdrTonemapFilter::LibPlacebo);
+
+        let with_zscale = " .S zscale V->V Resize\n .S tonemap V->V Tonemap\n";
+        assert_eq!(parse_hdr_tonemap_filter(with_zscale), HdrTonemapFilter::ZscaleTonemap);
+
+        let only_zscale = " .S zscale V->V Resize\n";
+        assert_eq!(parse_hdr_tonemap_filter(only_zscale), HdrTonemapFilter::None);
+
+        let only_tonemap = " .S tonemap V->V Tonemap\n";
+        assert_eq!(parse_hdr_tonemap_filter(only_tonemap), HdrTonemapFilter::None);
+    }
+
+    #[test]
+    fn builds_sdr_and_hdr_ddagrab_filters() {
+        let sdr = build_ddagrab_capture_filter(0, 60, true, None, false, HdrTonemapFilter::ZscaleTonemap);
+        assert_eq!(
+            sdr,
+            "ddagrab=output_idx=0:framerate=60:draw_mouse=1,hwdownload,format=bgra,scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuv420p[vout]"
+        );
+
+        let hdr_none = build_ddagrab_capture_filter(0, 60, true, None, true, HdrTonemapFilter::None);
+        assert_eq!(hdr_none, sdr);
+
+        let hdr_zscale = build_ddagrab_capture_filter(1, 60, false, Some(1080), true, HdrTonemapFilter::ZscaleTonemap);
+        assert!(hdr_zscale.contains("output_fmt=16bit:allow_fallback=1"));
+        assert!(hdr_zscale.contains("format=rgbaf16le"));
+        assert!(hdr_zscale.contains("zscale=p=bt709:m=gbr:t=linear:r=full:npl=100"));
+        assert!(hdr_zscale.contains("tonemap=tonemap=hable:desat=0"));
+        assert!(hdr_zscale.ends_with("scale=-2:1080:out_color_matrix=bt709:out_range=tv,format=yuv420p[vout]"));
+
+        let hdr_placebo = build_ddagrab_capture_filter(0, 60, true, None, true, HdrTonemapFilter::LibPlacebo);
+        assert!(hdr_placebo.contains("output_fmt=16bit:allow_fallback=1"));
+        assert!(hdr_placebo.contains("libplacebo=tonemapping=hable:colorspace=bt709"));
+
+        let shot_sdr = build_ddagrab_screenshot_filter(0, true, false, HdrTonemapFilter::ZscaleTonemap);
+        assert_eq!(
+            shot_sdr,
+            "ddagrab=output_idx=0:framerate=30:draw_mouse=1,hwdownload,format=bgra,scale=3840:2160:flags=lanczos"
+        );
+        let shot_hdr = build_ddagrab_screenshot_filter(0, false, true, HdrTonemapFilter::ZscaleTonemap);
+        assert!(shot_hdr.contains("output_fmt=16bit:allow_fallback=1"));
+        assert!(shot_hdr.contains("format=rgbaf16le"));
+        assert!(shot_hdr.contains("tonemap=tonemap=hable:desat=0"));
+        assert!(shot_hdr.ends_with("scale=3840:2160:flags=lanczos,format=rgb24"));
+    }
+
+    #[test]
+    fn formats_and_increments_export_clip_filenames() {
+        assert_eq!(
+            format_export_filename(1, "2026-12-21 21-25-30"),
+            "Clip Nr 1 - 2026-12-21 21-25-30.mp4"
+        );
+        assert_eq!(
+            format_numbered_clip_filename(
+                2,
+                "2026-12-21 21-25-30",
+                Some(export_preset_quality_label("high_quality")),
+            ),
+            "Clip Nr 2 - 2026-12-21 21-25-30 (Hohe Qualitaet).mp4"
+        );
+        assert_eq!(
+            export_preset_quality_label("discord_10mb"),
+            "Discord 10MB"
+        );
+        assert_eq!(export_preset_quality_label("lossless"), "Lossless");
+
+        let dir = std::env::temp_dir().join(format!("clipmaid_export_name_{}", current_epoch_secs()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp export dir");
+
+        let p1 = next_export_clip_path(&dir, "high_quality");
+        let n1 = p1.file_name().unwrap().to_str().unwrap();
+        assert!(n1.starts_with("Clip Nr 1 - "));
+        assert!(n1.ends_with(" (Hohe Qualitaet).mp4"));
+        fs::write(&p1, b"test").expect("write clip 1");
+
+        let p2 = next_numbered_clip_path(&dir, None);
+        let n2 = p2.file_name().unwrap().to_str().unwrap();
+        assert!(n2.starts_with("Clip Nr 2 - "));
+        assert!(!n2.contains('('));
+
+        fs::write(dir.join("Clip Nr 5 - 2026-12-21 10-00-00.mp4"), b"test").expect("write clip 5");
+        let p6 = next_export_clip_path(&dir, "discord_25mb");
+        let n6 = p6.file_name().unwrap().to_str().unwrap();
+        assert!(n6.starts_with("Clip Nr 6 - "));
+        assert!(n6.ends_with(" (Discord 25MB).mp4"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

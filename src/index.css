@@ -179,6 +179,37 @@ html.overlay-mode #root {
   animation: overlay-progress 3.4s linear forwards;
 }
 
+/* ─── Studio Square-Cut Geometry & Thin Scrollbars ─────────────────────────────────────────── */
+.editor-studio {
+  --radius-card: 0px;
+  --radius-control: 2px;
+  --radius-badge: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-rule-2) transparent;
+}
+
+.editor-studio section.bg-paper-2 {
+  padding: 0;
+}
+
+.editor-studio ::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.editor-studio ::-webkit-scrollbar-track {
+  background: var(--color-editor-bg);
+}
+
+.editor-studio ::-webkit-scrollbar-thumb {
+  background: var(--color-rule-2);
+  border-radius: 0px;
+}
+
+.editor-studio ::-webkit-scrollbar-thumb:hover {
+  background: var(--color-editor-accent);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

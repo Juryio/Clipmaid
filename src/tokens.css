@@ -45,6 +45,24 @@
   --color-overlay-ink: oklch(95% 0.008 240);
   --color-clip-gaming: oklch(76% 0.08 228);
   --color-clip-desktop: oklch(71% 0.025 242);
+  --color-editor-bg: oklch(11.5% 0.016 268);
+  --color-editor-panel: oklch(16% 0.02 268);
+  --color-editor-panel-2: oklch(20% 0.022 268);
+  --color-editor-panel-3: oklch(24.5% 0.025 268);
+  --color-editor-accent: oklch(72% 0.145 292);
+  --color-editor-accent-blue: oklch(70% 0.13 248);
+  --color-editor-accent-magenta: oklch(72% 0.155 328);
+  --color-editor-clip-video: oklch(27% 0.065 252);
+  --color-editor-clip-video-border: oklch(62% 0.13 250);
+  --color-editor-clip-audio: oklch(26% 0.06 196);
+  --color-editor-clip-audio-border: oklch(68% 0.11 196);
+  --color-editor-clip-text: oklch(27% 0.075 302);
+  --color-editor-clip-text-border: oklch(68% 0.14 302);
+  --color-editor-clip-adjust: oklch(27% 0.075 330);
+  --color-editor-clip-adjust-border: oklch(70% 0.145 330);
+  --color-editor-clip-freeze: oklch(26% 0.06 270);
+  --color-editor-clip-freeze-border: oklch(66% 0.12 270);
+  --color-editor-playhead: oklch(88% 0.04 290);
   --font-display: "Mona Sans", ui-sans-serif, system-ui, sans-serif;
   --font-body: var(--font-display);
   --font-outlier: var(--font-display);
@@ -413,3 +431,52 @@
 }
 @media (max-width: 60rem) { :root { --gutter: 24px; --section-gap-s: 80px; --section-gap: 96px; --section-gap-l: 120px; } }
 @media (max-width: 40rem) { :root { --gutter: 16px; --section-gap-s: 56px; --section-gap: 72px; --section-gap-l: 96px; --gap-columns: 16px; } }
+
+/* ─── Studio Editor Scope ─────────────────────────────────────────────────────────────────── */
+.editor-studio {
+  color-scheme: dark;
+  --color-editor-bg: oklch(11.5% 0.016 268);
+  --color-editor-panel: oklch(16% 0.02 268);
+  --color-editor-panel-2: oklch(20% 0.022 268);
+  --color-editor-panel-3: oklch(24.5% 0.025 268);
+  --color-editor-accent: oklch(72% 0.145 292);
+  --color-editor-accent-blue: oklch(70% 0.13 248);
+  --color-editor-accent-magenta: oklch(72% 0.155 328);
+  --color-editor-clip-video: oklch(27% 0.065 252);
+  --color-editor-clip-video-border: oklch(62% 0.13 250);
+  --color-editor-clip-audio: oklch(26% 0.06 196);
+  --color-editor-clip-audio-border: oklch(68% 0.11 196);
+  --color-editor-clip-text: oklch(27% 0.075 302);
+  --color-editor-clip-text-border: oklch(68% 0.14 302);
+  --color-editor-clip-adjust: oklch(27% 0.075 330);
+  --color-editor-clip-adjust-border: oklch(70% 0.145 330);
+  --color-editor-clip-freeze: oklch(26% 0.06 270);
+  --color-editor-clip-freeze-border: oklch(66% 0.12 270);
+  --color-editor-playhead: oklch(88% 0.04 290);
+
+  --color-paper: var(--color-editor-bg);
+  --color-paper-2: var(--color-editor-panel);
+  --color-paper-3: var(--color-editor-panel-3);
+  --color-frame: oklch(9.5% 0.014 268);
+  --color-ink: oklch(93% 0.008 268);
+  --color-ink-2: oklch(82% 0.016 272);
+  --color-muted: oklch(67% 0.02 270);
+  --color-rule: oklch(26% 0.022 268);
+  --color-rule-2: oklch(34% 0.028 272);
+
+  --color-accent: var(--color-editor-accent);
+  --color-accent-2: var(--color-editor-accent-blue);
+  --color-accent-soft: oklch(25% 0.06 292);
+  --color-accent-ink: oklch(13% 0.018 280);
+  --color-focus: var(--color-editor-accent-blue);
+  --color-track-game: oklch(70% 0.12 248);
+  --color-track-game-bg: oklch(22% 0.045 248);
+  --color-track-chat: oklch(72% 0.11 196);
+  --color-track-chat-bg: oklch(22% 0.04 196);
+  --color-track-mic: oklch(72% 0.155 328);
+  --color-track-mic-bg: oklch(23% 0.05 328);
+  --color-warning: oklch(74% 0.14 328);
+  --color-warning-soft: oklch(24% 0.05 328);
+  --card-glow: none;
+  --shadow-card: 0 20px 40px -22px oklch(6% 0.02 268 / 0.7);
+}
