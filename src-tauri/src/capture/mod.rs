@@ -2,6 +2,7 @@
 //! fullscreen foreground application detection, native WASAPI loopback audio,
 //! DXGI Desktop Duplication (`ddagrab`) / GDI capture, and rolling MPEG-TS replay buffer.
 
+pub mod hdr_pipe;
 pub mod wasapi_loopback;
 
 use std::fs;
@@ -102,6 +103,7 @@ pub struct ScreenshotResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CaptureRegion {
     output_idx: usize,
+    device_name: String,
     x: i32,
     y: i32,
     width: u32,
@@ -111,6 +113,7 @@ struct CaptureRegion {
 
 pub struct ReplayBufferManager {
     child: Option<Child>,
+    hdr_video_pipe: Option<hdr_pipe::HdrVideoPipe>,
     audio_pipes: Vec<WasapiLoopbackPipe>,
     mic_muted: Arc<AtomicBool>,
     buffer_dir: Option<PathBuf>,
@@ -145,6 +148,7 @@ impl ReplayBufferManager {
     pub fn new() -> Self {
         Self {
             child: None,
+            hdr_video_pipe: None,
             audio_pipes: Vec::new(),
             mic_muted: Arc::new(AtomicBool::new(false)),
             buffer_dir: None,
@@ -343,14 +347,7 @@ impl ReplayBufferManager {
         fs::write(&manifest_path, manifest_content.as_bytes())
             .map_err(|e| format!("Concat-Manifest konnte nicht geschrieben werden: {e}"))?;
 
-        let ext = "mp4";
-
-        let mut out_path = clips_folder.join(format!("Clipmaid_{epoch}.{ext}"));
-        let mut idx = 1u32;
-        while out_path.exists() {
-            out_path = clips_folder.join(format!("Clipmaid_{epoch}_{idx}.{ext}"));
-            idx += 1;
-        }
+        let out_path = ffmpeg::next_numbered_clip_path(clips_folder, None);
 
         let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
         ffmpeg::configure_no_window(&mut cmd);
@@ -361,8 +358,16 @@ impl ReplayBufferManager {
                 "0:v?",
                 "-map",
                 "0:a?",
-                "-c",
+                "-c:v",
                 "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-af",
+                "aresample=48000:async=1:first_pts=0",
                 "-movflags",
                 "+faststart",
             ]);
@@ -412,9 +417,18 @@ impl ReplayBufferManager {
         // Fullscreen-only mode
         if let Some(app) = detect_foreground_fullscreen() {
             self.fullscreen_lost_since = None;
-            let output_idx = resolve_monitor_output_idx(app.monitor_x, app.monitor_y);
+            let monitors = list_monitors(None);
+            let output_idx = monitors
+                .iter()
+                .position(|m| m.x == app.monitor_x && m.y == app.monitor_y)
+                .unwrap_or(0);
+            let device_name = monitors
+                .get(output_idx)
+                .map(|m| m.id.clone())
+                .unwrap_or_default();
             let region = CaptureRegion {
                 output_idx,
+                device_name,
                 x: app.monitor_x,
                 y: app.monitor_y,
                 width: app.monitor_width,
@@ -486,16 +500,18 @@ impl ReplayBufferManager {
             .clamp(15, 600);
         let segment_wrap = (effective_buffer_secs / seg_secs).max(5) + 3;
 
-        let (child, audio_pipes, codec_used, audio_roles) = spawn_windows_replay_process(
-            &session_dir,
-            settings,
-            &region,
-            seg_secs,
-            segment_wrap,
-            Arc::clone(&self.mic_muted),
-        )?;
+        let (child, hdr_video_pipe, audio_pipes, codec_used, audio_roles) =
+            spawn_windows_replay_process(
+                &session_dir,
+                settings,
+                &region,
+                seg_secs,
+                segment_wrap,
+                Arc::clone(&self.mic_muted),
+            )?;
         let _ = fs::write(buffer_root.join("capture.pid"), child.id().to_string());
         self.child = Some(child);
+        self.hdr_video_pipe = hdr_video_pipe;
         self.audio_pipes = audio_pipes;
         self.buffer_dir = Some(session_dir);
         self.started_at_epoch_secs = Some(now_epoch_secs());
@@ -582,7 +598,8 @@ impl ReplayBufferManager {
             }
         }
 
-        // Dropping audio pipes stops WASAPI loopback threads and closes named pipes cleanly.
+        // Dropping HDR & audio pipes stops helper threads and closes named pipes cleanly.
+        self.hdr_video_pipe = None;
         self.audio_pipes.clear();
 
         if let Some(dir) = self.buffer_dir.take() {
@@ -597,6 +614,7 @@ impl ReplayBufferManager {
 /// Manages continuous manual screen + multi-track audio recording into a standalone MP4 file.
 pub struct ManualRecorder {
     child: Option<Child>,
+    hdr_video_pipe: Option<hdr_pipe::HdrVideoPipe>,
     audio_pipes: Vec<WasapiLoopbackPipe>,
     mic_muted: Arc<AtomicBool>,
     output_path: Option<PathBuf>,
@@ -621,6 +639,7 @@ impl ManualRecorder {
     pub fn new() -> Self {
         Self {
             child: None,
+            hdr_video_pipe: None,
             audio_pipes: Vec::new(),
             mic_muted: Arc::new(AtomicBool::new(false)),
             output_path: None,
@@ -649,6 +668,7 @@ impl ManualRecorder {
     }
 
     fn clear_state(&mut self) {
+        self.hdr_video_pipe = None;
         self.audio_pipes.clear();
         self.output_path = None;
         self.started_at_epoch_secs = None;
@@ -715,12 +735,7 @@ impl ManualRecorder {
                 .map_err(|e| format!("Clipping-Ordner konnte nicht erstellt werden: {e}"))?;
 
             let epoch = now_epoch_secs();
-            let mut out_path = clips_dir.join(format!("Clipmaid_Aufnahme_{epoch}.mp4"));
-            let mut idx = 1u32;
-            while out_path.exists() {
-                out_path = clips_dir.join(format!("Clipmaid_Aufnahme_{epoch}_{idx}.mp4"));
-                idx += 1;
-            }
+            let out_path = ffmpeg::next_numbered_clip_path(&clips_dir, None);
 
             let buffer_root = clips_dir.join(".clipmaid_buffer");
             let _ = fs::create_dir_all(&buffer_root);
@@ -731,7 +746,7 @@ impl ManualRecorder {
             let gop = fps * 2;
             let extra_args = ["-movflags", "+faststart"];
 
-            let (child, pipes, codec_used, roles) = spawn_windows_capture_ffmpeg(
+            let (child, hdr_pipe, pipes, codec_used, roles) = spawn_windows_capture_ffmpeg(
                 settings,
                 &region,
                 true,
@@ -743,6 +758,7 @@ impl ManualRecorder {
             )?;
 
             self.child = Some(child);
+            self.hdr_video_pipe = hdr_pipe;
             self.audio_pipes = pipes;
             self.output_path = Some(out_path);
             self.started_at_epoch_secs = Some(epoch);
@@ -780,6 +796,7 @@ impl ManualRecorder {
             let _ = child.wait();
         }
 
+        self.hdr_video_pipe = None;
         self.audio_pipes.clear();
 
         let path = out_path
@@ -787,15 +804,6 @@ impl ManualRecorder {
             .ok_or_else(|| "Die Aufnahmedatei konnte nicht gespeichert werden.".to_string())?;
         Ok((path, roles))
     }
-}
-
-#[cfg(target_os = "windows")]
-fn resolve_monitor_output_idx(x: i32, y: i32) -> usize {
-    let monitors = list_monitors(None);
-    monitors
-        .iter()
-        .position(|m| m.x == x && m.y == y)
-        .unwrap_or(0)
 }
 
 #[cfg(target_os = "windows")]
@@ -811,6 +819,7 @@ fn resolve_selected_monitor_region(selected_monitor_id: &str) -> CaptureRegion {
     if let Some((idx, m)) = chosen {
         CaptureRegion {
             output_idx: idx,
+            device_name: m.id.clone(),
             x: m.x,
             y: m.y,
             width: m.width,
@@ -820,6 +829,7 @@ fn resolve_selected_monitor_region(selected_monitor_id: &str) -> CaptureRegion {
     } else {
         CaptureRegion {
             output_idx: 0,
+            device_name: String::new(),
             x: 0,
             y: 0,
             width: 0,
@@ -827,6 +837,146 @@ fn resolve_selected_monitor_region(selected_monitor_id: &str) -> CaptureRegion {
             label: "Primärer Monitor".to_string(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorHdrInfo {
+    pub is_hdr: bool,
+    pub sdr_white_scale: f64,
+}
+
+/// Queries Windows HDR (Advanced Color) status and exact `SDRWhiteLevel` scale (`SDRWhiteLevel / 1000.0`).
+pub fn query_monitor_hdr_info(device_name: &str) -> MonitorHdrInfo {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Devices::Display::{
+            DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+            DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+        };
+
+        let target = device_name
+            .trim()
+            .trim_start_matches("\\\\.\\")
+            .to_ascii_lowercase();
+
+        unsafe {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            if GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                &mut mode_count,
+            )
+            .is_err()
+                || path_count == 0
+            {
+                return MonitorHdrInfo {
+                    is_hdr: false,
+                    sdr_white_scale: 1.0,
+                };
+            }
+
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            if QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+            .is_err()
+            {
+                return MonitorHdrInfo {
+                    is_hdr: false,
+                    sdr_white_scale: 1.0,
+                };
+            }
+            paths.truncate(path_count as usize);
+
+            for path in &paths {
+                let mut source_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                        adapterId: path.sourceInfo.adapterId,
+                        id: path.sourceInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if DisplayConfigGetDeviceInfo(&mut source_name.header) != 0 {
+                    continue;
+                }
+
+                let gdi_name = String::from_utf16_lossy(&source_name.viewGdiDeviceName)
+                    .trim_end_matches('\0')
+                    .trim_start_matches("\\\\.\\")
+                    .to_ascii_lowercase();
+
+                if !target.is_empty() && gdi_name != target {
+                    continue;
+                }
+
+                let mut color_info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                        size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                        adapterId: path.targetInfo.adapterId,
+                        id: path.targetInfo.id,
+                    },
+                    ..Default::default()
+                };
+                let is_hdr = DisplayConfigGetDeviceInfo(&mut color_info.header) == 0
+                    && (color_info.Anonymous.value & 0x2) != 0;
+
+                let mut sdr_info = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                        size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                        adapterId: path.targetInfo.adapterId,
+                        id: path.targetInfo.id,
+                    },
+                    ..Default::default()
+                };
+                let sdr_white_scale = if is_hdr
+                    && DisplayConfigGetDeviceInfo(&mut sdr_info.header) == 0
+                    && sdr_info.SDRWhiteLevel > 0
+                {
+                    (sdr_info.SDRWhiteLevel as f64 / 1000.0).clamp(0.5, 12.5)
+                } else {
+                    1.0
+                };
+
+                return MonitorHdrInfo {
+                    is_hdr,
+                    sdr_white_scale,
+                };
+            }
+        }
+        MonitorHdrInfo {
+            is_hdr: false,
+            sdr_white_scale: 1.0,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = device_name;
+        MonitorHdrInfo {
+            is_hdr: false,
+            sdr_white_scale: 1.0,
+        }
+    }
+}
+
+/// Detects whether Windows HDR (Advanced Color) is currently enabled on the given GDI display device.
+pub fn is_monitor_hdr_active(device_name: &str) -> bool {
+    query_monitor_hdr_info(device_name).is_hdr
 }
 
 #[cfg(target_os = "windows")]
@@ -848,7 +998,16 @@ fn spawn_windows_replay_process(
     segment_seconds: u32,
     segment_wrap: u32,
     mic_muted: Arc<AtomicBool>,
-) -> Result<(Child, Vec<WasapiLoopbackPipe>, String, Vec<String>), String> {
+) -> Result<
+    (
+        Child,
+        Option<hdr_pipe::HdrVideoPipe>,
+        Vec<WasapiLoopbackPipe>,
+        String,
+        Vec<String>,
+    ),
+    String,
+> {
     let gop = settings.fps.clamp(15, 120) * segment_seconds;
     let segment_pattern = buffer_dir.join("seg_%03d.ts");
     let log_path = buffer_dir.join("ffmpeg_capture.log");
@@ -889,7 +1048,16 @@ fn spawn_windows_capture_ffmpeg(
     extra_output_args: &[&str],
     output_target: &Path,
     mic_muted: Arc<AtomicBool>,
-) -> Result<(Child, Vec<WasapiLoopbackPipe>, String, Vec<String>), String> {
+) -> Result<
+    (
+        Child,
+        Option<hdr_pipe::HdrVideoPipe>,
+        Vec<WasapiLoopbackPipe>,
+        String,
+        Vec<String>,
+    ),
+    String,
+> {
     let available = ffmpeg::detect_hardware_encoders();
     let preferred_codec = ffmpeg::map_encoder_label_to_codec(&settings.encoder, &available);
     let target_codec = if !allow_av1 && preferred_codec.starts_with("av1_") {
@@ -1024,11 +1192,37 @@ fn spawn_windows_capture_ffmpeg(
         (pipes, roles)
     };
 
+    let hdr_info = query_monitor_hdr_info(&region.device_name);
+    let can_use_hdr_pipe =
+        hdr_info.is_hdr && region.width > 0 && region.height > 0 && ffmpeg::supports_ddagrab();
+
     let build_and_spawn = |codec: &str,
                            use_ddagrab: bool,
+                           use_hdr_pipe: bool,
                            include_audio: bool,
                            include_mic: bool|
-     -> Result<(Child, Vec<WasapiLoopbackPipe>, Vec<String>), String> {
+     -> Result<
+        (
+            Child,
+            Option<hdr_pipe::HdrVideoPipe>,
+            Vec<WasapiLoopbackPipe>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        let hdr_video = if use_hdr_pipe {
+            Some(hdr_pipe::HdrVideoPipe::start(
+                region.output_idx,
+                region.width,
+                region.height,
+                fps,
+                settings.capture_cursor,
+                hdr_info.sdr_white_scale,
+            )?)
+        } else {
+            None
+        };
+
         let (pipes, roles) = if include_audio {
             start_audio_pipes(include_mic)
         } else {
@@ -1048,13 +1242,38 @@ fn spawn_windows_capture_ffmpeg(
             "scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuv420p".to_string()
         };
 
-        if use_ddagrab {
-            // DXGI Desktop Duplication via ddagrab filter with explicit BT.709 color conversion
-            let filter = format!(
-                "ddagrab=output_idx={}:framerate={}:draw_mouse={},hwdownload,format=bgra,{}[vout]",
-                region.output_idx, fps, draw_mouse, scale_expr
+        let hdr_pipe_path = hdr_video.as_ref().map(|hp| hp.pipe_path.as_str());
+        let audio_specs: Vec<(&str, u32, u16, &str)> = pipes
+            .iter()
+            .map(|p| (p.ffmpeg_format, p.sample_rate, p.channels, p.pipe_path.as_str()))
+            .collect();
+        let pipe_input_args =
+            build_raw_pipe_input_args(hdr_pipe_path, region.width, region.height, fps, &audio_specs);
+
+        if hdr_video.is_some() {
+            let hdr_arg_count = 12usize;
+            cmd.args(&pipe_input_args[..hdr_arg_count]);
+            next_input_idx += 1;
+            for chunk in pipe_input_args[hdr_arg_count..].chunks(8) {
+                cmd.args(chunk);
+                audio_input_indices.push(next_input_idx);
+                next_input_idx += 1;
+            }
+        } else if use_ddagrab {
+            let filter = ffmpeg::build_ddagrab_capture_filter(
+                region.output_idx,
+                fps,
+                settings.capture_cursor,
+                target_height,
+                false,
+                ffmpeg::HdrTonemapFilter::None,
             );
             cmd.args(["-filter_complex", &filter]);
+            for chunk in pipe_input_args.chunks(8) {
+                cmd.args(chunk);
+                audio_input_indices.push(next_input_idx);
+                next_input_idx += 1;
+            }
         } else {
             cmd.args([
                 "-f",
@@ -1076,25 +1295,14 @@ fn spawn_windows_capture_ffmpeg(
             }
             cmd.args(["-i", "desktop"]);
             next_input_idx += 1;
+            for chunk in pipe_input_args.chunks(8) {
+                cmd.args(chunk);
+                audio_input_indices.push(next_input_idx);
+                next_input_idx += 1;
+            }
         }
 
-        // Native WASAPI Loopback, Per-App & Microphone PCM streams via Named Pipes
-        for pipe in &pipes {
-            cmd.args([
-                "-f",
-                pipe.ffmpeg_format,
-                "-ar",
-                &pipe.sample_rate.to_string(),
-                "-ac",
-                &pipe.channels.to_string(),
-                "-i",
-                &pipe.pipe_path,
-            ]);
-            audio_input_indices.push(next_input_idx);
-            next_input_idx += 1;
-        }
-
-        if use_ddagrab {
+        if use_ddagrab && hdr_video.is_none() {
             cmd.args(["-map", "[vout]"]);
         } else {
             cmd.args(["-map", "0:v", "-vf", &scale_expr]);
@@ -1113,6 +1321,10 @@ fn spawn_windows_capture_ffmpeg(
             &gop.to_string(),
             "-keyint_min",
             &gop.to_string(),
+            "-fps_mode",
+            "cfr",
+            "-r",
+            &fps.to_string(),
             "-colorspace",
             "bt709",
             "-color_primaries",
@@ -1156,40 +1368,51 @@ fn spawn_windows_capture_ffmpeg(
         let child = cmd
             .spawn()
             .map_err(|e| format!("Aufnahme-Prozess konnte nicht gestartet werden: {e}"))?;
-        Ok((child, pipes, roles))
+        Ok((child, hdr_video, pipes, roles))
     };
 
     let prefer_ddagrab = ffmpeg::supports_ddagrab();
     let want_mic = settings.record_microphone;
-    let mut attempts: Vec<(&str, bool, bool, bool)> = Vec::new();
-    // 1. Audio-enabled attempts first (ddagrab -> gdigrab -> libx264)
+    let mut attempts: Vec<(&str, bool, bool, bool, bool)> = Vec::new();
+    // 1. Audio-enabled attempts first (1:1 HDR LUT pipe if active -> SDR ddagrab -> gdigrab -> libx264)
     if prefer_ddagrab {
-        attempts.push((target_codec, true, true, want_mic));
+        if can_use_hdr_pipe {
+            attempts.push((target_codec, false, true, true, want_mic));
+            if want_mic {
+                attempts.push((target_codec, false, true, true, false));
+            }
+        }
+        attempts.push((target_codec, true, false, true, want_mic));
         if want_mic {
-            attempts.push((target_codec, true, true, false));
+            attempts.push((target_codec, true, false, true, false));
         }
     }
-    attempts.push((target_codec, false, true, want_mic));
+    attempts.push((target_codec, false, false, true, want_mic));
     if want_mic {
-        attempts.push((target_codec, false, true, false));
+        attempts.push((target_codec, false, false, true, false));
     }
     if target_codec != "libx264" {
         if prefer_ddagrab {
-            attempts.push(("libx264", true, true, want_mic));
+            if can_use_hdr_pipe {
+                attempts.push(("libx264", false, true, true, want_mic));
+            }
+            attempts.push(("libx264", true, false, true, want_mic));
         }
-        attempts.push(("libx264", false, true, want_mic));
+        attempts.push(("libx264", false, false, true, want_mic));
         if want_mic {
-            attempts.push(("libx264", false, true, false));
+            attempts.push(("libx264", false, false, true, false));
         }
     }
     // 2. Last-resort video-only fallbacks
-    attempts.push((target_codec, false, false, false));
+    attempts.push((target_codec, false, false, false, false));
     if target_codec != "libx264" {
-        attempts.push(("libx264", false, false, false));
+        attempts.push(("libx264", false, false, false, false));
     }
 
-    for (codec, use_dda, use_audio, use_mic) in attempts {
-        if let Ok((mut child, pipes, roles)) = build_and_spawn(codec, use_dda, use_audio, use_mic) {
+    for (codec, use_dda, use_hdr_p, use_audio, use_mic) in attempts {
+        if let Ok((mut child, hdr_video, pipes, roles)) =
+            build_and_spawn(codec, use_dda, use_hdr_p, use_audio, use_mic)
+        {
             let mut exited_early = false;
             for _ in 0..9 {
                 thread::sleep(Duration::from_millis(50));
@@ -1204,17 +1427,18 @@ fn spawn_windows_capture_ffmpeg(
                 } else {
                     codec.to_string()
                 };
-                return Ok((child, pipes, label, roles));
+                return Ok((child, hdr_video, pipes, label, roles));
             }
             if let Ok(err_log) = fs::read_to_string(log_path) {
                 let trimmed = err_log.trim();
                 if !trimmed.is_empty() {
                     eprintln!(
-                        "Clipmaid FFmpeg capture attempt ({codec}, ddagrab={use_dda}, audio={use_audio}, mic={use_mic}) exited: {trimmed}"
+                        "Clipmaid FFmpeg capture attempt ({codec}, ddagrab={use_dda}, hdr_pipe={use_hdr_p}, audio={use_audio}, mic={use_mic}) exited: {trimmed}"
                     );
                 }
             }
-            // Process exited immediately; drop pipes and try next fallback.
+            // Process exited immediately; drop HDR & audio pipes and try next fallback.
+            drop(hdr_video);
             drop(pipes);
         }
     }
@@ -1736,14 +1960,71 @@ pub fn capture_4k_screenshot(settings: &ClipmaidSettings) -> Result<ScreenshotRe
 
         let region = resolve_selected_monitor_region(&settings.selected_monitor_id);
         let draw_mouse = if settings.capture_cursor { "1" } else { "0" };
+        let hdr_info = query_monitor_hdr_info(&region.device_name);
 
         let mut captured = false;
-        if ffmpeg::supports_ddagrab() {
+        if hdr_info.is_hdr && region.width > 0 && region.height > 0 && ffmpeg::supports_ddagrab() {
+            match hdr_pipe::capture_hdr_screenshot_bgra(
+                region.output_idx,
+                region.width,
+                region.height,
+                settings.capture_cursor,
+                hdr_info.sdr_white_scale,
+            ) {
+                Ok(bgra) => {
+                    let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
+                    ffmpeg::configure_no_window(&mut cmd);
+                    if let Ok(mut child) = cmd
+                        .args([
+                            "-v",
+                            "error",
+                            "-y",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "bgra",
+                            "-video_size",
+                            &format!("{}x{}", region.width, region.height),
+                            "-i",
+                            "pipe:0",
+                            "-vf",
+                            "scale=3840:2160:flags=lanczos",
+                            "-frames:v",
+                            "1",
+                            "-compression_level",
+                            "3",
+                        ])
+                        .arg(&out_path)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(&bgra);
+                        }
+                        if child.wait().is_ok_and(|s| s.success()) && out_path.is_file() {
+                            captured = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Clipmaid HDR screenshot LUT capture failed for '{}': {err}; falling back to SDR ddagrab.",
+                        region.device_name
+                    );
+                }
+            }
+        }
+
+        if !captured && ffmpeg::supports_ddagrab() {
             let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
             ffmpeg::configure_no_window(&mut cmd);
-            let filter = format!(
-                "ddagrab=output_idx={}:framerate=30:draw_mouse={},hwdownload,format=bgra,scale=3840:2160:flags=lanczos",
-                region.output_idx, draw_mouse
+            let filter = ffmpeg::build_ddagrab_screenshot_filter(
+                region.output_idx,
+                settings.capture_cursor,
+                false,
+                ffmpeg::HdrTonemapFilter::None,
             );
             let status = cmd
                 .args(["-v", "error", "-y", "-filter_complex", &filter, "-frames:v", "1", "-compression_level", "3"])
@@ -1888,6 +2169,51 @@ fn windows_capture_supported() -> bool {
     windows::Graphics::Capture::GraphicsCaptureSession::IsSupported().unwrap_or(false)
 }
 
+/// Builds FFmpeg input arguments for optional rawvideo HDR pipe and WASAPI PCM pipes.
+/// Uses `-use_wallclock_as_timestamps 1` on the rawvideo HDR pipe so video stays locked to
+/// real-time audio even when capture FPS dips, while omitting it on PCM audio pipes (and
+/// omitting `-thread_queue_size`, which FFmpeg rejects on pipe inputs with EINVAL).
+pub(crate) fn build_raw_pipe_input_args(
+    hdr_pipe_path: Option<&str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    audio_specs: &[(&str, u32, u16, &str)],
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(
+        usize::from(hdr_pipe_path.is_some()) * 12 + audio_specs.len() * 8,
+    );
+    if let Some(path) = hdr_pipe_path {
+        args.extend([
+            "-use_wallclock_as_timestamps".to_string(),
+            "1".to_string(),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "bgra".to_string(),
+            "-video_size".to_string(),
+            format!("{width}x{height}"),
+            "-framerate".to_string(),
+            fps.to_string(),
+            "-i".to_string(),
+            path.to_string(),
+        ]);
+    }
+    for (fmt, sample_rate, channels, pipe_path) in audio_specs {
+        args.extend([
+            "-f".to_string(),
+            (*fmt).to_string(),
+            "-ar".to_string(),
+            sample_rate.to_string(),
+            "-ac".to_string(),
+            channels.to_string(),
+            "-i".to_string(),
+            (*pipe_path).to_string(),
+        ]);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1918,5 +2244,44 @@ mod tests {
         );
         assert_eq!(select_trailing_segments(&segments, 10).len(), 4);
         assert!(select_trailing_segments(&[], 3).is_empty());
+    }
+
+    #[test]
+    fn raw_pipe_input_args_keep_wallclock_on_hdr_only_and_preserve_stream_order() {
+        let audio = [
+            ("f32le", 48_000, 2, r"\\.\pipe\game"),
+            ("s16le", 48_000, 1, r"\\.\pipe\mic"),
+        ];
+        let args = build_raw_pipe_input_args(
+            Some(r"\\.\pipe\hdr"),
+            2560,
+            1440,
+            60,
+            &audio,
+        );
+        assert!(!args.iter().any(|a| a == "-thread_queue_size"));
+        assert_eq!(args.len(), 12 + 16);
+        assert_eq!(
+            &args[..6],
+            ["-use_wallclock_as_timestamps", "1", "-f", "rawvideo", "-pix_fmt", "bgra"]
+        );
+        assert_eq!(args[7], "2560x1440");
+        assert_eq!(args[9], "60");
+        assert_eq!(args[11], r"\\.\pipe\hdr");
+        assert_eq!(&args[12..20], ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", r"\\.\pipe\game"]);
+        assert_eq!(&args[20..28], ["-f", "s16le", "-ar", "48000", "-ac", "1", "-i", r"\\.\pipe\mic"]);
+        assert!(
+            !args[12..].iter().any(|a| a == "-use_wallclock_as_timestamps"),
+            "PCM audio pipes must keep sample-counted timestamps"
+        );
+    }
+
+    #[test]
+    fn raw_pipe_input_args_without_hdr_only_emits_audio_inputs() {
+        let audio = [("f32le", 48_000, 2, r"\\.\pipe\game")];
+        let args = build_raw_pipe_input_args(None, 1920, 1080, 60, &audio);
+        assert_eq!(args.len(), 8);
+        assert_eq!(&args[..2], ["-f", "f32le"]);
+        assert_eq!(args[7], r"\\.\pipe\game");
     }
 }

@@ -1,55 +1,142 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Scissors, Upload } from "lucide-react";
 import {
-  ArrowLeft,
-  Camera,
-  ChevronLeft,
-  ChevronRight,
-  Film,
-  FolderOpen,
-  Keyboard,
-  Maximize2,
-  PanelRightClose,
-  PanelRightOpen,
-  Pause,
-  Play,
-  Repeat,
-  RotateCcw,
-  Scissors,
-  SkipBack,
-  SkipForward,
-  Star,
-  Upload,
-  Volume2,
-  VolumeX,
-} from "lucide-react";
+  addAdjustmentClip,
+  addClipFromAsset,
+  addMarker,
+  addMediaAsset,
+  addTextClip,
+  addTrack,
+  deleteClips,
+  deleteMarker,
+  duplicateClips,
+  extractAudio,
+  groupClips,
+  insertFreezeFrame,
+  pasteClips,
+  rippleTrimLeft,
+  rippleTrimRight,
+  setAssetReversedProxy,
+  setTransition,
+  splitAllAtTime,
+  splitClip,
+  toggleReverse,
+  ungroupClips,
+  updateCanvasSettings,
+  updateClipProperties,
+  updateTrackState,
+} from "../editor/commands";
+import {
+  buildTimelineExportPayload,
+  renderTextClipToPngBytes,
+  type StudioExportPreset,
+} from "../editor/exportBuilder";
+import {
+  beginTransaction,
+  cancelTransaction,
+  commitTransaction,
+  createHistoryState,
+  pushHistory,
+  redoHistory,
+  undoHistory,
+} from "../editor/history";
+import {
+  computeMinZoomPps,
+  computeProjectDuration,
+  computeZoomScrollLeft,
+  snapToFrame,
+} from "../editor/math";
+import { sharedMediaCache } from "../editor/mediaCache";
+import { PlaybackEngine } from "../editor/playbackEngine";
+import {
+  clipItemToInitialProject,
+  importedMediaToAsset,
+  libraryClipToAsset,
+  projectToMetadataPatch,
+} from "../editor/projectAdapter";
+import { resolveShortcutAction } from "../editor/shortcuts";
+import {
+  type Clip,
+  type ClipTransform,
+  createDefaultViewportState,
+  type HistoryState,
+  type KeyframeMap,
+  type MediaAsset,
+  type ProjectState,
+  type Seconds,
+  type StudioAspectRatio,
+  type StudioFilterPresetId,
+  type StudioTransitionType,
+  type TextStyle,
+  type TimelineViewportState,
+  type TrackKind,
+} from "../editor/types";
 import {
   fetchClipAudioPreviewTracks,
-  fetchClipFilmstrip,
-  fetchClipTrackWaveforms,
+  generateReversedProxy,
+  loadEditorProject,
+  onExportProgress,
+  probeMediaAsset,
+  saveEditorProject,
+  toAssetUrl,
+  writeTempOverlayPng,
 } from "../services/tauriBridge";
-import { formatTimecode } from "../utils/format";
 import type {
   AspectRatioMode,
   ClipItem,
   ExportResult,
+  TimelineExportPayload,
   TrimExportRequest,
   UpdateClipMetadataRequest,
 } from "../types/clipmaid";
-import { EditorInspector } from "./EditorInspector";
 import {
-  type AudioTrackRole,
-  EditorTimeline,
-  type TimelineAudioTrack,
-} from "./EditorTimeline";
+  AssetToolPanel,
+  type ClipmaidAssetDragPayload,
+} from "./editor/AssetToolPanel";
+import { DetailsInspector } from "./editor/DetailsInspector";
+import { EditorWorkspace } from "./editor/EditorWorkspace";
+import { PlayerMonitor } from "./editor/PlayerMonitor";
+import {
+  type TimelineDropContext,
+  TimelinePanel,
+} from "./editor/TimelinePanel";
+import type { TimelineToolbarProps } from "./editor/TimelineToolbar";
 
-interface EditorViewProps {
+export interface StudioExportParams {
+  startSec: number;
+  endSec: number;
+  aspectRatio: AspectRatioMode;
+  gameVolumePct: number;
+  gameMuted: boolean;
+  chatVolumePct: number;
+  chatMuted: boolean;
+  micVolumePct: number;
+  micMuted: boolean;
+  trackVolumes?: Record<string, number>;
+  trackMutes?: Record<string, boolean>;
+  segments?: TrimExportRequest["segments"];
+  textOverlays?: TrimExportRequest["text_overlays"];
+  filterPreset?: TrimExportRequest["filter_preset"];
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  speed?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  zoomPct?: number;
+  flipH?: boolean;
+}
+
+export interface EditorViewProps {
   clip: ClipItem | null;
+  libraryClips?: ClipItem[];
   hasPrev: boolean;
   hasNext: boolean;
   onPrevClip: () => void;
   onNextClip: () => void;
   onBack: () => void;
   onTriggerImport: () => void;
+  onImportDesktopFiles?: () => Promise<ClipItem[]>;
   onSaveClipDetails: (
     clipId: string,
     patch: Omit<UpdateClipMetadataRequest, "file_path">,
@@ -59,1123 +146,1949 @@ interface EditorViewProps {
   onExport: (
     clip: ClipItem,
     preset: TrimExportRequest["preset"],
-    params: {
-      startSec: number;
-      endSec: number;
-      aspectRatio: AspectRatioMode;
-      gameVolumePct: number;
-      gameMuted: boolean;
-      chatVolumePct: number;
-      chatMuted: boolean;
-      micVolumePct: number;
-      micMuted: boolean;
-      trackVolumes?: Record<string, number>;
-      trackMutes?: Record<string, boolean>;
-    },
+    params: StudioExportParams,
+    timelinePayload?: TimelineExportPayload,
+    replaceOriginal?: boolean,
   ) => Promise<ExportResult | null>;
 }
 
-const SPEED_OPTIONS = [0.5, 1, 1.5, 2] as const;
-const MIN_TRIM_SEC = 0.2;
+const MAX_ZOOM_PPS = 400;
 
-function roundTenth(sec: number): number {
-  return Math.round(sec * 10) / 10;
+function toLegacyAspectRatio(aspect: StudioAspectRatio): AspectRatioMode {
+  if (
+    aspect === "original" ||
+    aspect === "9:16" ||
+    aspect === "1:1" ||
+    aspect === "4:5"
+  ) {
+    return aspect;
+  }
+  return "original";
 }
 
-function formatTrackLabel(role: string): string {
-  if (role === "game") return "Spiel / System";
-  if (role === "chat") return "Chatgerät";
-  if (role === "mic") return "Mikrofon";
-  return role;
-}
-
-function buildInitialTrackVolumes(clip: ClipItem | null): Record<string, number> {
-  if (!clip) return {};
+function hydrateLoadedProject(
+  loaded: ProjectState,
+  sourceClip: ClipItem,
+): ProjectState {
+  const nextAssets: Record<string, MediaAsset> = {};
+  for (const [id, asset] of Object.entries(loaded.assets)) {
+    const refreshedUrl = asset.filePath
+      ? (toAssetUrl(asset.filePath) ?? asset.assetUrl)
+      : asset.id === `asset_lib_${sourceClip.id}` && sourceClip.videoUrl
+        ? sourceClip.videoUrl
+        : asset.assetUrl;
+    const refreshedRevUrl = asset.reversedProxyPath
+      ? (toAssetUrl(asset.reversedProxyPath) ?? asset.reversedProxyUrl)
+      : asset.reversedProxyUrl;
+    nextAssets[id] = {
+      ...asset,
+      assetUrl: refreshedUrl,
+      reversedProxyUrl: refreshedRevUrl,
+    };
+  }
   return {
-    game: clip.gameVolumePct ?? 100,
-    chat: clip.chatVolumePct ?? 100,
-    mic: clip.micVolumePct ?? 100,
-    ...(clip.trackVolumes ?? {}),
+    ...loaded,
+    assets: nextAssets,
   };
 }
 
-function buildInitialTrackMutes(clip: ClipItem | null): Record<string, boolean> {
-  if (!clip) return {};
+function muteProjectForPreview(project: ProjectState): ProjectState {
+  const mutedTracks: typeof project.tracks = {};
+  for (const [id, tr] of Object.entries(project.tracks)) {
+    mutedTracks[id] = { ...tr, muted: true };
+  }
+  return { ...project, tracks: mutedTracks };
+}
+
+async function probeBrowserFile(file: File): Promise<{
+  kind: "video" | "audio" | "image";
+  durationSec: number;
+  width: number;
+  height: number;
+  assetUrl: string;
+}> {
+  const url = URL.createObjectURL(file);
+  if (file.type.startsWith("image/")) {
+    const dims = await new Promise<{ w: number; h: number }>((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve({ w: img.naturalWidth || 1920, h: img.naturalHeight || 1080 });
+      img.onerror = () => resolve({ w: 1920, h: 1080 });
+      img.src = url;
+    });
+    return { kind: "image", durationSec: 5, width: dims.w, height: dims.h, assetUrl: url };
+  }
+  if (file.type.startsWith("audio/")) {
+    const dur = await new Promise<number>((resolve) => {
+      const aud = document.createElement("audio");
+      aud.preload = "metadata";
+      aud.onloadedmetadata = () => resolve(Math.max(0.5, aud.duration || 5));
+      aud.onerror = () => resolve(5);
+      aud.src = url;
+    });
+    return { kind: "audio", durationSec: dur, width: 1920, height: 1080, assetUrl: url };
+  }
+  const meta = await new Promise<{ dur: number; w: number; h: number }>((resolve) => {
+    const vid = document.createElement("video");
+    vid.preload = "metadata";
+    vid.onloadedmetadata = () =>
+      resolve({
+        dur: Math.max(0.5, vid.duration || 5),
+        w: vid.videoWidth || 1920,
+        h: vid.videoHeight || 1080,
+      });
+    vid.onerror = () => resolve({ dur: 5, w: 1920, h: 1080 });
+    vid.src = url;
+  });
   return {
-    game: clip.gameMuted ?? false,
-    chat: clip.chatMuted ?? false,
-    mic: clip.micMuted ?? false,
-    ...(clip.trackMutes ?? {}),
+    kind: "video",
+    durationSec: meta.dur,
+    width: meta.w,
+    height: meta.h,
+    assetUrl: url,
   };
 }
 
 export function EditorView({
   clip,
+  libraryClips = [],
   hasPrev,
   hasNext,
   onPrevClip,
   onNextClip,
   onBack,
   onTriggerImport,
+  onImportDesktopFiles,
   onSaveClipDetails,
   onCaptureSnapshot,
   onRevealFile,
   onExport,
 }: EditorViewProps) {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const secondaryAudioRefs = useRef<Record<number, HTMLAudioElement | null>>({});
-  const stageRef = useRef<HTMLDivElement | null>(null);
+  const playbackEngine = useMemo(() => new PlaybackEngine(), []);
 
-  const [trimStart, setTrimStart] = useState(clip?.trimStartSec ?? 0);
-  const [trimEnd, setTrimEnd] = useState(clip?.trimEndSec ?? 0);
-  const [playhead, setPlayhead] = useState(clip?.trimStartSec ?? 0);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [loopSelection, setLoopSelection] = useState(true);
-  const [playbackSpeedIdx, setPlaybackSpeedIdx] = useState(1);
-  const [masterMuted, setMasterMuted] = useState(false);
-  const [soloTrack, setSoloTrack] = useState<AudioTrackRole | null>(null);
+  const [project, setProject] = useState<ProjectState>(() =>
+    clip ? clipItemToInitialProject(clip) : clipItemToInitialProject({
+      id: "empty",
+      game: "Clipmaid",
+      gameColor: "gaming",
+      title: "Untitled",
+      category: "gaming",
+      durationSec: 1,
+      trimStartSec: 0,
+      trimEndSec: 1,
+      resolution: "1920x1080",
+      fps: 60,
+      sizeMb: 1,
+      createdAtMs: 0,
+      isFavorite: false,
+      badges: [],
+      audioTrackRoles: [],
+      description: "",
+      aspectRatio: "original",
+      gameVolumePct: 100,
+      chatVolumePct: 100,
+      micVolumePct: 100,
+      gameMuted: false,
+      chatMuted: false,
+      micMuted: false,
+      trackVolumes: {},
+      trackMutes: {},
+    }),
+  );
 
-  const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>(
-    clip?.aspectRatio ?? "original",
+  const [history, setHistory] = useState<HistoryState>(() => createHistoryState());
+  const [viewport, setViewport] = useState<TimelineViewportState>(() =>
+    createDefaultViewportState({
+      selectedClipIds: Object.keys(project.clips).slice(0, 1),
+    }),
   );
-  const [title, setTitle] = useState(clip?.title ?? "");
-  const [description, setDescription] = useState(clip?.description ?? "");
+  const [clipboard, setClipboard] = useState<Clip[]>([]);
+  const [previewMuted, setPreviewMuted] = useState(false);
+  const [cropMode, setCropMode] = useState(false);
+  const [hiddenClipId, setHiddenClipId] = useState<string | null>(null);
+  const [reversingClipIds, setReversingClipIds] = useState<Set<string>>(() => new Set());
+  const [saveStatusText, setSaveStatusText] = useState("Auto-saved");
 
-  const [trackVolumes, setTrackVolumes] = useState<Record<string, number>>(() =>
-    buildInitialTrackVolumes(clip),
-  );
-  const [trackMutes, setTrackMutes] = useState<Record<string, boolean>>(() =>
-    buildInitialTrackMutes(clip),
-  );
-
-  const [exportPreset, setExportPreset] =
-    useState<TrimExportRequest["preset"]>("discord_10mb");
-  const [trackWaveforms, setTrackWaveforms] = useState<number[][]>([]);
-  const [filmstripUrl, setFilmstripUrl] = useState<string | undefined>(
-    undefined,
-  );
-  const [audioPreviewUrls, setAudioPreviewUrls] = useState<
-    (string | undefined)[]
-  >([]);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
-  const [lastExport, setLastExport] = useState<ExportResult | null>(null);
+  const [exportProgressPct, setExportProgressPct] = useState<number | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [lastExportResult, setLastExportResult] = useState<ExportResult | null>(null);
 
-  const safeDuration = Math.max(1, clip?.durationSec ?? 1);
-  const playbackRate = SPEED_OPTIONS[playbackSpeedIdx] ?? 1;
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const loadedAudioPreviewAssetsRef = useRef<Set<string>>(new Set());
+  const clipRef = useRef(clip);
+  clipRef.current = clip;
 
-  // Determine the semantic role / app name of each audio stream index (0..N)
-  const streamRoles = useMemo<AudioTrackRole[]>(() => {
-    if (!clip) return [];
-    const roles = clip.audioTrackRoles;
-    if (roles.length > 0) {
-      return roles;
-    }
-    const count = clip.audioTracks ?? trackWaveforms.length;
-    if (count >= 3) {
-      const list = ["game", "chat", "mic"];
-      for (let i = 3; i < count; i += 1) {
-        list.push(`Spur ${i + 1}`);
-      }
-      return list;
-    }
-    if (count === 2) return ["game", "mic"];
-    if (count === 1) return ["game"];
-    return [];
-  }, [clip, trackWaveforms.length]);
-
-  const effectiveRoleAudio = useCallback(
-    (role: AudioTrackRole) => {
-      const soloMuted = soloTrack !== null && soloTrack !== role;
-      const muted = trackMutes[role] ?? false;
-      const vol = trackVolumes[role] ?? 100;
-      return {
-        muted: masterMuted || muted || soloMuted,
-        volume: Math.min(1, Math.max(0, vol / 100)),
-      };
-    },
-    [masterMuted, soloTrack, trackMutes, trackVolumes],
+  const displayProject = viewport.activeDragDraft ?? project;
+  const projectDurationSec = useMemo(
+    () => computeProjectDuration(displayProject),
+    [displayProject],
+  );
+  const minPps = useMemo(
+    () => computeMinZoomPps(Math.max(5, projectDurationSec), viewport.viewportWidthPx),
+    [projectDurationSec, viewport.viewportWidthPx],
   );
 
-  // Reset editor local state when switching to a different clip
-  useEffect(() => {
-    secondaryAudioRefs.current = {};
-    const start = clip?.trimStartSec ?? 0;
-    const end =
-      clip && clip.trimEndSec > start
-        ? clip.trimEndSec
-        : (clip?.durationSec ?? 0);
-    setTrimStart(start);
-    setTrimEnd(end);
-    setPlayhead(start);
-    setIsPlaying(false);
-    setSoloTrack(null);
-    setPlaybackSpeedIdx(1);
-    setAspectRatio(clip?.aspectRatio ?? "original");
-    setTitle(clip?.title ?? "");
-    setDescription(clip?.description ?? "");
-    setTrackVolumes(buildInitialTrackVolumes(clip));
-    setTrackMutes(buildInitialTrackMutes(clip));
-    setLastExport(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clip?.id]);
+  const displayProjectRef = useRef(displayProject);
+  displayProjectRef.current = displayProject;
+  const previewMutedRef = useRef(previewMuted);
+  previewMutedRef.current = previewMuted;
 
-  // Load multi-track waveforms, filmstrip, and secondary audio preview tracks
+  // Revive on mount & dispose on unmount (safe across React 19 StrictMode remounts)
   useEffect(() => {
+    playbackEngine.revive();
+    playbackEngine.setProject(
+      previewMutedRef.current
+        ? muteProjectForPreview(displayProjectRef.current)
+        : displayProjectRef.current,
+    );
+    return () => {
+      playbackEngine.dispose();
+    };
+  }, [playbackEngine]);
+
+  // Wire PlaybackEngine callbacks
+  useEffect(() => {
+    playbackEngine.setCallbacks({
+      onTimeUpdate: (timeSec) => {
+        setViewport((prev) =>
+          Math.abs(prev.playheadSec - timeSec) < 0.001
+            ? prev
+            : { ...prev, playheadSec: timeSec },
+        );
+      },
+      onPlayStateChange: (isPlaying, shuttleRate) => {
+        setViewport((prev) => ({ ...prev, isPlaying, shuttleRate }));
+      },
+      onEnded: () => {
+        setViewport((prev) => ({ ...prev, isPlaying: false, shuttleRate: 0 }));
+      },
+    });
+  }, [playbackEngine]);
+
+  // Sync displayProject into PlaybackEngine
+  useEffect(() => {
+    playbackEngine.setProject(
+      previewMuted ? muteProjectForPreview(displayProject) : displayProject,
+    );
+  }, [displayProject, playbackEngine, previewMuted]);
+
+  // Reset / Load saved project whenever active library clip changes
+  useEffect(() => {
+    if (!clip) return;
     let cancelled = false;
-    setTrackWaveforms([]);
-    setFilmstripUrl(undefined);
-    setAudioPreviewUrls([]);
+    loadedAudioPreviewAssetsRef.current.clear();
 
-    if (clip?.filePath) {
-      const path = clip.filePath;
-      const trackCount = clip.audioTracks ?? 0;
+    const initial = clipItemToInitialProject(clip);
+    const firstClipIds = Object.keys(initial.clips).slice(0, 1);
+    const fitPps = computeMinZoomPps(
+      Math.max(5, computeProjectDuration(initial)),
+      viewportRef.current.viewportWidthPx,
+    );
 
-      void fetchClipTrackWaveforms(path, trackCount, 72).then((waves) => {
-        if (!cancelled) setTrackWaveforms(waves);
-      });
-      void fetchClipFilmstrip(path, 10).then((url) => {
-        if (!cancelled) setFilmstripUrl(url);
-      });
-      if (trackCount > 1) {
-        void fetchClipAudioPreviewTracks(path, trackCount).then((urls) => {
-          if (!cancelled) setAudioPreviewUrls(urls);
-        });
+    setProject(initial);
+    setHistory(createHistoryState());
+    setViewport((prev) =>
+      createDefaultViewportState({
+        viewportWidthPx: prev.viewportWidthPx,
+        viewportHeightPx: prev.viewportHeightPx,
+        pixelsPerSecond: Math.max(fitPps, Math.min(80, fitPps * 1.4)),
+        selectedClipIds: firstClipIds,
+      }),
+    );
+    setCropMode(false);
+    setHiddenClipId(null);
+    setLastExportResult(null);
+    setExportError(null);
+    setSaveStatusText("Auto-saved");
+    playbackEngine.pause();
+    playbackEngine.seek(0, false);
+
+    void loadEditorProject(clip.id).then((rawJson) => {
+      if (cancelled || !rawJson) return;
+      try {
+        const parsed = JSON.parse(rawJson) as ProjectState;
+        if (parsed && parsed.version === 1 && parsed.tracks && parsed.clips) {
+          const hydrated = hydrateLoadedProject(parsed, clip);
+          setProject(hydrated);
+          setHistory(createHistoryState());
+          setViewport((prev) => ({
+            ...prev,
+            selectedClipIds: Object.keys(hydrated.clips).slice(0, 1),
+          }));
+          setSaveStatusText("Restored");
+        }
+      } catch {
+        // Ignore malformed saved project JSON
       }
-    }
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [clip?.id, clip?.filePath, clip?.audioTracks]);
+  }, [clip?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Sync primary video + secondary audio volumes, mute states, and playback rate
+  // Load secondary .m4a audio preview tracks for any multi-track asset in project
   useEffect(() => {
-    const video = videoRef.current;
-    if (video) {
-      const primaryRole = streamRoles[0] ?? "game";
-      const primaryAudio = effectiveRoleAudio(primaryRole);
-      video.muted = primaryAudio.muted;
-      video.volume = primaryAudio.volume;
-      video.playbackRate = playbackRate;
-    }
-
-    audioPreviewUrls.forEach((url, idx) => {
-      if (idx === 0 || !url) return;
-      const audio = secondaryAudioRefs.current[idx];
-      if (!audio) return;
-      const role = streamRoles[idx] ?? `Spur ${idx + 1}`;
-      const cfg = effectiveRoleAudio(role);
-      audio.muted = cfg.muted;
-      audio.volume = cfg.volume;
-      audio.playbackRate = playbackRate;
-      if (video && !video.paused && audio.paused && audio.readyState >= 2) {
-        if (Math.abs(audio.currentTime - video.currentTime) > 0.12) {
-          audio.currentTime = video.currentTime;
-        }
-        void audio.play().catch(() => {});
+    for (const asset of Object.values(project.assets)) {
+      if (
+        !asset.filePath ||
+        asset.audioStreams.length <= 1 ||
+        loadedAudioPreviewAssetsRef.current.has(asset.id)
+      ) {
+        continue;
       }
-    });
-  }, [audioPreviewUrls, effectiveRoleAudio, playbackRate, streamRoles]);
-
-  const syncSecondaryAudioTime = useCallback((targetSec: number) => {
-    Object.values(secondaryAudioRefs.current).forEach((audio) => {
-      if (!audio) return;
-      if (Math.abs(audio.currentTime - targetSec) > 0.08) {
-        audio.currentTime = targetSec;
-      }
-    });
-  }, []);
-
-  const syncSecondaryAudioPlayback = useCallback((shouldPlay: boolean) => {
-    Object.values(secondaryAudioRefs.current).forEach((audio) => {
-      if (!audio) return;
-      if (shouldPlay) {
-        void audio.play().catch(() => {});
-      } else {
-        audio.pause();
-      }
-    });
-  }, []);
-
-  const seekTo = useCallback(
-    (sec: number) => {
-      const clamped = roundTenth(Math.max(0, Math.min(safeDuration, sec)));
-      setPlayhead(clamped);
-      if (videoRef.current) {
-        videoRef.current.currentTime = clamped;
-      }
-      syncSecondaryAudioTime(clamped);
-    },
-    [safeDuration, syncSecondaryAudioTime],
-  );
-
-  const togglePlay = useCallback(() => {
-    const video = videoRef.current;
-    if (!video || !clip?.videoUrl) return;
-    if (video.paused) {
-      if (video.currentTime < trimStart || video.currentTime >= trimEnd - 0.05) {
-        video.currentTime = trimStart;
-        setPlayhead(trimStart);
-        syncSecondaryAudioTime(trimStart);
-      } else {
-        syncSecondaryAudioTime(video.currentTime);
-      }
-      void video.play();
-      syncSecondaryAudioPlayback(true);
-      setIsPlaying(true);
-    } else {
-      video.pause();
-      syncSecondaryAudioPlayback(false);
-      setIsPlaying(false);
-    }
-  }, [
-    clip?.videoUrl,
-    syncSecondaryAudioPlayback,
-    syncSecondaryAudioTime,
-    trimEnd,
-    trimStart,
-  ]);
-
-  // Smooth 60fps playhead loop + secondary audio drift sync + trim-end loop/stop
-  useEffect(() => {
-    if (!isPlaying) return;
-    let rafId = 0;
-
-    const tick = () => {
-      const video = videoRef.current;
-      if (!video) return;
-      const t = video.currentTime;
-      setPlayhead(t);
-
-      Object.values(secondaryAudioRefs.current).forEach((audio) => {
-        if (!audio) return;
-        if (Math.abs(audio.currentTime - t) > 0.12) {
-          audio.currentTime = t;
-        }
-      });
-
-      if (trimEnd > 0 && t >= trimEnd) {
-        if (loopSelection) {
-          video.currentTime = trimStart;
-          syncSecondaryAudioTime(trimStart);
-          setPlayhead(trimStart);
-        } else {
-          video.pause();
-          syncSecondaryAudioPlayback(false);
-          setIsPlaying(false);
-          return;
-        }
-      }
-
-      if (!video.paused) {
-        rafId = window.requestAnimationFrame(tick);
-      }
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [
-    isPlaying,
-    loopSelection,
-    syncSecondaryAudioPlayback,
-    syncSecondaryAudioTime,
-    trimEnd,
-    trimStart,
-  ]);
-
-  const commitTrim = useCallback(
-    (startSec: number, endSec: number) => {
-      if (!clip) return;
-      onSaveClipDetails(clip.id, {
-        trim_start_sec: roundTenth(startSec),
-        trim_end_sec: roundTenth(endSec),
-      });
-    },
-    [clip, onSaveClipDetails],
-  );
-
-  const setInPoint = useCallback(
-    (sec: number) => {
-      const next = roundTenth(
-        Math.max(0, Math.min(sec, Math.max(0, trimEnd - MIN_TRIM_SEC))),
+      loadedAudioPreviewAssetsRef.current.add(asset.id);
+      const assetId = asset.id;
+      void fetchClipAudioPreviewTracks(asset.filePath, asset.audioStreams.length).then(
+        (urls) => {
+          if (urls.length > 0) {
+            playbackEngine.setAudioPreviewTracks(assetId, urls);
+          }
+        },
       );
-      setTrimStart(next);
-      commitTrim(next, trimEnd);
-    },
-    [commitTrim, trimEnd],
-  );
+    }
+  }, [playbackEngine, project.assets]);
 
-  const setOutPoint = useCallback(
-    (sec: number) => {
-      const next = roundTenth(
-        Math.min(
-          safeDuration,
-          Math.max(sec, Math.min(safeDuration, trimStart + MIN_TRIM_SEC)),
-        ),
-      );
-      setTrimEnd(next);
-      commitTrim(trimStart, next);
-    },
-    [commitTrim, safeDuration, trimStart],
-  );
-
-  const resetTrim = useCallback(() => {
-    setTrimStart(0);
-    setTrimEnd(safeDuration);
-    commitTrim(0, safeDuration);
-    seekTo(0);
-  }, [commitTrim, safeDuration, seekTo]);
-
-  // Editor keyboard shortcuts
+  // Debounced autosave + metadata sync to RightPanel / ClipCard
+  const skipFirstAutosaveRef = useRef(true);
   useEffect(() => {
     if (!clip) return;
+    if (skipFirstAutosaveRef.current) {
+      skipFirstAutosaveRef.current = false;
+      return;
+    }
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
+    setSaveStatusText("Unsaved changes");
+    const timer = window.setTimeout(() => {
+      const currentClip = clipRef.current;
+      if (!currentClip) return;
+      const currentProj = projectRef.current;
+      const patch = projectToMetadataPatch(currentProj, currentClip);
+      onSaveClipDetails(currentClip.id, patch);
+
+      void saveEditorProject(currentClip.id, JSON.stringify(currentProj))
+        .then(() => {
+          setSaveStatusText("Auto-saved");
+        })
+        .catch(() => {
+          setSaveStatusText("Synced");
+        });
+    }, 1100);
+
+    return () => window.clearTimeout(timer);
+  }, [clip?.id, project, onSaveClipDetails]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    skipFirstAutosaveRef.current = true;
+  }, [clip?.id]);
+
+  // Subscribe to export progress events while exporting
+  useEffect(() => {
+    if (!isExporting) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void onExportProgress((payload) => {
+      if (active) {
+        setExportProgressPct(payload.progress_pct);
+      }
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [isExporting]);
+
+  const updateViewport = useCallback((patch: Partial<TimelineViewportState>) => {
+    setViewport((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const commitDiscrete = useCallback(
+    (label: string, nextProject: ProjectState, coalesceKey?: string) => {
+      const prev = projectRef.current;
+      if (prev === nextProject) return;
+      setHistory((h) => pushHistory(h, label, prev, nextProject, coalesceKey));
+      setProject(nextProject);
+    },
+    [],
+  );
+
+  const handleBeginTransaction = useCallback((label: string) => {
+    setHistory((h) => beginTransaction(h, label, projectRef.current));
+  }, []);
+
+  const handleCommitTransaction = useCallback((finalProject?: ProjectState) => {
+    const resolved = finalProject ?? viewportRef.current.activeDragDraft ?? projectRef.current;
+    setHistory((h) => commitTransaction(h, resolved));
+    setProject(resolved);
+    setViewport((prev) => ({ ...prev, activeDragDraft: null, snapGuides: [] }));
+  }, []);
+
+  const handleCancelTransaction = useCallback(() => {
+    setHistory((h) => cancelTransaction(h));
+    setViewport((prev) => ({ ...prev, activeDragDraft: null, snapGuides: [] }));
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const res = undoHistory(historyRef.current, projectRef.current);
+    setHistory(res.history);
+    setProject(res.project);
+    setViewport((prev) => ({
+      ...prev,
+      activeDragDraft: null,
+      snapGuides: [],
+      selectedClipIds: prev.selectedClipIds.filter((id) => Boolean(res.project.clips[id])),
+      selectedTransitionId:
+        prev.selectedTransitionId && res.project.transitions[prev.selectedTransitionId]
+          ? prev.selectedTransitionId
+          : null,
+    }));
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    const res = redoHistory(historyRef.current, projectRef.current);
+    setHistory(res.history);
+    setProject(res.project);
+    setViewport((prev) => ({
+      ...prev,
+      activeDragDraft: null,
+      snapGuides: [],
+      selectedClipIds: prev.selectedClipIds.filter((id) => Boolean(res.project.clips[id])),
+      selectedTransitionId:
+        prev.selectedTransitionId && res.project.transitions[prev.selectedTransitionId]
+          ? prev.selectedTransitionId
+          : null,
+    }));
+  }, []);
+
+  const handleSeek = useCallback(
+    (timeSec: Seconds) => {
+      const dur = computeProjectDuration(projectRef.current);
+      const clamped = Math.max(0, Math.min(dur, timeSec));
+      playbackEngine.seek(clamped, false);
+      setViewport((prev) => ({ ...prev, playheadSec: clamped }));
+    },
+    [playbackEngine],
+  );
+
+  const handleTogglePlay = useCallback(() => {
+    playbackEngine.togglePlay();
+  }, [playbackEngine]);
+
+  const handleShuttle = useCallback(
+    (direction: -1 | 0 | 1) => {
+      if (direction === 0) {
+        playbackEngine.pause();
         return;
       }
+      const isPlaying = playbackEngine.getIsPlaying();
+      const curRate = playbackEngine.getShuttleRate();
+      if (!isPlaying) {
+        playbackEngine.play(direction);
+        return;
+      }
+      if (Math.sign(curRate) !== direction) {
+        playbackEngine.play(direction);
+        return;
+      }
+      const nextMag = Math.min(4, Math.abs(curRate) * 2);
+      playbackEngine.play(direction * nextMag);
+    },
+    [playbackEngine],
+  );
 
-      const key = e.key.toLowerCase();
-      if (e.code === "Space" || key === "k") {
-        e.preventDefault();
-        togglePlay();
-      } else if (key === "i") {
-        e.preventDefault();
-        setInPoint(playhead);
-      } else if (key === "o") {
-        e.preventDefault();
-        setOutPoint(playhead);
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        const frameStep = 1 / Math.max(24, clip.fps || 60);
-        seekTo(playhead - (e.shiftKey ? 1.0 : frameStep));
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        const frameStep = 1 / Math.max(24, clip.fps || 60);
-        seekTo(playhead + (e.shiftKey ? 1.0 : frameStep));
-      } else if (key === "j") {
-        e.preventDefault();
-        seekTo(playhead - 5);
-      } else if (key === "l") {
-        e.preventDefault();
-        seekTo(playhead + 5);
-      } else if (e.key === "Home") {
-        e.preventDefault();
-        seekTo(trimStart);
-      } else if (e.key === "End") {
-        e.preventDefault();
-        seekTo(trimEnd);
-      } else if (key === "m") {
-        e.preventDefault();
-        setMasterMuted((m) => !m);
-      } else if (key === "r") {
-        e.preventDefault();
-        resetTrim();
+  const handleStepFrame = useCallback(
+    (deltaFrames: number) => {
+      playbackEngine.pause();
+      const fps = projectRef.current.canvas.fps || 60;
+      const dur = computeProjectDuration(projectRef.current);
+      const next = snapToFrame(
+        Math.max(0, Math.min(dur, viewportRef.current.playheadSec + deltaFrames / fps)),
+        fps,
+      );
+      playbackEngine.seek(next, false);
+      setViewport((prev) => ({ ...prev, playheadSec: next }));
+    },
+    [playbackEngine],
+  );
+
+  const handleJumpEditPoint = useCallback(
+    (dir: -1 | 1) => {
+      const boundaries = new Set<number>([0]);
+      for (const c of Object.values(projectRef.current.clips)) {
+        boundaries.add(c.startTime);
+        boundaries.add(c.startTime + c.duration);
+      }
+      const sorted = Array.from(boundaries).sort((a, b) => a - b);
+      const ph = viewportRef.current.playheadSec;
+      const eps = 0.015;
+      if (dir < 0) {
+        const prevPt = [...sorted].reverse().find((t) => t < ph - eps);
+        if (prevPt !== undefined) handleSeek(prevPt);
+      } else {
+        const nextPt = sorted.find((t) => t > ph + eps);
+        if (nextPt !== undefined) handleSeek(nextPt);
+      }
+    },
+    [handleSeek],
+  );
+
+  // Target clip helper at playhead or selection
+  const resolveTargetClipAtPlayhead = useCallback(
+    (proj: ProjectState, vp: TimelineViewportState): Clip | undefined => {
+      for (const id of vp.selectedClipIds) {
+        const c = proj.clips[id];
+        if (
+          c &&
+          vp.playheadSec > c.startTime + 0.01 &&
+          vp.playheadSec < c.startTime + c.duration - 0.01
+        ) {
+          return c;
+        }
+      }
+      const mainTrack = proj.tracks["V1"];
+      if (mainTrack) {
+        for (const cid of mainTrack.clipIds) {
+          const c = proj.clips[cid];
+          if (
+            c &&
+            vp.playheadSec > c.startTime + 0.01 &&
+            vp.playheadSec < c.startTime + c.duration - 0.01
+          ) {
+            return c;
+          }
+        }
+      }
+      return Object.values(proj.clips).find(
+        (c) =>
+          vp.playheadSec > c.startTime + 0.01 &&
+          vp.playheadSec < c.startTime + c.duration - 0.01,
+      );
+    },
+    [],
+  );
+
+  const handleSplitSelected = useCallback(() => {
+    const proj = projectRef.current;
+    const vp = viewportRef.current;
+    const target = resolveTargetClipAtPlayhead(proj, vp);
+    if (!target) return;
+    const next = splitClip(proj, target.id, vp.playheadSec);
+    commitDiscrete("Split Clip", next);
+  }, [commitDiscrete, resolveTargetClipAtPlayhead]);
+
+  const handleSplitAll = useCallback(() => {
+    const next = splitAllAtTime(projectRef.current, viewportRef.current.playheadSec);
+    commitDiscrete("Split All Tracks", next);
+  }, [commitDiscrete]);
+
+  const handleSplitClipAt = useCallback(
+    (clipId: string, timeSec: Seconds) => {
+      const next = splitClip(projectRef.current, clipId, timeSec);
+      commitDiscrete("Blade Split", next);
+    },
+    [commitDiscrete],
+  );
+
+  const handleRippleTrimLeft = useCallback(() => {
+    const proj = projectRef.current;
+    const vp = viewportRef.current;
+    const target = resolveTargetClipAtPlayhead(proj, vp);
+    if (!target) return;
+    const next = rippleTrimLeft(proj, target.id, vp.playheadSec, {
+      linkage: vp.linkageEnabled,
+    });
+    commitDiscrete("Ripple Trim Left", next);
+    handleSeek(target.startTime);
+  }, [commitDiscrete, handleSeek, resolveTargetClipAtPlayhead]);
+
+  const handleRippleTrimRight = useCallback(() => {
+    const proj = projectRef.current;
+    const vp = viewportRef.current;
+    const target = resolveTargetClipAtPlayhead(proj, vp);
+    if (!target) return;
+    const next = rippleTrimRight(proj, target.id, vp.playheadSec, {
+      linkage: vp.linkageEnabled,
+    });
+    commitDiscrete("Ripple Trim Right", next);
+  }, [commitDiscrete, resolveTargetClipAtPlayhead]);
+
+  const handleDeleteSelected = useCallback(
+    (forceRipple = false) => {
+      const proj = projectRef.current;
+      const vp = viewportRef.current;
+      if (vp.selectedMarkerId) {
+        const next = deleteMarker(proj, vp.selectedMarkerId);
+        commitDiscrete("Delete Marker", next);
+        updateViewport({ selectedMarkerId: null });
+        return;
+      }
+      if (vp.selectedClipIds.length === 0) return;
+      const next = deleteClips(proj, vp.selectedClipIds, {
+        ripple: forceRipple,
+        magnet: vp.magnetEnabled,
+        linkage: vp.linkageEnabled,
+      });
+      commitDiscrete(forceRipple ? "Ripple Delete" : "Delete Clips", next);
+      updateViewport({ selectedClipIds: [] });
+    },
+    [commitDiscrete, updateViewport],
+  );
+
+  const handleAddMarkerAt = useCallback(
+    (timeSec = viewportRef.current.playheadSec, withPrompt = false) => {
+      let label = `Marker ${projectRef.current.markers.length + 1}`;
+      let color: "purple" | "blue" | "magenta" | "cyan" | "white" = "purple";
+      if (withPrompt) {
+        const input = window.prompt("Marker label:", label);
+        if (input === null) return;
+        if (input.trim()) label = input.trim();
+        color = "magenta";
+      }
+      const next = addMarker(projectRef.current, { timeSec, label, color });
+      commitDiscrete("Add Marker", next);
+    },
+    [commitDiscrete],
+  );
+
+  const handleFreezeFrame = useCallback(() => {
+    const proj = projectRef.current;
+    const vp = viewportRef.current;
+    const target =
+      vp.selectedClipIds
+        .map((id) => proj.clips[id])
+        .find((c) => c?.kind === "video") ?? resolveTargetClipAtPlayhead(proj, vp);
+    if (!target || target.kind !== "video") return;
+    const next = insertFreezeFrame(proj, target.id, vp.playheadSec, 2.0);
+    commitDiscrete("Insert Freeze Frame", next);
+  }, [commitDiscrete, resolveTargetClipAtPlayhead]);
+
+  const handleToggleReverse = useCallback(
+    async (clipId?: string) => {
+      const proj = projectRef.current;
+      const vp = viewportRef.current;
+      const id = clipId ?? vp.selectedClipIds[0];
+      if (!id) return;
+      const target = proj.clips[id];
+      if (!target || (target.kind !== "video" && target.kind !== "audio")) return;
+      if (target.duration > 120) return;
+
+      const next = toggleReverse(proj, id);
+      if (next === proj) return;
+      commitDiscrete(target.reversed ? "Unreverse Clip" : "Reverse Clip", next);
+
+      const turningOn = !target.reversed;
+      const asset = proj.assets[target.assetId];
+      if (
+        turningOn &&
+        asset?.filePath &&
+        !asset.reversedProxyUrl &&
+        asset.durationSec <= 120
+      ) {
+        setReversingClipIds((prev) => new Set(prev).add(id));
+        try {
+          const proxyPath = await generateReversedProxy(
+            asset.filePath,
+            0,
+            asset.durationSec,
+            asset.audioStreams.length > 0,
+          );
+          if (proxyPath) {
+            const proxyUrl = toAssetUrl(proxyPath) ?? proxyPath;
+            setProject((curr) =>
+              setAssetReversedProxy(curr, asset.id, proxyPath, proxyUrl),
+            );
+          }
+        } catch {
+          // Export still applies native reverse/areverse filter
+        } finally {
+          setReversingClipIds((prev) => {
+            const copy = new Set(prev);
+            copy.delete(id);
+            return copy;
+          });
+        }
+      }
+    },
+    [commitDiscrete],
+  );
+
+  const handleToggleFlipH = useCallback(() => {
+    const proj = projectRef.current;
+    const vp = viewportRef.current;
+    const id = vp.selectedClipIds[0];
+    const target = id ? proj.clips[id] : undefined;
+    if (
+      !target ||
+      (target.kind !== "video" &&
+        target.kind !== "image" &&
+        target.kind !== "freeze" &&
+        target.kind !== "text")
+    ) {
+      return;
+    }
+    const next = updateClipProperties(proj, target.id, {
+      transform: { flipH: !target.transform.flipH },
+    });
+    commitDiscrete("Mirror Clip", next);
+  }, [commitDiscrete]);
+
+  const handleRotate90 = useCallback(() => {
+    const proj = projectRef.current;
+    const vp = viewportRef.current;
+    const id = vp.selectedClipIds[0];
+    const target = id ? proj.clips[id] : undefined;
+    if (
+      !target ||
+      (target.kind !== "video" &&
+        target.kind !== "image" &&
+        target.kind !== "freeze" &&
+        target.kind !== "text")
+    ) {
+      return;
+    }
+    const nextAngle = ((target.transform.rotation + 90 + 180) % 360) - 180;
+    const next = updateClipProperties(proj, target.id, {
+      transform: { rotation: nextAngle },
+    });
+    commitDiscrete("Rotate 90°", next);
+  }, [commitDiscrete]);
+
+  const handleExtractAudio = useCallback(
+    (clipId?: string) => {
+      const proj = projectRef.current;
+      const vp = viewportRef.current;
+      const id = clipId ?? vp.selectedClipIds[0];
+      if (!id) return;
+      const next = extractAudio(proj, id);
+      commitDiscrete("Extract Audio", next);
+    },
+    [commitDiscrete],
+  );
+
+  const handleGroup = useCallback(() => {
+    const next = groupClips(projectRef.current, viewportRef.current.selectedClipIds);
+    commitDiscrete("Group Clips", next);
+  }, [commitDiscrete]);
+
+  const handleUngroup = useCallback(() => {
+    const next = ungroupClips(projectRef.current, viewportRef.current.selectedClipIds);
+    commitDiscrete("Ungroup Clips", next);
+  }, [commitDiscrete]);
+
+  const handleCopy = useCallback(() => {
+    const proj = projectRef.current;
+    const copied = viewportRef.current.selectedClipIds
+      .map((id) => proj.clips[id])
+      .filter((c): c is Clip => Boolean(c));
+    if (copied.length > 0) setClipboard(copied);
+  }, []);
+
+  const handleCut = useCallback(() => {
+    handleCopy();
+    handleDeleteSelected(false);
+  }, [handleCopy, handleDeleteSelected]);
+
+  const handlePaste = useCallback(
+    (atTime = viewportRef.current.playheadSec) => {
+      if (clipboard.length === 0) return;
+      const next = pasteClips(projectRef.current, clipboard, atTime);
+      commitDiscrete("Paste Clips", next);
+    },
+    [clipboard, commitDiscrete],
+  );
+
+  const handleDuplicate = useCallback(() => {
+    if (viewportRef.current.selectedClipIds.length === 0) return;
+    const next = duplicateClips(
+      projectRef.current,
+      viewportRef.current.selectedClipIds,
+    );
+    commitDiscrete("Duplicate Clips", next);
+  }, [commitDiscrete]);
+
+  const handleZoomToFit = useCallback(() => {
+    const dur = Math.max(5, computeProjectDuration(projectRef.current));
+    const fitPps = computeMinZoomPps(dur, viewportRef.current.viewportWidthPx);
+    updateViewport({ pixelsPerSecond: fitPps, scrollLeftPx: 0 });
+  }, [updateViewport]);
+
+  const handleZoomStep = useCallback(
+    (factor: number) => {
+      const vp = viewportRef.current;
+      const nextPps = Math.max(minPps, Math.min(MAX_ZOOM_PPS, vp.pixelsPerSecond * factor));
+      const anchorViewportX = vp.viewportWidthPx * 0.5;
+      const scrollLeftPx = computeZoomScrollLeft(
+        vp.playheadSec,
+        nextPps,
+        anchorViewportX,
+      );
+      updateViewport({ pixelsPerSecond: nextPps, scrollLeftPx });
+    },
+    [minPps, updateViewport],
+  );
+
+  // Import media from AssetToolPanel
+  const handleImportMedia = useCallback(async () => {
+    if (onImportDesktopFiles) {
+      const importedItems = await onImportDesktopFiles();
+      if (importedItems.length > 0) {
+        let next = projectRef.current;
+        for (const item of importedItems) {
+          const base = libraryClipToAsset(item);
+          const path = (item.filePath ?? "").toLowerCase();
+          let asset: MediaAsset = base;
+          if (/\.(mp3|wav|ogg|flac|m4a|aac)$/.test(path)) {
+            asset = {
+              ...base,
+              kind: "audio",
+              hasVideo: false,
+              audioStreams:
+                base.audioStreams.length > 0
+                  ? base.audioStreams
+                  : [{ index: 0, role: "game", channels: 2, sampleRate: 48000 }],
+            };
+          } else if (/\.(png|jpe?g|webp)$/.test(path)) {
+            asset = {
+              ...base,
+              kind: "image",
+              hasVideo: false,
+              durationSec: 5,
+              audioStreams: [],
+            };
+          }
+          next = addMediaAsset(next, asset);
+        }
+        setProject(next);
+        return;
+      }
+    }
+    onTriggerImport();
+  }, [onImportDesktopFiles, onTriggerImport]);
+
+  const handleAddAssetToTimeline = useCallback(
+    (
+      asset: MediaAsset,
+      options?: {
+        audioOnly?: boolean;
+        audioStreamIndex?: number;
+        audioRole?: string;
+        trackId?: string;
+        startTime?: Seconds;
+      },
+    ) => {
+      let next = addMediaAsset(projectRef.current, asset);
+      const effectiveAsset: MediaAsset = options?.audioOnly
+        ? { ...asset, kind: "audio", hasVideo: false }
+        : asset;
+      if (options?.audioOnly) {
+        next = addMediaAsset(next, effectiveAsset);
+      }
+      next = addClipFromAsset(next, effectiveAsset.id, {
+        trackId: options?.trackId,
+        startTime: options?.startTime,
+        audioStreamIndex: options?.audioStreamIndex,
+        audioRole: options?.audioRole,
+        magnet: viewportRef.current.magnetEnabled,
+      });
+      commitDiscrete(`Add ${asset.name}`, next);
+    },
+    [commitDiscrete],
+  );
+
+  const handleAddLibraryClipToTimeline = useCallback(
+    (libClip: ClipItem, dropCtx?: TimelineDropContext) => {
+      const asset = libraryClipToAsset(libClip);
+      let next = addMediaAsset(projectRef.current, asset);
+      next = addClipFromAsset(next, asset.id, {
+        trackId: dropCtx?.trackId,
+        startTime: dropCtx?.timeSec,
+        magnet: viewportRef.current.magnetEnabled,
+      });
+      commitDiscrete(`Add ${libClip.title}`, next);
+    },
+    [commitDiscrete],
+  );
+
+  const handleAddTextPreset = useCallback(
+    (
+      preset: { label: string; style: Partial<TextStyle> },
+      dropCtx?: TimelineDropContext,
+    ) => {
+      const startTime = dropCtx?.timeSec ?? viewportRef.current.playheadSec;
+      const beforeIds = new Set(Object.keys(projectRef.current.clips));
+      const next = addTextClip(projectRef.current, startTime, {
+        trackId: dropCtx?.trackId,
+        style: preset.style,
+      });
+      const addedId = Object.keys(next.clips).find((id) => !beforeIds.has(id));
+      commitDiscrete(`Add ${preset.label}`, next);
+      if (addedId) {
+        updateViewport({ selectedClipIds: [addedId], selectedTransitionId: null });
+      }
+    },
+    [commitDiscrete, updateViewport],
+  );
+
+  const handleApplyTransition = useCallback(
+    (
+      type: StudioTransitionType,
+      durationSec = 0.5,
+      seamOverride?: { trackId: string; leftClipId: string; rightClipId: string },
+    ) => {
+      const proj = projectRef.current;
+      let seam = seamOverride;
+      if (!seam) {
+        const ph = viewportRef.current.playheadSec;
+        const candidateTracks = [
+          proj.tracks["V1"],
+          ...Object.values(proj.tracks),
+        ].filter((t): t is NonNullable<typeof t> => Boolean(t));
+        let bestDist = Infinity;
+        for (const tr of candidateTracks) {
+          for (let i = 0; i < tr.clipIds.length - 1; i++) {
+            const left = proj.clips[tr.clipIds[i]];
+            const right = proj.clips[tr.clipIds[i + 1]];
+            if (!left || !right) continue;
+            const seamSec = left.startTime + left.duration;
+            if (Math.abs(seamSec - right.startTime) <= 0.05) {
+              const d = Math.abs(seamSec - ph);
+              if (d < bestDist) {
+                bestDist = d;
+                seam = { trackId: tr.id, leftClipId: left.id, rightClipId: right.id };
+              }
+            }
+          }
+          if (seam) break;
+        }
+      }
+      if (!seam) return;
+
+      const next = setTransition(
+        proj,
+        seam.trackId,
+        seam.leftClipId,
+        seam.rightClipId,
+        type,
+        durationSec,
+      );
+      commitDiscrete("Apply Transition", next);
+      const created = Object.values(next.transitions).find(
+        (t) =>
+          t.leftClipId === seam!.leftClipId && t.rightClipId === seam!.rightClipId,
+      );
+      if (created) {
+        updateViewport({ selectedTransitionId: created.id, selectedClipIds: [] });
+      }
+    },
+    [commitDiscrete, updateViewport],
+  );
+
+  const handleApplyFilterPreset = useCallback(
+    (filterPreset: StudioFilterPresetId) => {
+      const proj = projectRef.current;
+      const vp = viewportRef.current;
+      const sel = vp.selectedClipIds[0] ? proj.clips[vp.selectedClipIds[0]] : undefined;
+      if (
+        sel &&
+        (sel.kind === "video" ||
+          sel.kind === "image" ||
+          sel.kind === "freeze" ||
+          sel.kind === "adjustment")
+      ) {
+        const next = updateClipProperties(proj, sel.id, {
+          adjustments: { filterPreset },
+        });
+        commitDiscrete(`Filter ${filterPreset}`, next);
+      } else {
+        const next = addAdjustmentClip(proj, vp.playheadSec, {
+          label: `Filter: ${filterPreset}`,
+          adjustments: { filterPreset },
+        });
+        commitDiscrete(`Add ${filterPreset} Layer`, next);
+      }
+    },
+    [commitDiscrete],
+  );
+
+  const handleAddAdjustmentLayer = useCallback(
+    (
+      preset?: { label: string; filterPreset: StudioFilterPresetId },
+      dropCtx?: TimelineDropContext,
+    ) => {
+      const startTime = dropCtx?.timeSec ?? viewportRef.current.playheadSec;
+      const next = addAdjustmentClip(projectRef.current, startTime, {
+        trackId: dropCtx?.trackId,
+        label: preset?.label ?? "Adjustment Layer",
+        adjustments: preset ? { filterPreset: preset.filterPreset } : undefined,
+      });
+      commitDiscrete("Add Adjustment Layer", next);
+    },
+    [commitDiscrete],
+  );
+
+  const handleDropAssetPayload = useCallback(
+    (rawJson: string, ctx: TimelineDropContext) => {
+      try {
+        const payload = JSON.parse(rawJson) as ClipmaidAssetDragPayload;
+        switch (payload.kind) {
+          case "media-asset": {
+            const asset = projectRef.current.assets[payload.assetId];
+            if (asset) {
+              handleAddAssetToTimeline(asset, {
+                audioOnly: payload.audioOnly,
+                audioStreamIndex: payload.audioStreamIndex,
+                audioRole: payload.audioRole,
+                trackId: ctx.trackId,
+                startTime: ctx.timeSec,
+              });
+            }
+            break;
+          }
+          case "library-clip": {
+            const found = libraryClips.find((c) => c.id === payload.clipId);
+            if (found) handleAddLibraryClipToTimeline(found, ctx);
+            break;
+          }
+          case "text-preset":
+            handleAddTextPreset(payload, ctx);
+            break;
+          case "transition":
+            handleApplyTransition(
+              payload.transitionType,
+              payload.durationSec,
+              ctx.seam,
+            );
+            break;
+          case "filter":
+            handleApplyFilterPreset(payload.filterPreset);
+            break;
+          case "adjustment":
+            handleAddAdjustmentLayer(payload, ctx);
+            break;
+        }
+      } catch {
+        // Ignore invalid drag payload
+      }
+    },
+    [
+      handleAddAdjustmentLayer,
+      handleAddAssetToTimeline,
+      handleAddLibraryClipToTimeline,
+      handleAddTextPreset,
+      handleApplyFilterPreset,
+      handleApplyTransition,
+      libraryClips,
+    ],
+  );
+
+  const handleDropExternalFiles = useCallback(
+    async (files: FileList, ctx: TimelineDropContext) => {
+      for (const file of Array.from(files)) {
+        const nativePath = (file as File & { path?: string }).path;
+        if (nativePath) {
+          const info = await probeMediaAsset(nativePath);
+          if (info) {
+            const asset = importedMediaToAsset(info, toAssetUrl(info.file_path));
+            handleAddAssetToTimeline(asset, {
+              trackId: ctx.trackId,
+              startTime: ctx.timeSec,
+            });
+            continue;
+          }
+        }
+        const probed = await probeBrowserFile(file);
+        const asset: MediaAsset = {
+          id: `asset_drop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: probed.kind,
+          name: file.name,
+          assetUrl: probed.assetUrl,
+          durationSec: probed.durationSec,
+          fps: 60,
+          width: probed.width,
+          height: probed.height,
+          hasVideo: probed.kind === "video",
+          audioStreams:
+            probed.kind === "image"
+              ? []
+              : [{ index: 0, role: "game", channels: 2, sampleRate: 48000 }],
+        };
+        handleAddAssetToTimeline(asset, {
+          trackId: ctx.trackId,
+          startTime: ctx.timeSec,
+        });
+      }
+    },
+    [handleAddAssetToTimeline],
+  );
+
+  // TransformOverlay drag callbacks
+  const handlePreviewTransform = useCallback(
+    (clipId: string, nextTransform: ClipTransform, nextKeyframes?: KeyframeMap) => {
+      const base = projectRef.current;
+      const next = updateClipProperties(base, clipId, {
+        transform: nextTransform,
+        ...(nextKeyframes ? { keyframes: nextKeyframes } : {}),
+      });
+      setViewport((prev) => ({ ...prev, activeDragDraft: next }));
+    },
+    [],
+  );
+
+  const handleCommitTransformDrag = useCallback(
+    (clipId: string, finalTransform: ClipTransform, finalKeyframes?: KeyframeMap) => {
+      const base = projectRef.current;
+      const finalProject = updateClipProperties(base, clipId, {
+        transform: finalTransform,
+        ...(finalKeyframes ? { keyframes: finalKeyframes } : {}),
+      });
+      handleCommitTransaction(finalProject);
+    },
+    [handleCommitTransaction],
+  );
+
+  // Keyboard shortcuts inside Editor
+  useEffect(() => {
+    if (!clip) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const action = resolveShortcutAction(
+        {
+          key: e.key,
+          code: e.code,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          target: target
+            ? {
+                tagName: target.tagName,
+                isContentEditable: target.isContentEditable,
+              }
+            : null,
+        },
+        {
+          cursorMode: viewportRef.current.cursorMode,
+          selectedClipIds: viewportRef.current.selectedClipIds,
+          isEditingText: Boolean(hiddenClipId),
+        },
+      );
+      if (!action) return;
+
+      switch (action) {
+        case "toggle-play":
+          e.preventDefault();
+          handleTogglePlay();
+          break;
+        case "shuttle-reverse":
+          e.preventDefault();
+          handleShuttle(-1);
+          break;
+        case "shuttle-pause":
+          e.preventDefault();
+          handleShuttle(0);
+          break;
+        case "shuttle-forward":
+          e.preventDefault();
+          handleShuttle(1);
+          break;
+        case "step-frame-back":
+          e.preventDefault();
+          handleStepFrame(-1);
+          break;
+        case "step-frame-forward":
+          e.preventDefault();
+          handleStepFrame(1);
+          break;
+        case "jump-back":
+          e.preventDefault();
+          handleSeek(viewportRef.current.playheadSec - 1);
+          break;
+        case "jump-forward":
+          e.preventDefault();
+          handleSeek(viewportRef.current.playheadSec + 1);
+          break;
+        case "jump-start":
+          e.preventDefault();
+          handleSeek(0);
+          break;
+        case "jump-end":
+          e.preventDefault();
+          handleSeek(computeProjectDuration(projectRef.current));
+          break;
+        case "prev-cut":
+          e.preventDefault();
+          handleJumpEditPoint(-1);
+          break;
+        case "next-cut":
+          e.preventDefault();
+          handleJumpEditPoint(1);
+          break;
+        case "set-in-point":
+          e.preventDefault();
+          updateViewport({ inPointSec: viewportRef.current.playheadSec });
+          break;
+        case "set-out-point":
+          e.preventDefault();
+          updateViewport({ outPointSec: viewportRef.current.playheadSec });
+          break;
+        case "clear-in-out":
+          e.preventDefault();
+          updateViewport({ inPointSec: null, outPointSec: null });
+          break;
+        case "mode-select":
+          e.preventDefault();
+          updateViewport({ cursorMode: "select" });
+          break;
+        case "mode-blade":
+          e.preventDefault();
+          updateViewport({ cursorMode: "blade" });
+          break;
+        case "select-left-clips":
+          e.preventDefault();
+          updateViewport({
+            selectedClipIds: Object.values(projectRef.current.clips)
+              .filter(
+                (c) =>
+                  c.startTime + c.duration <=
+                  viewportRef.current.playheadSec + 0.01,
+              )
+              .map((c) => c.id),
+          });
+          break;
+        case "select-right-clips":
+          e.preventDefault();
+          updateViewport({
+            selectedClipIds: Object.values(projectRef.current.clips)
+              .filter(
+                (c) => c.startTime >= viewportRef.current.playheadSec - 0.01,
+              )
+              .map((c) => c.id),
+          });
+          break;
+        case "toggle-magnet":
+          e.preventDefault();
+          updateViewport({ magnetEnabled: !viewportRef.current.magnetEnabled });
+          break;
+        case "toggle-snapping":
+          e.preventDefault();
+          updateViewport({ snappingEnabled: !viewportRef.current.snappingEnabled });
+          break;
+        case "toggle-linkage":
+          e.preventDefault();
+          updateViewport({ linkageEnabled: !viewportRef.current.linkageEnabled });
+          break;
+        case "toggle-preview-axis":
+          e.preventDefault();
+          updateViewport({
+            previewAxisEnabled: !viewportRef.current.previewAxisEnabled,
+            previewAxisSec: null,
+          });
+          break;
+        case "split-selected":
+          e.preventDefault();
+          handleSplitSelected();
+          break;
+        case "split-all":
+          e.preventDefault();
+          handleSplitAll();
+          break;
+        case "ripple-trim-left":
+          e.preventDefault();
+          handleRippleTrimLeft();
+          break;
+        case "ripple-trim-right":
+          e.preventDefault();
+          handleRippleTrimRight();
+          break;
+        case "delete-selected":
+          e.preventDefault();
+          handleDeleteSelected(false);
+          break;
+        case "ripple-delete":
+          e.preventDefault();
+          handleDeleteSelected(true);
+          break;
+        case "extract-audio":
+          e.preventDefault();
+          handleExtractAudio();
+          break;
+        case "toggle-crop":
+          e.preventDefault();
+          setCropMode((v) => !v);
+          break;
+        case "toggle-mute-clip": {
+          e.preventDefault();
+          const selId = viewportRef.current.selectedClipIds[0];
+          const sel = selId ? projectRef.current.clips[selId] : undefined;
+          if (sel && (sel.kind === "video" || sel.kind === "audio")) {
+            commitDiscrete(
+              sel.audio.muted ? "Unmute Clip" : "Mute Clip",
+              updateClipProperties(projectRef.current, sel.id, {
+                audio: { muted: !sel.audio.muted },
+              }),
+            );
+          }
+          break;
+        }
+        case "add-marker":
+          e.preventDefault();
+          handleAddMarkerAt(viewportRef.current.playheadSec, false);
+          break;
+        case "add-marker-dialog":
+          e.preventDefault();
+          handleAddMarkerAt(viewportRef.current.playheadSec, true);
+          break;
+        case "next-marker": {
+          e.preventDefault();
+          const nextM = projectRef.current.markers.find(
+            (m) => m.timeSec > viewportRef.current.playheadSec + 0.015,
+          );
+          if (nextM) {
+            handleSeek(nextM.timeSec);
+            updateViewport({ selectedMarkerId: nextM.id });
+          }
+          break;
+        }
+        case "undo":
+          e.preventDefault();
+          handleUndo();
+          break;
+        case "redo":
+          e.preventDefault();
+          handleRedo();
+          break;
+        case "copy":
+          e.preventDefault();
+          handleCopy();
+          break;
+        case "cut":
+          e.preventDefault();
+          handleCut();
+          break;
+        case "paste":
+          e.preventDefault();
+          handlePaste();
+          break;
+        case "duplicate":
+          e.preventDefault();
+          handleDuplicate();
+          break;
+        case "select-all":
+          e.preventDefault();
+          updateViewport({
+            selectedClipIds: Object.values(projectRef.current.clips)
+              .filter((c) => !projectRef.current.tracks[c.trackId]?.locked)
+              .map((c) => c.id),
+          });
+          break;
+        case "group":
+          e.preventDefault();
+          handleGroup();
+          break;
+        case "ungroup":
+          e.preventDefault();
+          handleUngroup();
+          break;
+        case "zoom-in":
+          e.preventDefault();
+          handleZoomStep(1.25);
+          break;
+        case "zoom-out":
+          e.preventDefault();
+          handleZoomStep(0.8);
+          break;
+        case "zoom-fit":
+          e.preventDefault();
+          handleZoomToFit();
+          break;
+        case "escape":
+          if (cropMode) {
+            setCropMode(false);
+          } else if (
+            viewportRef.current.selectedClipIds.length > 0 ||
+            viewportRef.current.selectedTransitionId ||
+            viewportRef.current.selectedMarkerId
+          ) {
+            updateViewport({
+              selectedClipIds: [],
+              selectedTransitionId: null,
+              selectedMarkerId: null,
+            });
+          }
+          break;
       }
     };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     clip,
-    playhead,
-    resetTrim,
-    seekTo,
-    setInPoint,
-    setOutPoint,
-    togglePlay,
-    trimEnd,
-    trimStart,
+    commitDiscrete,
+    cropMode,
+    handleAddMarkerAt,
+    handleCopy,
+    handleCut,
+    handleDeleteSelected,
+    handleDuplicate,
+    handleExtractAudio,
+    handleGroup,
+    handleJumpEditPoint,
+    handlePaste,
+    handleRedo,
+    handleRippleTrimLeft,
+    handleRippleTrimRight,
+    handleSeek,
+    handleShuttle,
+    handleSplitAll,
+    handleSplitSelected,
+    handleStepFrame,
+    handleTogglePlay,
+    handleUndo,
+    handleUngroup,
+    handleZoomStep,
+    handleZoomToFit,
+    hiddenClipId,
+    updateViewport,
   ]);
+
+  // Export orchestration
+  const handleStartExport = useCallback(
+    async (
+      preset: StudioExportPreset,
+      useInOutRange: boolean,
+      replaceOriginal: boolean,
+    ) => {
+      if (!clip || isExporting) return;
+      setIsExporting(true);
+      setExportProgressPct(0);
+      setExportError(null);
+
+      try {
+        const currentProj = projectRef.current;
+        const payload = await buildTimelineExportPayload(currentProj, {
+          preset,
+          inPointSec: useInOutRange ? viewportRef.current.inPointSec : null,
+          outPointSec: useInOutRange ? viewportRef.current.outPointSec : null,
+          renderTextPngBytes: renderTextClipToPngBytes,
+          rasterizeTextClip: async (pngBytes, clipId) =>
+            await writeTempOverlayPng(`txt_${clipId}`, pngBytes),
+        });
+
+        const patch = projectToMetadataPatch(currentProj, clip);
+        const totalDur = Math.max(0.2, computeProjectDuration(currentProj));
+        const legacyParams: StudioExportParams = {
+          startSec: patch.trim_start_sec ?? 0,
+          endSec: patch.trim_end_sec ?? totalDur,
+          aspectRatio: toLegacyAspectRatio(currentProj.canvas.aspectRatio),
+          gameVolumePct: patch.game_volume_pct ?? 100,
+          gameMuted: patch.game_muted ?? false,
+          chatVolumePct: patch.chat_volume_pct ?? 100,
+          chatMuted: patch.chat_muted ?? false,
+          micVolumePct: patch.mic_volume_pct ?? 100,
+          micMuted: patch.mic_muted ?? false,
+          trackVolumes: patch.track_volumes,
+          trackMutes: patch.track_mutes,
+        };
+
+        const result = await onExport(
+          clip,
+          preset,
+          legacyParams,
+          payload,
+          replaceOriginal,
+        );
+        if (result) {
+          setLastExportResult(result);
+        }
+      } catch (err) {
+        setExportError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [clip, isExporting, onExport],
+  );
+
+  // Toolbar capability derivations
+  const selectedClips = useMemo(
+    () =>
+      viewport.selectedClipIds
+        .map((id) => displayProject.clips[id])
+        .filter((c): c is Clip => Boolean(c)),
+    [displayProject.clips, viewport.selectedClipIds],
+  );
+  const firstSelected = selectedClips[0];
+  const splittableAtPlayhead = useMemo(
+    () => Boolean(resolveTargetClipAtPlayhead(displayProject, viewport)),
+    [displayProject, resolveTargetClipAtPlayhead, viewport],
+  );
+
+  const reverseDisabledReason = useMemo(() => {
+    if (!firstSelected) return undefined;
+    if (firstSelected.kind !== "video" && firstSelected.kind !== "audio") {
+      return "Select a video or audio clip to reverse";
+    }
+    if (firstSelected.duration > 120) {
+      return "Clips over 120s must be split before reversing";
+    }
+    return undefined;
+  }, [firstSelected]);
+
+  const toolbarProps: TimelineToolbarProps = {
+    cursorMode: viewport.cursorMode,
+    onChangeCursorMode: (cursorMode) => updateViewport({ cursorMode }),
+    canUndo: history.past.length > 0,
+    canRedo: history.future.length > 0,
+    undoLabel: history.past[history.past.length - 1]?.label,
+    redoLabel: history.future[history.future.length - 1]?.label,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+
+    canSplit: splittableAtPlayhead,
+    canDeleteLeft: splittableAtPlayhead,
+    canDeleteRight: splittableAtPlayhead,
+    canDelete: selectedClips.length > 0 || Boolean(viewport.selectedMarkerId),
+    canRippleDelete: selectedClips.length > 0,
+    canFreeze: Boolean(
+      (firstSelected?.kind === "video" &&
+        viewport.playheadSec >= firstSelected.startTime &&
+        viewport.playheadSec <= firstSelected.startTime + firstSelected.duration) ||
+        resolveTargetClipAtPlayhead(displayProject, viewport)?.kind === "video",
+    ),
+    canReverse:
+      Boolean(firstSelected) &&
+      (firstSelected!.kind === "video" || firstSelected!.kind === "audio") &&
+      firstSelected!.duration <= 120 &&
+      !displayProject.tracks[firstSelected!.trackId]?.locked,
+    isReversedActive: Boolean(
+      firstSelected &&
+        (firstSelected.kind === "video" || firstSelected.kind === "audio") &&
+        firstSelected.reversed,
+    ),
+    isReversingBusy: Boolean(firstSelected && reversingClipIds.has(firstSelected.id)),
+    reverseDisabledReason,
+    canFlipH: Boolean(
+      firstSelected &&
+        (firstSelected.kind === "video" ||
+          firstSelected.kind === "image" ||
+          firstSelected.kind === "freeze" ||
+          firstSelected.kind === "text"),
+    ),
+    isFlipHActive: Boolean(
+      firstSelected &&
+        (firstSelected.kind === "video" ||
+          firstSelected.kind === "image" ||
+          firstSelected.kind === "freeze" ||
+          firstSelected.kind === "text") &&
+        firstSelected.transform.flipH,
+    ),
+    canRotate90: Boolean(
+      firstSelected &&
+        (firstSelected.kind === "video" ||
+          firstSelected.kind === "image" ||
+          firstSelected.kind === "freeze" ||
+          firstSelected.kind === "text"),
+    ),
+    canCrop: Boolean(
+      firstSelected &&
+        (firstSelected.kind === "video" ||
+          firstSelected.kind === "image" ||
+          firstSelected.kind === "freeze"),
+    ),
+    isCropActive: cropMode,
+    canExtractAudio: Boolean(
+      firstSelected &&
+        firstSelected.kind === "video" &&
+        !firstSelected.audioDetached,
+    ),
+    canGroup: selectedClips.length >= 2,
+    canUngroup: selectedClips.some((c) => Boolean(c.groupId)),
+
+    onSplit: handleSplitSelected,
+    onDeleteLeft: handleRippleTrimLeft,
+    onDeleteRight: handleRippleTrimRight,
+    onDelete: () => handleDeleteSelected(false),
+    onRippleDelete: () => handleDeleteSelected(true),
+    onAddMarker: () => handleAddMarkerAt(viewport.playheadSec, false),
+    onFreezeFrame: handleFreezeFrame,
+    onToggleReverse: () => void handleToggleReverse(),
+    onToggleFlipH: handleToggleFlipH,
+    onRotate90: handleRotate90,
+    onToggleCrop: () => setCropMode((v) => !v),
+    onExtractAudio: () => handleExtractAudio(),
+    onGroup: handleGroup,
+    onUngroup: handleUngroup,
+
+    previewAxisEnabled: viewport.previewAxisEnabled,
+    magnetEnabled: viewport.magnetEnabled,
+    snappingEnabled: viewport.snappingEnabled,
+    linkageEnabled: viewport.linkageEnabled,
+    onTogglePreviewAxis: () =>
+      updateViewport({
+        previewAxisEnabled: !viewport.previewAxisEnabled,
+        previewAxisSec: null,
+      }),
+    onToggleMagnet: () =>
+      updateViewport({ magnetEnabled: !viewport.magnetEnabled }),
+    onToggleSnapping: () =>
+      updateViewport({ snappingEnabled: !viewport.snappingEnabled }),
+    onToggleLinkage: () =>
+      updateViewport({ linkageEnabled: !viewport.linkageEnabled }),
+
+    pixelsPerSecond: viewport.pixelsPerSecond,
+    minPps,
+    maxPps: MAX_ZOOM_PPS,
+    onZoomToFit: handleZoomToFit,
+    onZoomOut: () => handleZoomStep(0.8),
+    onZoomIn: () => handleZoomStep(1.25),
+    onZoomChange: (nextPps) => {
+      const clamped = Math.max(minPps, Math.min(MAX_ZOOM_PPS, nextPps));
+      const scrollLeftPx = computeZoomScrollLeft(
+        viewport.playheadSec,
+        clamped,
+        viewport.viewportWidthPx * 0.5,
+      );
+      updateViewport({ pixelsPerSecond: clamped, scrollLeftPx });
+    },
+  };
 
   if (!clip) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-paper p-8 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-rule bg-paper-2 text-muted">
+      <div className="editor-studio flex flex-1 flex-col items-center justify-center gap-3 bg-editor-bg p-8 text-center text-ink">
+        <div className="flex h-12 w-12 items-center justify-center border border-rule bg-editor-panel-2 text-editor-accent">
           <Scissors className="h-5 w-5" aria-hidden="true" />
         </div>
         <h1 className="display-head text-lg text-ink">
-          Kein Clip für den Trimmer ausgewählt
+          No Clip Selected in Studio
         </h1>
         <p className="max-w-sm text-xs text-muted">
-          Importiere eine lokale Videodatei oder wähle einen aufgenommenen Clip
-          aus der Übersicht, um Audio-Spuren zu mischen und zu schneiden.
+          Select a clip from the library or import local video, audio, or image
+          files to begin multi-track editing.
         </p>
-        <div className="mt-2 flex items-center gap-2">
+        <div className="flex items-center gap-2 pt-1">
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex h-8 items-center rounded-xl border border-rule-2 bg-paper px-3.5 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
+            className="inline-flex h-8 items-center border border-rule-2 bg-editor-panel px-3 text-xs text-ink transition-colors hover:bg-editor-panel-3"
           >
-            Zur Startseite
+            Back to Library
           </button>
           <button
             type="button"
-            onClick={onTriggerImport}
-            className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-accent px-3.5 text-xs font-medium text-accent-ink transition-colors hover:bg-accent-2"
+            onClick={() => void handleImportMedia()}
+            className="inline-flex h-8 items-center gap-1.5 bg-editor-accent px-3 text-xs font-semibold text-accent-ink transition-opacity hover:opacity-90"
           >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            Video importieren
+            <span>Import Media</span>
           </button>
         </div>
       </div>
     );
   }
 
-  const handleSaveDetails = () => {
-    onSaveClipDetails(clip.id, {
-      title,
-      description,
-      aspect_ratio: aspectRatio,
-      trim_start_sec: roundTenth(trimStart),
-      trim_end_sec: roundTenth(trimEnd),
-      game_volume_pct: trackVolumes.game ?? 100,
-      game_muted: trackMutes.game ?? false,
-      chat_volume_pct: trackVolumes.chat ?? 100,
-      chat_muted: trackMutes.chat ?? false,
-      mic_volume_pct: trackVolumes.mic ?? 100,
-      mic_muted: trackMutes.mic ?? false,
-      track_volumes: trackVolumes,
-      track_mutes: trackMutes,
-    });
-  };
-
-  const handleExportClick = async () => {
-    setIsExporting(true);
-    handleSaveDetails();
-    try {
-      const exportTrackMutes: Record<string, boolean> = { ...trackMutes };
-      for (const role of streamRoles) {
-        const baseMuted = trackMutes[role] ?? false;
-        exportTrackMutes[role] =
-          baseMuted || (soloTrack !== null && soloTrack !== role);
-      }
-
-      const exportGameMuted =
-        exportTrackMutes.game ?? (soloTrack !== null && soloTrack !== "game");
-      const exportChatMuted =
-        exportTrackMutes.chat ?? (soloTrack !== null && soloTrack !== "chat");
-      const exportMicMuted =
-        exportTrackMutes.mic ?? (soloTrack !== null && soloTrack !== "mic");
-
-      const result = await onExport(clip, exportPreset, {
-        startSec: trimStart,
-        endSec: Math.max(trimStart + MIN_TRIM_SEC, trimEnd),
-        aspectRatio,
-        gameVolumePct: trackVolumes.game ?? 100,
-        gameMuted: exportGameMuted,
-        chatVolumePct: trackVolumes.chat ?? 100,
-        chatMuted: exportChatMuted,
-        micVolumePct: trackVolumes.mic ?? 100,
-        micMuted: exportMicMuted,
-        trackVolumes,
-        trackMutes: exportTrackMutes,
-      });
-      if (result) {
-        setLastExport(result);
-      }
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
-  const timelineTracks: TimelineAudioTrack[] = streamRoles.map((role, idx) => ({
-    role,
-    label: formatTrackLabel(role),
-    volume: trackVolumes[role] ?? 100,
-    muted: trackMutes[role] ?? false,
-    wave: trackWaveforms[idx] ?? [],
-  }));
-
-  const handleChangeTrackVolume = (role: AudioTrackRole, vol: number) => {
-    setTrackVolumes((prev) => ({ ...prev, [role]: vol }));
-  };
-
-  const handleCommitTrackVolume = (role: AudioTrackRole, vol: number) => {
-    const nextVolumes = { ...trackVolumes, [role]: vol };
-    setTrackVolumes(nextVolumes);
-    onSaveClipDetails(clip.id, {
-      track_volumes: nextVolumes,
-      ...(role === "game" ? { game_volume_pct: vol } : {}),
-      ...(role === "chat" ? { chat_volume_pct: vol } : {}),
-      ...(role === "mic" ? { mic_volume_pct: vol } : {}),
-    });
-  };
-
-  const handleToggleTrackMute = (role: AudioTrackRole) => {
-    const nextMuted = !(trackMutes[role] ?? false);
-    const nextMutes = { ...trackMutes, [role]: nextMuted };
-    setTrackMutes(nextMutes);
-    onSaveClipDetails(clip.id, {
-      track_mutes: nextMutes,
-      ...(role === "game" ? { game_muted: nextMuted } : {}),
-      ...(role === "chat" ? { chat_muted: nextMuted } : {}),
-      ...(role === "mic" ? { mic_muted: nextMuted } : {}),
-    });
-  };
-
-  const audioTrackCount = clip.audioTracks ?? 0;
-  const isTrimModified = trimStart > 0.05 || trimEnd < safeDuration - 0.05;
-  const frameStep = 1 / Math.max(24, clip.fps || 60);
+  const activeFilterPreset: StudioFilterPresetId | null =
+    firstSelected &&
+    (firstSelected.kind === "video" ||
+      firstSelected.kind === "image" ||
+      firstSelected.kind === "freeze" ||
+      firstSelected.kind === "adjustment")
+      ? firstSelected.adjustments.filterPreset
+      : null;
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden bg-paper">
-      {/* Hidden synchronized secondary audio track preview elements */}
-      {audioPreviewUrls.map((url, idx) =>
-        idx > 0 && url ? (
-          <audio
-            key={`${clip.id}-audio-${idx}`}
-            ref={(el) => {
-              secondaryAudioRefs.current[idx] = el;
-            }}
-            src={url}
-            preload="auto"
-            onCanPlay={(e) => {
-              const audio = e.currentTarget;
-              const role = streamRoles[idx] ?? `Spur ${idx + 1}`;
-              const cfg = effectiveRoleAudio(role);
-              audio.muted = cfg.muted;
-              audio.volume = cfg.volume;
-              audio.playbackRate = playbackRate;
-              const video = videoRef.current;
-              if (video && !video.paused && audio.paused) {
-                audio.currentTime = video.currentTime;
-                void audio.play().catch(() => {});
-              }
-            }}
-          />
-        ) : null,
-      )}
-
-      {/* Streamlined Top Editor Bar (44px) */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-rule bg-paper-2 px-3 text-xs">
-        <div className="flex min-w-0 items-center gap-2">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex h-7 items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            Zurück
-          </button>
-
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              disabled={!hasPrev}
-              onClick={onPrevClip}
-              title="Vorheriger Clip"
-              aria-label="Vorheriger Clip"
-              className="flex h-7 w-7 items-center justify-center rounded-xl border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              disabled={!hasNext}
-              onClick={onNextClip}
-              title="Nächster Clip"
-              aria-label="Nächster Clip"
-              className="flex h-7 w-7 items-center justify-center rounded-xl border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <ChevronRight className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
-
-          <div className="flex min-w-0 items-center gap-2 border-l border-rule pl-2.5">
-            <span className="truncate font-medium text-ink">
-              {title || clip.title}
-            </span>
-            <span className="hidden shrink-0 border-l border-rule pl-2 text-muted sm:inline">
-              {clip.game}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={() =>
-              onSaveClipDetails(clip.id, { is_favorite: !clip.isFavorite })
+    <EditorWorkspace
+      projectName={displayProject.name}
+      onRenameProject={(name) =>
+        commitDiscrete("Rename Project", { ...projectRef.current, name })
+      }
+      saveStatusText={saveStatusText}
+      onSaveProject={() => {
+        const patch = projectToMetadataPatch(projectRef.current, clip);
+        onSaveClipDetails(clip.id, patch);
+        void saveEditorProject(clip.id, JSON.stringify(projectRef.current)).then(
+          () => setSaveStatusText("Saved"),
+        );
+      }}
+      hasPrevClip={hasPrev}
+      hasNextClip={hasNext}
+      onPrevClip={onPrevClip}
+      onNextClip={onNextClip}
+      onBack={onBack}
+      canUndo={history.past.length > 0}
+      canRedo={history.future.length > 0}
+      onUndo={handleUndo}
+      onRedo={handleRedo}
+      isExporting={isExporting}
+      exportProgressPct={exportProgressPct}
+      exportError={exportError}
+      lastExportFileName={lastExportResult?.file_name ?? null}
+      hasInOutRange={
+        viewport.inPointSec !== null &&
+        viewport.outPointSec !== null &&
+        viewport.outPointSec > viewport.inPointSec
+      }
+      projectDurationSec={projectDurationSec}
+      onStartExport={(preset, useInOut, replaceOriginal) =>
+        void handleStartExport(preset, useInOut, replaceOriginal)
+      }
+      onRevealLastExport={
+        lastExportResult
+          ? () => onRevealFile(lastExportResult.output_path)
+          : undefined
+      }
+      assetPanel={
+        <AssetToolPanel
+          assets={displayProject.assets}
+          libraryClips={libraryClips}
+          activeFilterPreset={activeFilterPreset}
+          onImportMedia={() => void handleImportMedia()}
+          onAddAssetToTimeline={handleAddAssetToTimeline}
+          onAddLibraryClipToTimeline={(lc) => handleAddLibraryClipToTimeline(lc)}
+          onAddTextPreset={(preset) => handleAddTextPreset(preset)}
+          onApplyTransition={(type, dur) => handleApplyTransition(type, dur)}
+          onApplyFilterPreset={handleApplyFilterPreset}
+          onAddAdjustmentLayer={(preset) => handleAddAdjustmentLayer(preset)}
+        />
+      }
+      playerPanel={
+        <PlayerMonitor
+          project={displayProject}
+          playbackEngine={playbackEngine}
+          playheadSec={viewport.playheadSec}
+          isPlaying={viewport.isPlaying}
+          shuttleRate={viewport.shuttleRate}
+          magnification={viewport.previewMagnification}
+          onChangeMagnification={(previewMagnification) =>
+            updateViewport({ previewMagnification })
+          }
+          previewMuted={previewMuted}
+          onTogglePreviewMute={() => setPreviewMuted((v) => !v)}
+          selectedClipIds={viewport.selectedClipIds}
+          cropMode={cropMode}
+          snappingEnabled={viewport.snappingEnabled}
+          hiddenClipId={hiddenClipId}
+          onSeek={handleSeek}
+          onStepFrame={handleStepFrame}
+          onTogglePlay={handleTogglePlay}
+          onChangeAspectRatio={(aspectRatio) =>
+            commitDiscrete(
+              `Format ${aspectRatio}`,
+              updateCanvasSettings(projectRef.current, { aspectRatio }),
+            )
+          }
+          onCaptureSnapshot={() => {
+            const ph = viewportRef.current.playheadSec;
+            const mainTrack = projectRef.current.tracks["V1"];
+            const activeV1 = (mainTrack?.clipIds ?? [])
+              .map((id) => projectRef.current.clips[id])
+              .find(
+                (c) =>
+                  c &&
+                  c.kind === "video" &&
+                  ph >= c.startTime &&
+                  ph <= c.startTime + c.duration,
+              );
+            const sourceSec =
+              activeV1 && activeV1.kind === "video"
+                ? activeV1.reversed
+                  ? activeV1.sourceOut - (ph - activeV1.startTime) * activeV1.speed
+                  : activeV1.sourceIn + (ph - activeV1.startTime) * activeV1.speed
+                : ph;
+            return onCaptureSnapshot(clip, Math.max(0, sourceSec));
+          }}
+          onExitCropMode={() => setCropMode(false)}
+          onBeginTransformDrag={handleBeginTransaction}
+          onPreviewTransform={handlePreviewTransform}
+          onCommitTransformDrag={handleCommitTransformDrag}
+          onCancelTransformDrag={handleCancelTransaction}
+          onStartInlineTextEdit={(clipId) => {
+            setHiddenClipId(clipId);
+            playbackEngine.setHiddenClipId(clipId);
+          }}
+          onCommitInlineTextEdit={(clipId, newText) => {
+            setHiddenClipId(null);
+            playbackEngine.setHiddenClipId(null);
+            commitDiscrete(
+              "Edit Text",
+              updateClipProperties(projectRef.current, clipId, {
+                style: { content: newText },
+              }),
+            );
+          }}
+          onCancelInlineTextEdit={() => {
+            setHiddenClipId(null);
+            playbackEngine.setHiddenClipId(null);
+          }}
+        />
+      }
+      inspectorPanel={
+        <DetailsInspector
+          project={displayProject}
+          viewport={viewport}
+          sourceClip={clip}
+          reversingClipIds={reversingClipIds}
+          isInteractiveCrop={cropMode}
+          onToggleInteractiveCrop={() => setCropMode((v) => !v)}
+          onBeginTransaction={handleBeginTransaction}
+          onPreviewProject={(nextProject) =>
+            updateViewport({ activeDragDraft: nextProject })
+          }
+          onCommitTransaction={handleCommitTransaction}
+          onCancelTransaction={handleCancelTransaction}
+          onCommitDiscrete={commitDiscrete}
+          onSelectClip={(clipId) =>
+            updateViewport({
+              selectedClipIds: [clipId],
+              selectedTransitionId: null,
+              selectedMarkerId: null,
+            })
+          }
+          onClearSelection={() =>
+            updateViewport({
+              selectedClipIds: [],
+              selectedTransitionId: null,
+              selectedMarkerId: null,
+            })
+          }
+          onSeekToTime={handleSeek}
+          onExtractAudio={(clipId) => handleExtractAudio(clipId)}
+          onToggleReverse={(clipId) => void handleToggleReverse(clipId)}
+          onSaveClipDetails={(patch) => {
+            if (patch.title) {
+              setProject((curr) => ({ ...curr, name: patch.title! }));
             }
-            title={clip.isFavorite ? "Favorit entfernen" : "Als Favorit markieren"}
-            aria-label={
-              clip.isFavorite ? "Favorit entfernen" : "Als Favorit markieren"
+            onSaveClipDetails(clip.id, patch);
+          }}
+        />
+      }
+      timelinePanel={
+        <TimelinePanel
+          project={project}
+          displayProject={displayProject}
+          viewport={viewport}
+          toolbarProps={toolbarProps}
+          reversingClipIds={reversingClipIds}
+          canPaste={clipboard.length > 0}
+          mediaCache={sharedMediaCache}
+          onUpdateViewport={updateViewport}
+          onBeginScrub={() => playbackEngine.beginScrub()}
+          onScrubTo={(timeSec) => {
+            playbackEngine.seek(timeSec, true);
+            setViewport((prev) => ({ ...prev, playheadSec: timeSec }));
+          }}
+          onEndScrub={(timeSec) => {
+            playbackEngine.endScrub(timeSec);
+            setViewport((prev) => ({ ...prev, playheadSec: timeSec }));
+          }}
+          onBeginTransaction={handleBeginTransaction}
+          onCommitTransaction={handleCommitTransaction}
+          onCancelTransaction={handleCancelTransaction}
+          onSelectClips={(selectedClipIds) =>
+            updateViewport({
+              selectedClipIds,
+              selectedTransitionId: null,
+              selectedMarkerId: null,
+            })
+          }
+          onSelectTransition={(selectedTransitionId) =>
+            updateViewport({
+              selectedTransitionId,
+              selectedClipIds: [],
+              selectedMarkerId: null,
+            })
+          }
+          onSelectMarker={(selectedMarkerId) =>
+            updateViewport({
+              selectedMarkerId,
+              selectedClipIds: [],
+              selectedTransitionId: null,
+            })
+          }
+          onSplitClipAt={handleSplitClipAt}
+          onAddTrack={(kind: TrackKind) =>
+            commitDiscrete(`Add ${kind} track`, addTrack(projectRef.current, kind))
+          }
+          onToggleTrackProp={(trackId, prop) => {
+            const tr = projectRef.current.tracks[trackId];
+            if (!tr) return;
+            commitDiscrete(
+              `Toggle track ${prop}`,
+              updateTrackState(projectRef.current, trackId, { [prop]: !tr[prop] }),
+            );
+          }}
+          onContextAction={(action, contextTimeSec, targetClipId, targetMarkerId) => {
+            switch (action) {
+              case "split":
+                if (targetClipId) {
+                  handleSplitClipAt(targetClipId, viewportRef.current.playheadSec);
+                }
+                break;
+              case "copy":
+                handleCopy();
+                break;
+              case "cut":
+                handleCut();
+                break;
+              case "paste":
+                handlePaste(contextTimeSec);
+                break;
+              case "duplicate":
+                handleDuplicate();
+                break;
+              case "delete":
+                handleDeleteSelected(false);
+                break;
+              case "ripple-delete":
+                handleDeleteSelected(true);
+                break;
+              case "extract-audio":
+                handleExtractAudio(targetClipId);
+                break;
+              case "freeze":
+                if (targetClipId) {
+                  const next = insertFreezeFrame(
+                    projectRef.current,
+                    targetClipId,
+                    viewportRef.current.playheadSec,
+                    2.0,
+                  );
+                  commitDiscrete("Insert Freeze Frame", next);
+                }
+                break;
+              case "reverse":
+                void handleToggleReverse(targetClipId);
+                break;
+              case "group":
+                handleGroup();
+                break;
+              case "ungroup":
+                handleUngroup();
+                break;
+              case "add-marker":
+                handleAddMarkerAt(contextTimeSec, false);
+                break;
+              case "delete-marker":
+                if (targetMarkerId) {
+                  commitDiscrete(
+                    "Delete Marker",
+                    deleteMarker(projectRef.current, targetMarkerId),
+                  );
+                  updateViewport({ selectedMarkerId: null });
+                }
+                break;
             }
-            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border transition-colors ${
-              clip.isFavorite
-                ? "border-warning bg-warning-soft text-warning"
-                : "border-rule bg-paper text-muted hover:bg-paper-3 hover:text-ink"
-            }`}
-          >
-            <Star
-              className={`h-3.5 w-3.5 ${clip.isFavorite ? "fill-current" : ""}`}
-              aria-hidden="true"
-            />
-          </button>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2.5">
-          <span className="hidden text-muted tabular-nums md:inline">
-            {clip.resolution}
-          </span>
-          <span className="hidden border-l border-rule pl-2.5 text-muted tabular-nums md:inline">
-            {clip.fps} FPS
-          </span>
-          <span className="hidden border-l border-rule pl-2.5 text-muted tabular-nums lg:inline">
-            {clip.sizeMb} MB
-          </span>
-          <span
-            className={`hidden border-l border-rule pl-2.5 tabular-nums sm:inline ${
-              audioTrackCount > 0 ? "text-success" : "text-warning"
-            }`}
-          >
-            {audioTrackCount === 1
-              ? "1 Tonspur"
-              : audioTrackCount > 1
-                ? `${audioTrackCount} Tonspuren`
-                : "Kein Ton"}
-          </span>
-
-          {clip.filePath && (
-            <button
-              type="button"
-              onClick={() => onRevealFile(clip.filePath!)}
-              title="Quelldatei im Explorer öffnen"
-              aria-label="Quelldatei im Explorer öffnen"
-              className="flex h-7 w-7 items-center justify-center rounded-xl border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
-            >
-              <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setInspectorOpen((o) => !o)}
-            title={
-              inspectorOpen ? "Export-Leiste ausblenden" : "Export-Leiste einblenden"
-            }
-            aria-label={
-              inspectorOpen ? "Export-Leiste ausblenden" : "Export-Leiste einblenden"
-            }
-            className="flex h-7 items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-2.5 text-xs text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
-          >
-            {inspectorOpen ? (
-              <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <PanelRightOpen className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span className="hidden xl:inline">Export</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Main Middle Area: Clean Video Stage + Right Inspector */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Unobstructed Video Stage */}
-        <div
-          ref={stageRef}
-          className="relative flex min-w-0 flex-1 items-center justify-center bg-paper p-3"
-        >
-          <div className="relative flex h-full max-h-full w-full items-center justify-center overflow-hidden rounded-xl border border-rule bg-frame">
-            {clip.videoUrl ? (
-              <video
-                ref={videoRef}
-                src={clip.videoUrl}
-                poster={clip.thumbnailUrl}
-                playsInline
-                onClick={togglePlay}
-                onPlay={() => {
-                  syncSecondaryAudioTime(videoRef.current?.currentTime ?? 0);
-                  syncSecondaryAudioPlayback(true);
-                  setIsPlaying(true);
-                }}
-                onPause={() => {
-                  syncSecondaryAudioPlayback(false);
-                  setIsPlaying(false);
-                }}
-                onEnded={() => {
-                  syncSecondaryAudioPlayback(false);
-                  setIsPlaying(false);
-                }}
-                className="max-h-full max-w-full cursor-pointer object-contain"
-              />
-            ) : (
-              <div className="flex flex-col items-center gap-2 text-muted">
-                <Film className="h-10 w-10" aria-hidden="true" />
-                <span className="text-xs">Keine Videovorschau geladen</span>
-              </div>
-            )}
-
-            {/* 9:16 Live Vertical Crop Guide Overlay */}
-            {aspectRatio === "9:16" && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <div className="h-full flex-1 bg-scrim" />
-                <div className="aspect-[9/16] h-full border-x-2 border-accent" />
-                <div className="h-full flex-1 bg-scrim" />
-              </div>
-            )}
-
-            {clip.videoUrl && !isPlaying && (
-              <button
-                type="button"
-                onClick={togglePlay}
-                aria-label="Abspielen"
-                className="absolute inset-0 flex items-center justify-center bg-transparent transition-colors hover:bg-scrim-soft"
-              >
-                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-accent text-accent-ink transition-colors hover:bg-accent-2">
-                  <Play
-                    className="h-5 w-5 translate-x-[1px] fill-current"
-                    aria-hidden="true"
-                  />
-                </span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        {inspectorOpen && (
-          <EditorInspector
-            clip={clip}
-            aspectRatio={aspectRatio}
-            title={title}
-            description={description}
-            exportPreset={exportPreset}
-            trimDurationSec={Math.max(0, trimEnd - trimStart)}
-            isExporting={isExporting}
-            canExport={Boolean(clip.filePath) && trimEnd > trimStart}
-            lastExport={lastExport}
-            onChangeAspectRatio={(mode) => {
-              setAspectRatio(mode);
-              onSaveClipDetails(clip.id, { aspect_ratio: mode });
-            }}
-            onChangeTitle={setTitle}
-            onChangeDescription={setDescription}
-            onCommitDetails={handleSaveDetails}
-            onChangeExportPreset={setExportPreset}
-            onExport={() => void handleExportClick()}
-            onRevealFile={onRevealFile}
-          />
-        )}
-      </div>
-
-      {/* Studio Transport & Cut Toolbar (3 Zones) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rule bg-paper-2 px-3 py-2">
-        {/* Left Zone: Precision In / Out Controls */}
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <div className="flex items-center overflow-hidden rounded-xl border border-rule-2 bg-paper">
-            <button
-              type="button"
-              onClick={() => setInPoint(playhead)}
-              title="Startpunkt auf Abspielposition setzen (I)"
-              className="h-7 bg-paper-3 px-2 font-medium text-accent transition-colors hover:bg-accent hover:text-accent-ink"
-            >
-              In
-            </button>
-            <button
-              type="button"
-              onClick={() => setInPoint(trimStart - 0.1)}
-              title="In 0.1s zurück"
-              aria-label="Startpunkt 0.1 Sekunden zurück"
-              className="flex h-7 w-5 items-center justify-center border-l border-rule text-muted transition-colors hover:bg-paper-3 hover:text-ink"
-            >
-              <ChevronLeft className="h-3 w-3" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={() => seekTo(trimStart)}
-              title="Zum Startpunkt springen"
-              className="h-7 px-2 text-ink tabular-nums transition-colors hover:bg-paper-3"
-            >
-              {formatTimecode(trimStart)}
-            </button>
-            <button
-              type="button"
-              onClick={() => setInPoint(trimStart + 0.1)}
-              title="In 0.1s vor"
-              aria-label="Startpunkt 0.1 Sekunden vor"
-              className="flex h-7 w-5 items-center justify-center border-l border-rule text-muted transition-colors hover:bg-paper-3 hover:text-ink"
-            >
-              <ChevronRight className="h-3 w-3" aria-hidden="true" />
-            </button>
-          </div>
-
-          <div className="flex items-center overflow-hidden rounded-xl border border-rule-2 bg-paper">
-            <button
-              type="button"
-              onClick={() => setOutPoint(playhead)}
-              title="Endpunkt auf Abspielposition setzen (O)"
-              className="h-7 bg-paper-3 px-2 font-medium text-accent transition-colors hover:bg-accent hover:text-accent-ink"
-            >
-              Out
-            </button>
-            <button
-              type="button"
-              onClick={() => setOutPoint(trimEnd - 0.1)}
-              title="Out 0.1s zurück"
-              aria-label="Endpunkt 0.1 Sekunden zurück"
-              className="flex h-7 w-5 items-center justify-center border-l border-rule text-muted transition-colors hover:bg-paper-3 hover:text-ink"
-            >
-              <ChevronLeft className="h-3 w-3" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={() => seekTo(trimEnd)}
-              title="Zum Endpunkt springen"
-              className="h-7 px-2 text-ink tabular-nums transition-colors hover:bg-paper-3"
-            >
-              {formatTimecode(trimEnd)}
-            </button>
-            <button
-              type="button"
-              onClick={() => setOutPoint(trimEnd + 0.1)}
-              title="Out 0.1s vor"
-              aria-label="Endpunkt 0.1 Sekunden vor"
-              className="flex h-7 w-5 items-center justify-center border-l border-rule text-muted transition-colors hover:bg-paper-3 hover:text-ink"
-            >
-              <ChevronRight className="h-3 w-3" aria-hidden="true" />
-            </button>
-          </div>
-
-          <span className="rounded-xl border border-rule bg-paper px-2.5 py-1 text-ink-2 tabular-nums">
-            {formatTimecode(Math.max(0, trimEnd - trimStart))}
-          </span>
-
-          <button
-            type="button"
-            disabled={!isTrimModified}
-            onClick={resetTrim}
-            title="Schnitt auf gesamten Clip zurücksetzen (R)"
-            className="inline-flex h-7 items-center gap-1 rounded-xl border border-rule-2 bg-paper px-2 text-xs text-muted transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <RotateCcw className="h-3 w-3" aria-hidden="true" />
-            Reset
-          </button>
-        </div>
-
-        {/* Center Zone: Playback Transport */}
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => seekTo(trimStart)}
-            title="Zum Startpunkt springen (Pos1)"
-            aria-label="Zum Startpunkt springen"
-            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
-          >
-            <SkipBack className="h-4 w-4" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => seekTo(playhead - frameStep)}
-            title="1 Frame zurück (Pfeil links)"
-            aria-label="1 Frame zurück"
-            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
-          >
-            <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={togglePlay}
-            title={isPlaying ? "Pause (Leertaste)" : "Abspielen (Leertaste)"}
-            aria-label={isPlaying ? "Pause" : "Abspielen"}
-            className="flex h-8 w-9 items-center justify-center rounded-xl bg-ink text-paper transition-colors hover:bg-ink-2"
-          >
-            {isPlaying ? (
-              <Pause className="h-4 w-4 fill-current" aria-hidden="true" />
-            ) : (
-              <Play
-                className="h-4 w-4 translate-x-[1px] fill-current"
-                aria-hidden="true"
-              />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => seekTo(playhead + frameStep)}
-            title="1 Frame vor (Pfeil rechts)"
-            aria-label="1 Frame vor"
-            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
-          >
-            <ChevronRight className="h-4 w-4" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => seekTo(trimEnd)}
-            title="Zum Endpunkt springen (Ende)"
-            aria-label="Zum Endpunkt springen"
-            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
-          >
-            <SkipForward className="h-4 w-4" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setLoopSelection((l) => !l)}
-            title={
-              loopSelection
-                ? "Auswahl wiederholen: AN"
-                : "Auswahl wiederholen: AUS"
-            }
-            aria-label="Auswahl wiederholen"
-            aria-pressed={loopSelection}
-            className={`ml-1 flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
-              loopSelection
-                ? "border-accent bg-accent-soft text-accent"
-                : "border-rule bg-paper text-muted hover:bg-paper-3 hover:text-ink"
-            }`}
-          >
-            <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setPlaybackSpeedIdx((idx) => (idx + 1) % SPEED_OPTIONS.length)
-            }
-            title="Wiedergabegeschwindigkeit umschalten"
-            className="flex h-8 items-center justify-center rounded-xl border border-rule bg-paper px-2 text-xs font-medium text-ink-2 tabular-nums transition-colors hover:bg-paper-3 hover:text-ink"
-          >
-            {playbackRate}×
-          </button>
-        </div>
-
-        {/* Right Zone: Quick Tools */}
-        <div className="relative flex items-center gap-1.5">
-          <span className="hidden pr-1 text-xs text-muted xl:inline">
-            Gespeichert
-          </span>
-
-          <button
-            type="button"
-            disabled={!clip.filePath}
-            onClick={() => void onCaptureSnapshot(clip, playhead)}
-            title="Frame-Snapshot als PNG speichern"
-            aria-label="Frame-Snapshot als PNG speichern"
-            className="flex h-8 w-8 items-center justify-center rounded-xl border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMasterMuted((m) => !m)}
-            title={masterMuted ? "Ton aktivieren (M)" : "Ton stummschalten (M)"}
-            aria-label={masterMuted ? "Ton aktivieren" : "Ton stummschalten"}
-            className="flex h-8 w-8 items-center justify-center rounded-xl border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
-          >
-            {masterMuted ? (
-              <VolumeX className="h-3.5 w-3.5 text-error" aria-hidden="true" />
-            ) : (
-              <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              void stageRef.current?.requestFullscreen().catch(() => {})
-            }
-            title="Vollbild"
-            aria-label="Vollbild"
-            className="flex h-8 w-8 items-center justify-center rounded-xl border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
-          >
-            <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShortcutsOpen((open) => !open)}
-            title="Tastenkürzel anzeigen"
-            aria-label="Tastenkürzel anzeigen"
-            aria-expanded={shortcutsOpen}
-            className={`flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
-              shortcutsOpen
-                ? "border-accent bg-accent-soft text-accent"
-                : "border-rule bg-paper text-ink-2 hover:bg-paper-3 hover:text-ink"
-            }`}
-          >
-            <Keyboard className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-
-          {shortcutsOpen && (
-            <div className="absolute right-0 bottom-10 z-40 w-64 rounded-2xl border border-rule-2 bg-paper-3 p-3.5 text-xs shadow-card">
-              <div className="mb-2 font-medium text-ink">
-                Editor Tastenkürzel
-              </div>
-              <div className="space-y-1 text-ink-2">
-                <div className="flex justify-between">
-                  <span>Start / Pause</span>
-                  <span className="text-ink tabular-nums">Leertaste / K</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>In / Out setzen</span>
-                  <span className="text-ink tabular-nums">I / O</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>1 Frame vor / zurück</span>
-                  <span className="text-ink tabular-nums">Pfeile</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>1s vor / zurück</span>
-                  <span className="text-ink tabular-nums">Shift + Pfeile</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>5s vor / zurück</span>
-                  <span className="text-ink tabular-nums">J / L</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Stumm umschalten</span>
-                  <span className="text-ink tabular-nums">M</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Schnitt zurücksetzen</span>
-                  <span className="text-ink tabular-nums">R</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Timeline Zoom</span>
-                  <span className="text-ink tabular-nums">Strg + Rad</span>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      <EditorTimeline
-        durationSec={clip.durationSec}
-        safeDuration={safeDuration}
-        playhead={playhead}
-        trimStart={trimStart}
-        trimEnd={trimEnd}
-        filmstripUrl={filmstripUrl}
-        soloTrack={soloTrack}
-        tracks={timelineTracks}
-        onSeek={seekTo}
-        onChangeTrimStart={setTrimStart}
-        onChangeTrimEnd={setTrimEnd}
-        onCommitTrim={commitTrim}
-        onToggleSoloTrack={(role) =>
-          setSoloTrack((prev) => (prev === role ? null : role))
-        }
-        onChangeTrackVolume={handleChangeTrackVolume}
-        onCommitTrackVolume={handleCommitTrackVolume}
-        onToggleTrackMute={handleToggleTrackMute}
-      />
-    </div>
+          }}
+          onDropAssetPayload={handleDropAssetPayload}
+          onDropExternalFiles={(files, ctx) => void handleDropExternalFiles(files, ctx)}
+        />
+      }
+    />
   );
 }

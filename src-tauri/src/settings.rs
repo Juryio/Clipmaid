@@ -298,22 +298,35 @@ fn probe_cache_file_path_in(dir: &Path) -> PathBuf {
     dir.join("probe_cache.json")
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+pub fn projects_dir() -> PathBuf {
+    config_dir().join("projects")
+}
+
+fn sanitize_project_id(project_id: &str) -> Result<String, String> {
+    let cleaned: String = project_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        return Err("Invalid editor project ID".to_string());
+    }
+    Ok(cleaned)
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             format!(
-                "Failed to create config directory '{}': {e}",
+                "Failed to create directory '{}': {e}",
                 parent.display()
             )
         })?;
     }
 
-    let json = serde_json::to_string_pretty(value)
-        .map_err(|e| format!("Failed to serialize JSON for '{}': {e}", path.display()))?;
-
     let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, json.as_bytes())
-        .map_err(|e| format!("Failed to write temp config '{}': {e}", tmp_path.display()))?;
+    fs::write(&tmp_path, content.as_bytes())
+        .map_err(|e| format!("Failed to write temp file '{}': {e}", tmp_path.display()))?;
 
     #[cfg(target_os = "windows")]
     {
@@ -341,16 +354,22 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
         }
-        .map_err(|e| format!("Failed to finalize config '{}': {e}", path.display()))?;
+        .map_err(|e| format!("Failed to finalize file '{}': {e}", path.display()))?;
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         fs::rename(&tmp_path, path)
-            .map_err(|e| format!("Failed to finalize config '{}': {e}", path.display()))?;
+            .map_err(|e| format!("Failed to finalize file '{}': {e}", path.display()))?;
     }
 
     Ok(())
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("Failed to serialize JSON for '{}': {e}", path.display()))?;
+    write_text_atomic(path, &json)
 }
 
 pub fn load_settings_from(dir: &Path) -> ClipmaidSettings {
@@ -411,6 +430,43 @@ pub fn load_probe_cache() -> ProbeCacheStore {
 
 pub fn save_probe_cache(cache: &ProbeCacheStore) -> Result<(), String> {
     save_probe_cache_to(&config_dir(), cache)
+}
+
+pub fn save_editor_project_json_in(
+    dir: &Path,
+    project_id: &str,
+    project_json: &str,
+) -> Result<String, String> {
+    let safe_id = sanitize_project_id(project_id)?;
+    serde_json::from_str::<serde_json::Value>(project_json)
+        .map_err(|e| format!("Invalid editor project JSON: {e}"))?;
+    let path = dir.join(format!("{safe_id}.json"));
+    write_text_atomic(&path, project_json)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+pub fn load_editor_project_json_in(
+    dir: &Path,
+    project_id: &str,
+) -> Result<Option<String>, String> {
+    let safe_id = sanitize_project_id(project_id)?;
+    let path = dir.join(format!("{safe_id}.json"));
+    match fs::read_to_string(&path) {
+        Ok(content) => Ok(Some(content)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "Failed to read editor project '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+pub fn save_editor_project_json(project_id: &str, project_json: &str) -> Result<String, String> {
+    save_editor_project_json_in(&projects_dir(), project_id, project_json)
+}
+
+pub fn load_editor_project_json(project_id: &str) -> Result<Option<String>, String> {
+    load_editor_project_json_in(&projects_dir(), project_id)
 }
 
 #[cfg(test)]
@@ -567,5 +623,30 @@ mod tests {
         let entry = parsed.get("d:/clips/match.mp4").expect("entry exists");
         assert_eq!(entry.trim_start_sec, Some(3.0));
         assert_eq!(entry.trim_end_sec, Some(18.0));
+    }
+
+    #[test]
+    fn editor_project_json_roundtrip_and_sanitization() {
+        let dir = unique_test_dir("projects");
+        let json = r#"{"id":"proj_1","version":1,"name":"Clutch"}"#;
+        let saved_path = save_editor_project_json_in(&dir, "proj_1", json)
+            .expect("save_editor_project_json_in should succeed");
+        assert!(Path::new(&saved_path).is_file());
+
+        let loaded = load_editor_project_json_in(&dir, "proj_1")
+            .expect("load should succeed")
+            .expect("project should exist");
+        assert_eq!(loaded, json);
+
+        assert_eq!(
+            load_editor_project_json_in(&dir, "missing_proj").expect("missing ok"),
+            None
+        );
+
+        // Traversal characters are stripped cleanly, empty ID errors
+        assert!(save_editor_project_json_in(&dir, "../../..", json).is_err());
+        assert!(save_editor_project_json_in(&dir, "proj_1", "not-json").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -8,7 +8,8 @@ import {
 } from "react";
 import { Star, Upload } from "lucide-react";
 import { ClipCard } from "./components/ClipCard";
-import { EditorView } from "./components/EditorView";
+import { ClipPreviewModal } from "./components/ClipPreviewModal";
+import { EditorView, type StudioExportParams } from "./components/EditorView";
 import { LibraryView } from "./components/LibraryView";
 import { LiveSessionHero } from "./components/LiveSessionHero";
 import { RightPanel } from "./components/RightPanel";
@@ -16,10 +17,12 @@ import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { StorageCard } from "./components/StorageCard";
 import { TopBar } from "./components/TopBar";
+import { isTauri } from "@tauri-apps/api/core";
 import {
   captureFrameSnapshot,
   cleanupOldClips,
   deleteClipFile,
+  exportTimelineProject,
   fetchAppInfo,
   fetchAudioDevices,
   fetchAudioSessions,
@@ -35,6 +38,7 @@ import {
   persistSettings,
   pickClipsFolder,
   pickCustomSoundFile,
+  pickMediaFiles,
   revealFileInExplorer,
   saveReplayClip,
   startManualRecording,
@@ -50,7 +54,6 @@ import {
 } from "./services/tauriBridge";
 import type {
   AppInfo,
-  AspectRatioMode,
   AudioAppSession,
   AudioDevicesSnapshot,
   CaptureStatus,
@@ -64,6 +67,7 @@ import type {
   MonitorInfo,
   NavTab,
   StorageStats,
+  TimelineExportPayload,
   ToastMessage,
   TrimExportRequest,
   UpdateClipMetadataRequest,
@@ -113,7 +117,12 @@ function clipRecordToItem(record: ClipRecord): ClipItem {
     audioTracks: record.audio_tracks,
     audioTrackRoles: record.audio_track_roles ?? [],
     description: record.description ?? "",
-    aspectRatio: record.aspect_ratio === "9:16" ? "9:16" : "original",
+    aspectRatio:
+      record.aspect_ratio === "9:16" ||
+      record.aspect_ratio === "1:1" ||
+      record.aspect_ratio === "4:5"
+        ? record.aspect_ratio
+        : "original",
     gameVolumePct: record.game_volume_pct ?? 100,
     chatVolumePct: record.chat_volume_pct ?? 100,
     micVolumePct: record.mic_volume_pct ?? 100,
@@ -148,6 +157,7 @@ export default function App() {
   const [clips, setClips] = useState<ClipItem[]>([]);
   const [isLoadingClips, setIsLoadingClips] = useState(true);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [previewClipId, setPreviewClipId] = useState<string | null>(null);
   const [filter, setFilter] = useState<ClipFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [captureStatus, setCaptureStatus] = useState<CaptureStatus | null>(null);
@@ -198,14 +208,27 @@ export default function App() {
   }, []);
 
   const pushToast = useCallback(
-    (text: string, tone: ToastMessage["tone"] = "info") => {
+    (
+      text: string,
+      tone: ToastMessage["tone"] = "info",
+      action?: { label: string; onClick: () => void },
+    ) => {
       if (toastTimerRef.current) {
         window.clearTimeout(toastTimerRef.current);
       }
-      setToast({ id: Date.now(), text, tone });
-      toastTimerRef.current = window.setTimeout(() => {
-        setToast(null);
-      }, 3600);
+      setToast({
+        id: Date.now(),
+        text,
+        tone,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          setToast(null);
+        },
+        action ? 8000 : 3600,
+      );
     },
     [],
   );
@@ -533,6 +556,13 @@ export default function App() {
     () => clips.find((c) => c.id === selectedClipId) ?? clips[0] ?? null,
     [clips, selectedClipId],
   );
+  const previewClip = useMemo(
+    () =>
+      previewClipId
+        ? (clips.find((c) => c.id === previewClipId) ?? null)
+        : null,
+    [clips, previewClipId],
+  );
 
   const selectedClipIndex = useMemo(
     () => (selectedClip ? clips.findIndex((c) => c.id === selectedClip.id) : -1),
@@ -747,20 +777,48 @@ export default function App() {
   const handleExportClip = async (
     clip: ClipItem,
     preset: TrimExportRequest["preset"],
-    params: {
-      startSec: number;
-      endSec: number;
-      aspectRatio: AspectRatioMode;
-      gameVolumePct: number;
-      gameMuted: boolean;
-      chatVolumePct: number;
-      chatMuted: boolean;
-      micVolumePct: number;
-      micMuted: boolean;
-      trackVolumes?: Record<string, number>;
-      trackMutes?: Record<string, boolean>;
-    },
+    params: StudioExportParams,
+    timelinePayload?: TimelineExportPayload,
+    replaceOriginal = false,
   ): Promise<ExportResult | null> => {
+    const maybeDeleteOriginal = async (outputPath: string): Promise<boolean> => {
+      if (!replaceOriginal || !clip.filePath || outputPath === clip.filePath) {
+        return false;
+      }
+      try {
+        await deleteClipFile(clip.filePath);
+        return true;
+      } catch (err) {
+        pushToast(
+          `Original-Clip konnte nicht gelöscht werden: ${formatErrorMessage(err)}`,
+          "warning",
+        );
+        return false;
+      }
+    };
+
+    if (timelinePayload) {
+      try {
+        const result = await exportTimelineProject(timelinePayload);
+        const replaced = await maybeDeleteOriginal(result.output_path);
+        await refreshLibrary();
+        pushToast(
+          replaced
+            ? `Export abgeschlossen (Original ersetzt): ${result.file_name}`
+            : `Export abgeschlossen: ${result.file_name}`,
+          "success",
+          {
+            label: "Im Ordner anzeigen",
+            onClick: () => void handleRevealFilePath(result.output_path),
+          },
+        );
+        return result;
+      } catch (err) {
+        pushToast(formatErrorMessage(err), "warning");
+        return null;
+      }
+    }
+
     if (!clip.filePath) {
       pushToast(
         "FFmpeg-Export erfordert eine lokale Clip-Datei in der Desktop-App.",
@@ -784,9 +842,30 @@ export default function App() {
         mic_muted: params.micMuted,
         track_volumes: params.trackVolumes,
         track_mutes: params.trackMutes,
+        segments: params.segments,
+        text_overlays: params.textOverlays,
+        filter_preset: params.filterPreset,
+        brightness: params.brightness,
+        contrast: params.contrast,
+        saturation: params.saturation,
+        speed: params.speed,
+        fade_in_sec: params.fadeInSec,
+        fade_out_sec: params.fadeOutSec,
+        zoom_pct: params.zoomPct,
+        flip_h: params.flipH,
       });
+      const replaced = await maybeDeleteOriginal(result.output_path);
       await refreshLibrary();
-      pushToast(`Export abgeschlossen: ${result.file_name}`, "success");
+      pushToast(
+        replaced
+          ? `Export abgeschlossen (Original ersetzt): ${result.file_name}`
+          : `Export abgeschlossen: ${result.file_name}`,
+        "success",
+        {
+          label: "Im Ordner anzeigen",
+          onClick: () => void handleRevealFilePath(result.output_path),
+        },
+      );
       return result;
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
@@ -794,7 +873,63 @@ export default function App() {
     }
   };
 
+  const handleImportDesktopFiles = useCallback(async (): Promise<ClipItem[]> => {
+    if (!isTauri()) {
+      fileInputRef.current?.click();
+      return [];
+    }
+    const infos = await pickMediaFiles();
+    if (infos.length === 0) return [];
+
+    const created: ClipItem[] = infos.map((info, idx) => {
+      const cleanTitle = info.file_name.replace(/\.[^/.]+$/, "");
+      const resolution =
+        info.width > 0 && info.height > 0 ? `${info.width}x${info.height}` : "-";
+      const assetUrl = toAssetUrl(info.file_path);
+      return {
+        id: `import-${Date.now()}-${idx}`,
+        game: "Importierte Medien",
+        gameColor: "desktop",
+        title: cleanTitle,
+        category: "desktop",
+        durationSec: Math.max(0.1, info.duration_sec),
+        trimStartSec: 0,
+        trimEndSec: Math.max(0.1, info.duration_sec),
+        resolution,
+        fps: info.fps > 0 ? info.fps : 60,
+        sizeMb: 1,
+        createdAtMs: Date.now(),
+        isFavorite: false,
+        badges: [{ label: "Import", tone: "desktop" }],
+        filePath: info.file_path,
+        videoUrl: assetUrl,
+        audioTracks: info.audio_tracks,
+        audioTrackRoles: info.audio_track_roles ?? [],
+        description: "",
+        aspectRatio: "original",
+        gameVolumePct: 100,
+        chatVolumePct: 100,
+        micVolumePct: 100,
+        gameMuted: false,
+        chatMuted: false,
+        micMuted: false,
+        trackVolumes: {},
+        trackMutes: {},
+      };
+    });
+
+    const videoClips = created.filter((c) =>
+      /\.(mp4|mkv|webm|mov)$/i.test(c.filePath ?? ""),
+    );
+    if (videoClips.length > 0) {
+      setClips((prev) => [...videoClips, ...prev]);
+    }
+    pushToast(`${created.length} Mediendatei(en) importiert.`, "success");
+    return created;
+  }, [pushToast]);
+
   const handleOpenEditor = (clip: ClipItem) => {
+    setPreviewClipId(null);
     setSelectedClipId(clip.id);
     setActiveTab("editor");
   };
@@ -1032,7 +1167,10 @@ export default function App() {
                           key={clip.id}
                           clip={clip}
                           isSelected={clip.id === selectedClip?.id}
-                          onSelect={(c) => setSelectedClipId(c.id)}
+                          onSelect={(c) => {
+                            setSelectedClipId(c.id);
+                            setPreviewClipId(c.id);
+                          }}
                           onOpenEditor={handleOpenEditor}
                           onToggleFavorite={(id) => void handleToggleFavorite(id)}
                           onShare={handleShareClip}
@@ -1069,7 +1207,10 @@ export default function App() {
               clips={clips}
               isLoading={isLoadingClips}
               selectedClipId={selectedClip?.id ?? null}
-              onSelectClip={(c) => setSelectedClipId(c.id)}
+              onSelectClip={(c) => {
+                setSelectedClipId(c.id);
+                setPreviewClipId(c.id);
+              }}
               onOpenEditor={handleOpenEditor}
               onToggleFavorite={(id) => void handleToggleFavorite(id)}
               onShare={handleShareClip}
@@ -1084,6 +1225,7 @@ export default function App() {
           {activeTab === "editor" && (
             <EditorView
               clip={selectedClip}
+              libraryClips={clips}
               hasPrev={selectedClipIndex > 0}
               hasNext={
                 selectedClipIndex >= 0 && selectedClipIndex < clips.length - 1
@@ -1103,6 +1245,7 @@ export default function App() {
               }}
               onBack={() => setActiveTab("dashboard")}
               onTriggerImport={() => fileInputRef.current?.click()}
+              onImportDesktopFiles={handleImportDesktopFiles}
               onSaveClipDetails={(id, patch) =>
                 void handleSaveClipDetails(id, patch)
               }
@@ -1146,6 +1289,17 @@ export default function App() {
         </div>
       </div>
 
+      {previewClip && (
+        <ClipPreviewModal
+          clip={previewClip}
+          onClose={() => setPreviewClipId(null)}
+          onOpenEditor={handleOpenEditor}
+          onRevealFile={(c) =>
+            c.filePath ? void handleRevealFilePath(c.filePath) : undefined
+          }
+        />
+      )}
+
       {/* Subtle Toast Banner */}
       {toast && (
         <div
@@ -1163,6 +1317,18 @@ export default function App() {
             }`}
           />
           <span>{toast.text}</span>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              onClick={() => {
+                toast.onAction?.();
+                setToast(null);
+              }}
+              className="shrink-0 rounded-lg border border-rule-2 bg-paper-2 px-2.5 py-1 text-[11px] font-semibold text-ink transition-colors hover:bg-paper"
+            >
+              {toast.actionLabel}
+            </button>
+          )}
         </div>
       )}
     </div>

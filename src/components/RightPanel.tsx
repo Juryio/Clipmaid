@@ -279,15 +279,28 @@ export function RightPanel({
                   ref={videoRef}
                   src={selectedClip.videoUrl}
                   poster={selectedClip.thumbnailUrl}
+                  preload="auto"
                   playsInline
                   aria-label={selectedClip.title}
+                  onPlay={() => {
+                    syncSecondaryAudioTime(videoRef.current?.currentTime ?? 0);
+                    syncSecondaryAudioPlayback(true);
+                    setIsPlaying(true);
+                  }}
+                  onPause={() => {
+                    syncSecondaryAudioPlayback(false);
+                    setIsPlaying(false);
+                  }}
+                  onSeeked={(e) => {
+                    syncSecondaryAudioTime(e.currentTarget.currentTime);
+                  }}
                   onTimeUpdate={(e) => {
                     const t = e.currentTarget.currentTime;
                     setCurrentTime(Math.floor(t));
                     Object.values(secondaryAudioRefs.current).forEach(
                       (audio) => {
                         if (!audio) return;
-                        if (Math.abs(audio.currentTime - t) > 0.12) {
+                        if (Math.abs(audio.currentTime - t) > 0.25) {
                           audio.currentTime = t;
                         }
                       },

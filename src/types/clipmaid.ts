@@ -4,7 +4,58 @@ export type ClipFilter = "all" | "gaming" | "desktop" | "favorites";
 
 export type ClipCategory = "gaming" | "desktop";
 
-export type AspectRatioMode = "original" | "9:16";
+export type AspectRatioMode = "original" | "9:16" | "1:1" | "4:5";
+
+export type TransitionType =
+  | "none"
+  | "fade"
+  | "fadeblack"
+  | "wipeleft"
+  | "wiperight"
+  | "slideleft"
+  | "slideright"
+  | "circleopen"
+  | "dissolve"
+  | "zoomin";
+
+export type FilterPresetId =
+  | "none"
+  | "cinematic"
+  | "vivid"
+  | "warm"
+  | "cool"
+  | "bw"
+  | "vintage"
+  | "crisp";
+
+export interface EditorSegment {
+  id: string;
+  startSec: number;
+  endSec: number;
+  transitionOut: TransitionType;
+  transitionDurationSec: number;
+}
+
+export interface TextOverlay {
+  id: string;
+  text: string;
+  startSec: number;
+  endSec: number;
+  xPct: number;
+  yPct: number;
+  fontSize: number;
+  color: string;
+  bgColor: string;
+  bgOpacity: number;
+  bold: boolean;
+}
+
+export interface EditorColorGrade {
+  preset: FilterPresetId;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+}
 
 export interface AppInfo {
   name: string;
@@ -158,11 +209,31 @@ export interface UpdateClipMetadataRequest {
   track_mutes?: Record<string, boolean>;
 }
 
+export interface ExportSegmentPayload {
+  start_sec: number;
+  end_sec: number;
+  transition_out: TransitionType;
+  transition_duration_sec: number;
+}
+
+export interface ExportTextOverlayPayload {
+  text: string;
+  start_sec: number;
+  end_sec: number;
+  x_pct: number;
+  y_pct: number;
+  font_size: number;
+  color: string;
+  bg_color: string;
+  bg_opacity: number;
+  bold: boolean;
+}
+
 export interface TrimExportRequest {
   file_path: string;
   start_sec: number;
   end_sec: number;
-  preset: "lossless" | "discord_10mb" | "discord_25mb";
+  preset: "lossless" | "high_quality" | "discord_10mb" | "discord_25mb";
   aspect_ratio: AspectRatioMode;
   game_volume_pct: number;
   game_muted: boolean;
@@ -172,6 +243,17 @@ export interface TrimExportRequest {
   mic_muted: boolean;
   track_volumes?: Record<string, number>;
   track_mutes?: Record<string, boolean>;
+  segments?: ExportSegmentPayload[];
+  text_overlays?: ExportTextOverlayPayload[];
+  filter_preset?: FilterPresetId;
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  speed?: number;
+  fade_in_sec?: number;
+  fade_out_sec?: number;
+  zoom_pct?: number;
+  flip_h?: boolean;
 }
 
 export interface ExportResult {
@@ -268,4 +350,212 @@ export interface ToastMessage {
   id: number;
   text: string;
   tone?: "info" | "success" | "warning";
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+export type StudioAspectRatio =
+  | "original"
+  | "16:9"
+  | "9:16"
+  | "1:1"
+  | "4:5"
+  | "4:3";
+
+export type StudioTransitionType =
+  | "dissolve"
+  | "fadeblack"
+  | "slideleft"
+  | "slideright"
+  | "slideup"
+  | "slidedown"
+  | "zoomin";
+
+export type StudioFilterPresetId =
+  | "none"
+  | "cinematic"
+  | "vivid"
+  | "warm"
+  | "cool"
+  | "bw"
+  | "vintage"
+  | "crisp";
+
+export type EasingMode =
+  | "linear"
+  | "ease-in"
+  | "ease-out"
+  | "ease-in-out"
+  | "step";
+
+export type TextAnimationPreset =
+  | "none"
+  | "fade"
+  | "slide-up"
+  | "slide-down"
+  | "scale-up";
+
+export interface ImportedMediaInfo {
+  file_path: string;
+  file_name: string;
+  kind: "video" | "audio" | "image";
+  duration_sec: number;
+  width: number;
+  height: number;
+  fps: number;
+  audio_tracks: number;
+  audio_track_roles?: string[];
+}
+
+export interface StudioExportParams {
+  startSec: number;
+  endSec: number;
+  aspectRatio: AspectRatioMode;
+  gameVolumePct: number;
+  gameMuted: boolean;
+  chatVolumePct: number;
+  chatMuted: boolean;
+  micVolumePct: number;
+  micMuted: boolean;
+  trackVolumes?: Record<string, number>;
+  trackMutes?: Record<string, boolean>;
+  segments?: TrimExportRequest["segments"];
+  textOverlays?: TrimExportRequest["text_overlays"];
+  filterPreset?: TrimExportRequest["filter_preset"];
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  speed?: number;
+  fadeInSec?: number;
+  fadeOutSec?: number;
+  zoomPct?: number;
+  flipH?: boolean;
+}
+
+export interface ExportProgressPayload {
+  progress_pct: number;
+  out_time_sec: number;
+}
+
+export interface FilmstripLodTile {
+  tile_path: string;
+  tile_url?: string;
+  interval_sec: number;
+  timestamp_sec: number;
+  width: number;
+  height: number;
+}
+
+export interface WaveformLodData {
+  bin_path: string;
+  stream_index: number;
+  sample_rate: number;
+  samples_per_peak: number;
+  duration_sec: number;
+  peaks_base64: string;
+}
+
+export interface ExportMediaInput {
+  id: string;
+  file_path: string;
+  kind: "video" | "audio" | "image";
+  audio_streams: number;
+  audio_track_roles: string[];
+}
+
+export interface ExportKeyframePoint {
+  time_sec: number;
+  value: number;
+  easing: EasingMode;
+}
+
+export interface ExportKeyframeChannels {
+  position_x?: ExportKeyframePoint[];
+  position_y?: ExportKeyframePoint[];
+  scale_x?: ExportKeyframePoint[];
+  scale_y?: ExportKeyframePoint[];
+  rotation?: ExportKeyframePoint[];
+  opacity?: ExportKeyframePoint[];
+  volume_db?: ExportKeyframePoint[];
+}
+
+export interface ExportTimelineClip {
+  id: string;
+  kind: "video" | "audio" | "image" | "freeze" | "text" | "adjustment";
+  track_id: string;
+  z_index: number;
+  input_id?: string;
+  raster_png_path?: string;
+  start_sec: number;
+  duration_sec: number;
+  source_in_sec: number;
+  source_out_sec: number;
+  speed: number;
+  keep_pitch: boolean;
+  reversed: boolean;
+  audio_detached: boolean;
+  audio_stream_index?: number;
+  transform?: {
+    position_x: number;
+    position_y: number;
+    scale_x: number;
+    scale_y: number;
+    rotation: number;
+    opacity: number;
+    flip_h: boolean;
+    flip_v: boolean;
+    crop: { x: number; y: number; width: number; height: number };
+  };
+  adjustments?: {
+    filter_preset: StudioFilterPresetId;
+    filter_intensity: number;
+    brightness: number;
+    contrast: number;
+    saturation: number;
+    temperature: number;
+    vignette: number;
+  };
+  audio?: {
+    volume_db: number;
+    muted: boolean;
+    fade_in_sec: number;
+    fade_out_sec: number;
+    track_volumes_pct: Record<string, number>;
+    track_mutes: Record<string, boolean>;
+  };
+  text_anim?: {
+    in_animation: TextAnimationPreset;
+    in_duration_sec: number;
+    out_animation: TextAnimationPreset;
+    out_duration_sec: number;
+  };
+  keyframes: ExportKeyframeChannels;
+}
+
+export interface ExportTimelineTransition {
+  track_id: string;
+  left_clip_id: string;
+  right_clip_id: string;
+  transition_type: StudioTransitionType;
+  duration_sec: number;
+}
+
+export interface TimelineExportPayload {
+  project_name: string;
+  output_dir_hint?: string;
+  preset: "lossless" | "high_quality" | "discord_10mb" | "discord_25mb";
+  in_point_sec?: number;
+  out_point_sec?: number;
+  canvas: {
+    width: number;
+    height: number;
+    fps: number;
+    aspect_ratio: StudioAspectRatio;
+    background_mode: "black" | "color" | "blur";
+    background_color: string;
+  };
+  inputs: ExportMediaInput[];
+  clips: ExportTimelineClip[];
+  transitions: ExportTimelineTransition[];
+  temp_files_to_cleanup: string[];
 }
