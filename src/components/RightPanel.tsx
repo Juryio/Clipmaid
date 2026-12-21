@@ -1,8 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Film, Flame, Pause, Play } from "lucide-react";
-import { fetchClipWaveform } from "../services/tauriBridge";
+import {
+  fetchClipAudioPreviewTracks,
+  fetchClipWaveform,
+} from "../services/tauriBridge";
 import { formatDuration, formatShortTime } from "../utils/format";
 import type { ClipItem, StreakDay } from "../types/clipmaid";
+
+type StreamRole = "game" | "chat" | "mic";
 
 interface RightPanelProps {
   selectedClip: ClipItem | null;
@@ -18,11 +23,54 @@ export function RightPanel({
   onOpenEditor,
 }: RightPanelProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const secondaryAudioRefs = useRef<Record<number, HTMLAudioElement | null>>({});
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [waveform, setWaveform] = useState<number[]>([]);
+  const [audioPreviewUrls, setAudioPreviewUrls] = useState<
+    (string | undefined)[]
+  >([]);
+
+  const streamRoles = useMemo<StreamRole[]>(() => {
+    if (!selectedClip) return [];
+    const roles = selectedClip.audioTrackRoles;
+    if (roles.length > 0) {
+      return roles.map((r) =>
+        r === "chat" ? "chat" : r === "mic" ? "mic" : "game",
+      );
+    }
+    const count = selectedClip.audioTracks ?? 0;
+    if (count >= 3) return ["game", "chat", "mic"];
+    if (count === 2) return ["game", "mic"];
+    if (count === 1) return ["game"];
+    return [];
+  }, [selectedClip]);
+
+  const roleAudioConfig = useCallback(
+    (role: StreamRole) => {
+      if (!selectedClip) return { muted: false, volume: 1 };
+      if (role === "chat") {
+        return {
+          muted: selectedClip.chatMuted,
+          volume: Math.min(1, Math.max(0, selectedClip.chatVolumePct / 100)),
+        };
+      }
+      if (role === "mic") {
+        return {
+          muted: selectedClip.micMuted,
+          volume: Math.min(1, Math.max(0, selectedClip.micVolumePct / 100)),
+        };
+      }
+      return {
+        muted: selectedClip.gameMuted,
+        volume: Math.min(1, Math.max(0, selectedClip.gameVolumePct / 100)),
+      };
+    },
+    [selectedClip],
+  );
 
   useEffect(() => {
+    secondaryAudioRefs.current = {};
     setIsPlaying(false);
     setCurrentTime(selectedClip?.trimStartSec ?? 0);
     if (videoRef.current) {
@@ -32,26 +80,89 @@ export function RightPanel({
 
     let cancelled = false;
     setWaveform([]);
+    setAudioPreviewUrls([]);
     if (selectedClip?.filePath) {
-      void fetchClipWaveform(selectedClip.filePath, 28).then((peaks) => {
+      const filePath = selectedClip.filePath;
+      const trackCount = selectedClip.audioTracks ?? 0;
+      void fetchClipWaveform(filePath, 28).then((peaks) => {
         if (!cancelled) {
           setWaveform(peaks);
         }
       });
+      if (trackCount > 1) {
+        void fetchClipAudioPreviewTracks(filePath, trackCount).then((urls) => {
+          if (!cancelled) {
+            setAudioPreviewUrls(urls);
+          }
+        });
+      }
     }
     return () => {
       cancelled = true;
     };
-  }, [selectedClip?.id, selectedClip?.filePath, selectedClip?.trimStartSec]);
+  }, [
+    selectedClip?.id,
+    selectedClip?.filePath,
+    selectedClip?.trimStartSec,
+    selectedClip?.audioTracks,
+  ]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video) {
+      const primaryCfg = roleAudioConfig(streamRoles[0] ?? "game");
+      video.muted = primaryCfg.muted;
+      video.volume = primaryCfg.volume;
+    }
+
+    audioPreviewUrls.forEach((url, idx) => {
+      if (idx === 0 || !url) return;
+      const audio = secondaryAudioRefs.current[idx];
+      if (!audio) return;
+      const role = streamRoles[idx] ?? (idx === 1 ? "mic" : "chat");
+      const cfg = roleAudioConfig(role);
+      audio.muted = cfg.muted;
+      audio.volume = cfg.volume;
+      if (video && !video.paused && audio.paused && audio.readyState >= 2) {
+        if (Math.abs(audio.currentTime - video.currentTime) > 0.12) {
+          audio.currentTime = video.currentTime;
+        }
+        void audio.play().catch(() => {});
+      }
+    });
+  }, [audioPreviewUrls, roleAudioConfig, streamRoles]);
+
+  const syncSecondaryAudioTime = (targetSec: number) => {
+    Object.values(secondaryAudioRefs.current).forEach((audio) => {
+      if (!audio) return;
+      if (Math.abs(audio.currentTime - targetSec) > 0.08) {
+        audio.currentTime = targetSec;
+      }
+    });
+  };
+
+  const syncSecondaryAudioPlayback = (shouldPlay: boolean) => {
+    Object.values(secondaryAudioRefs.current).forEach((audio) => {
+      if (!audio) return;
+      if (shouldPlay) {
+        void audio.play().catch(() => {});
+      } else {
+        audio.pause();
+      }
+    });
+  };
 
   const togglePlayback = () => {
     const video = videoRef.current;
     if (!video || !selectedClip?.videoUrl) return;
     if (video.paused) {
+      syncSecondaryAudioTime(video.currentTime);
       void video.play();
+      syncSecondaryAudioPlayback(true);
       setIsPlaying(true);
     } else {
       video.pause();
+      syncSecondaryAudioPlayback(false);
       setIsPlaying(false);
     }
   };
@@ -62,6 +173,7 @@ export function RightPanel({
     if (!video || duration <= 0) return;
     const targetSec = Math.max(0, Math.min(duration, ratio * duration));
     video.currentTime = targetSec;
+    syncSecondaryAudioTime(targetSec);
     setCurrentTime(Math.floor(targetSec));
   };
 
@@ -69,19 +181,24 @@ export function RightPanel({
   const progressRatio = duration > 0 ? Math.min(1, currentTime / duration) : 0;
 
   return (
-    <aside className="flex w-[276px] shrink-0 flex-col gap-4 overflow-y-auto border-l border-white/[0.06] bg-[#0e1017] p-4">
-      {/* Streak Card */}
-      <section className="rounded-2xl border border-white/[0.07] bg-[#13151e] p-4">
+    <aside className="flex w-[276px] shrink-0 flex-col overflow-y-auto border-l border-rule bg-paper-2">
+      {/* Streak Section */}
+      <section className="p-4">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-500/20 bg-amber-500/12 text-amber-400">
-            <Flame className="h-5 w-5 fill-amber-500/70" />
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-warning-soft text-warning">
+            <Flame className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <p className="text-sm font-bold leading-tight text-white">
-              {currentStreak} {currentStreak === 1 ? "Tag" : "Tage"}{" "}
-              <span className="text-amber-400">Streak</span>
-            </p>
-            <p className="mt-0.5 text-[11px] text-zinc-400">
+            <div className="flex items-baseline gap-2">
+              <span className="display-head text-2xl text-ink tabular-nums">
+                {currentStreak}
+              </span>
+              <span className="text-sm font-medium text-ink">
+                {currentStreak === 1 ? "Tag" : "Tage"}{" "}
+                <span className="text-warning">Streak</span>
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-muted">
               {currentStreak > 0
                 ? "Jeden Tag geclippt"
                 : "Starte deine Streak mit einem Clip"}
@@ -93,64 +210,104 @@ export function RightPanel({
           {streakDays.map((day) => (
             <div key={day.label} className="flex flex-col items-center gap-1.5">
               <span
-                className={`text-[10px] font-medium ${
-                  day.status === "today" ? "text-zinc-200" : "text-zinc-500"
+                className={`text-[11px] font-medium ${
+                  day.status === "today" ? "text-ink" : "text-muted"
                 }`}
               >
                 {day.label}
               </span>
               {day.status === "done" ? (
-                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/35">
-                  <Check className="h-3 w-3 stroke-[2.5]" />
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-success text-accent-ink">
+                  <Check
+                    className="h-3.5 w-3.5 stroke-[2.5]"
+                    aria-hidden="true"
+                  />
                 </span>
               ) : day.status === "today" ? (
-                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-500/20 ring-1 ring-amber-500/60">
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-warning text-accent-ink">
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent-ink" />
                 </span>
               ) : (
-                <span className="flex h-5 w-5 items-center justify-center rounded-full border border-white/[0.07] bg-white/[0.02]" />
+                <span className="flex h-6 w-6 items-center justify-center rounded-full border border-rule bg-paper" />
               )}
             </div>
           ))}
         </div>
       </section>
 
-      {/* Preview Card */}
-      <section className="rounded-2xl border border-white/[0.07] bg-[#13151e] p-3.5">
+      {/* Preview Section */}
+      <section className="border-t border-rule p-4">
         <div className="mb-2.5 flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-            <Film className="h-3.5 w-3.5 text-violet-400" />
+          <div className="flex items-center gap-1.5 text-xs font-medium text-ink-2">
+            <Film className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
             Vorschau
           </div>
-          <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+          <span className="text-xs tabular-nums text-muted">
             {formatDuration(currentTime)} / {formatDuration(duration)}
           </span>
         </div>
 
         {selectedClip ? (
           <>
-            <div className="group relative aspect-video w-full overflow-hidden rounded-xl border border-white/[0.08] bg-black">
+            {audioPreviewUrls.map((url, idx) =>
+              idx > 0 && url ? (
+                <audio
+                  key={`${selectedClip.id}-preview-audio-${idx}`}
+                  ref={(el) => {
+                    secondaryAudioRefs.current[idx] = el;
+                  }}
+                  src={url}
+                  preload="auto"
+                  onCanPlay={(e) => {
+                    const audio = e.currentTarget;
+                    const role = streamRoles[idx] ?? (idx === 1 ? "mic" : "chat");
+                    const cfg = roleAudioConfig(role);
+                    audio.muted = cfg.muted;
+                    audio.volume = cfg.volume;
+                    const video = videoRef.current;
+                    if (video && !video.paused && audio.paused) {
+                      audio.currentTime = video.currentTime;
+                      void audio.play().catch(() => {});
+                    }
+                  }}
+                />
+              ) : null,
+            )}
+            <div className="group relative aspect-video w-full overflow-hidden rounded-2xl border border-rule bg-frame">
               {selectedClip.videoUrl ? (
                 <video
                   ref={videoRef}
                   src={selectedClip.videoUrl}
                   poster={selectedClip.thumbnailUrl}
                   playsInline
-                  onTimeUpdate={(e) =>
-                    setCurrentTime(Math.floor(e.currentTarget.currentTime))
-                  }
-                  onEnded={() => setIsPlaying(false)}
-                  className="h-full w-full object-cover"
+                  aria-label={selectedClip.title}
+                  onTimeUpdate={(e) => {
+                    const t = e.currentTarget.currentTime;
+                    setCurrentTime(Math.floor(t));
+                    Object.values(secondaryAudioRefs.current).forEach(
+                      (audio) => {
+                        if (!audio) return;
+                        if (Math.abs(audio.currentTime - t) > 0.12) {
+                          audio.currentTime = t;
+                        }
+                      },
+                    );
+                  }}
+                  onEnded={() => {
+                    syncSecondaryAudioPlayback(false);
+                    setIsPlaying(false);
+                  }}
+                  className="h-full w-full bg-frame object-cover"
                 />
               ) : selectedClip.thumbnailUrl ? (
                 <img
                   src={selectedClip.thumbnailUrl}
                   alt={selectedClip.title}
-                  className="h-full w-full object-cover"
+                  className="h-full w-full bg-frame object-cover"
                 />
               ) : (
-                <div className="flex h-full w-full items-center justify-center bg-[#10121b] text-zinc-600">
-                  <Film className="h-8 w-8" />
+                <div className="flex h-full w-full items-center justify-center bg-frame text-muted">
+                  <Film className="h-8 w-8" aria-hidden="true" />
                 </div>
               )}
 
@@ -161,22 +318,28 @@ export function RightPanel({
                   aria-label={
                     isPlaying ? "Vorschau pausieren" : "Vorschau abspielen"
                   }
-                  className="absolute inset-0 flex items-center justify-center bg-black/20 transition hover:bg-black/30"
+                  className="absolute inset-0 flex items-center justify-center bg-scrim-soft transition-colors hover:bg-scrim"
                 >
-                  <span className="flex h-10 w-10 items-center justify-center rounded-full bg-violet-600 text-white shadow-[0_0_20px_rgba(124,58,237,0.65)] transition group-hover:scale-105">
+                  <span className="flex h-10 w-10 items-center justify-center rounded-full bg-accent text-accent-ink">
                     {isPlaying ? (
-                      <Pause className="h-4 w-4 fill-current" />
+                      <Pause
+                        className="h-4 w-4 fill-current"
+                        aria-hidden="true"
+                      />
                     ) : (
-                      <Play className="h-4 w-4 translate-x-[1px] fill-current" />
+                      <Play
+                        className="h-4 w-4 translate-x-[1px] fill-current"
+                        aria-hidden="true"
+                      />
                     )}
                   </span>
                 </button>
               )}
 
-              <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
+              <div className="absolute inset-x-0 bottom-0 h-1 rounded-full bg-rule-2">
                 <div
-                  className="h-full bg-violet-500 transition-all duration-200"
-                  style={{ width: `${progressRatio * 100}%` }}
+                  className="h-full w-full origin-left rounded-full bg-accent transition-transform duration-150"
+                  style={{ transform: `scaleX(${progressRatio})` }}
                 />
               </div>
             </div>
@@ -207,10 +370,10 @@ export function RightPanel({
                       <span
                         className={`w-full rounded-full transition-colors ${
                           passed
-                            ? "bg-violet-400"
+                            ? "bg-accent"
                             : inTrim
-                              ? "bg-violet-500/55"
-                              : "bg-zinc-700/60"
+                              ? "bg-accent-2"
+                              : "bg-rule-2"
                         }`}
                         style={{ height: `${Math.max(16, height)}%` }}
                       />
@@ -220,27 +383,27 @@ export function RightPanel({
               </div>
             )}
 
-            <div className="mt-2.5 flex items-center justify-between text-[11px]">
-              <span className="font-mono text-zinc-400">
-                Trimm: {formatShortTime(selectedClip.trimStartSec)} -{" "}
+            <div className="mt-2.5 flex items-center justify-between gap-2 text-xs">
+              <span className="text-xs text-muted tabular-nums">
+                Trimm: {formatShortTime(selectedClip.trimStartSec)} bis{" "}
                 {formatShortTime(selectedClip.trimEndSec)}
               </span>
               <button
                 type="button"
                 onClick={() => onOpenEditor(selectedClip)}
-                className="font-medium text-violet-400 transition hover:text-violet-300"
+                className="font-medium text-accent transition-colors hover:text-ink"
               >
                 Im Editor öffnen
               </button>
             </div>
           </>
         ) : (
-          <div className="flex aspect-video w-full flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.08] bg-[#0e1017] p-4 text-center">
-            <Film className="mb-2 h-6 w-6 text-zinc-600" />
-            <p className="text-xs font-medium text-zinc-400">
+          <div className="flex aspect-video w-full flex-col items-center justify-center rounded-2xl border border-dashed border-rule-2 bg-paper p-4 text-center">
+            <Film className="mb-2 h-6 w-6 text-muted" aria-hidden="true" />
+            <p className="text-xs font-medium text-ink-2">
               Kein Clip ausgewählt
             </p>
-            <p className="mt-0.5 text-[11px] text-zinc-500">
+            <p className="mt-0.5 text-xs text-muted">
               Wähle einen Clip oder importiere ein Video.
             </p>
           </div>

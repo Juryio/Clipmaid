@@ -16,6 +16,13 @@ export interface AppInfo {
   available_encoders: string[];
 }
 
+export interface ClipHotkeyPreset {
+  id: string;
+  label: string;
+  hotkey: string;
+  duration_sec: number;
+}
+
 export interface ClipmaidSettings {
   clips_folder: string;
   max_storage_gb: number;
@@ -36,6 +43,19 @@ export interface ClipmaidSettings {
   mic_audio_device: string;
   mic_mute_hotkey: string;
   desktop_capture_hotkey: string;
+  tracked_audio_apps: string[];
+  autostart_with_windows: boolean;
+  clip_hotkeys: ClipHotkeyPreset[];
+  recording_hotkey: string;
+  screenshot_hotkey: string;
+  ui_theme: string;
+  ui_font: string;
+  overlay_position: string;
+  sound_enabled: boolean;
+  custom_clip_sound_path: string;
+  ui_radius: string;
+  ui_border_style: string;
+  ui_density: string;
 }
 
 export interface MonitorInfo {
@@ -60,6 +80,20 @@ export interface AudioDeviceInfo {
 export interface AudioDevicesSnapshot {
   playback_devices: AudioDeviceInfo[];
   capture_devices: AudioDeviceInfo[];
+}
+
+export interface AudioAppSession {
+  pid: number;
+  process_name: string;
+  display_name: string;
+  is_active: boolean;
+}
+
+export interface DriveInfo {
+  letter: string;
+  path: string;
+  free_bytes: number;
+  total_bytes: number;
 }
 
 export interface StorageStats {
@@ -101,6 +135,8 @@ export interface ClipRecord {
   chat_muted: boolean;
   mic_muted: boolean;
   audio_track_roles: string[];
+  track_volumes: Record<string, number>;
+  track_mutes: Record<string, boolean>;
 }
 
 export interface UpdateClipMetadataRequest {
@@ -118,6 +154,8 @@ export interface UpdateClipMetadataRequest {
   game_muted?: boolean;
   chat_muted?: boolean;
   mic_muted?: boolean;
+  track_volumes?: Record<string, number>;
+  track_mutes?: Record<string, boolean>;
 }
 
 export interface TrimExportRequest {
@@ -132,6 +170,8 @@ export interface TrimExportRequest {
   chat_muted: boolean;
   mic_volume_pct: number;
   mic_muted: boolean;
+  track_volumes?: Record<string, number>;
+  track_mutes?: Record<string, boolean>;
 }
 
 export interface ExportResult {
@@ -163,6 +203,23 @@ export interface CaptureStatus {
   active_game: string | null;
   active_monitor: string | null;
   is_mic_muted?: boolean;
+  active_audio_roles?: string[];
+}
+
+export interface ManualRecordingStatus {
+  is_recording: boolean;
+  started_at_epoch_secs: number | null;
+  output_path: string | null;
+  active_encoder: string;
+  active_audio_roles: string[];
+}
+
+export interface ScreenshotResult {
+  file_path: string;
+  file_name: string;
+  width: number;
+  height: number;
+  copied_to_clipboard: boolean;
 }
 
 export interface ClipBadge {
@@ -198,6 +255,8 @@ export interface ClipItem {
   gameMuted: boolean;
   chatMuted: boolean;
   micMuted: boolean;
+  trackVolumes: Record<string, number>;
+  trackMutes: Record<string, boolean>;
 }
 
 export interface StreakDay {

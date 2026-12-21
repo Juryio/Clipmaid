@@ -2,9 +2,11 @@
 //! detection, thumbnail caching, multi-track audio waveform extraction,
 //! lossless & vertical 9:16 trimming, multi-track audio mixing, and Discord exports.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +43,8 @@ pub struct TrimExportParams {
     pub mic_volume_pct: u32,
     pub mic_muted: bool,
     pub audio_track_roles: Vec<String>,
+    pub track_volumes: HashMap<String, u32>,
+    pub track_mutes: HashMap<String, bool>,
     pub encoder: String,
 }
 
@@ -444,8 +448,7 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, String> {
     })
 }
 
-/// Computes the deterministic thumbnail cache file path for a given video file.
-pub fn cached_thumbnail_path(video_path: &Path, thumb_dir: &Path) -> PathBuf {
+fn cached_asset_path(video_path: &Path, cache_dir: &Path, suffix: &str) -> PathBuf {
     let stem = video_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -463,7 +466,42 @@ pub fn cached_thumbnail_path(video_path: &Path, thumb_dir: &Path) -> PathBuf {
         })
         .unwrap_or((0, 0));
 
-    thumb_dir.join(format!("{stem}_{size}_{mtime}.jpg"))
+    cache_dir.join(format!("{stem}_{size}_{mtime}{suffix}"))
+}
+
+static TEMP_ASSET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_asset_path(cache_dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let seq = TEMP_ASSET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let clean_ext = ext.trim_start_matches('.');
+    cache_dir.join(format!(
+        ".tmp_{stem}_{}_{}.{clean_ext}",
+        std::process::id(),
+        seq
+    ))
+}
+
+fn finalize_temp_asset(tmp_path: &Path, final_path: &Path) -> Result<(), String> {
+    if fs::rename(tmp_path, final_path).is_ok() {
+        return Ok(());
+    }
+    if fs::metadata(final_path).is_ok_and(|m| m.len() > 0) {
+        let _ = fs::remove_file(tmp_path);
+        return Ok(());
+    }
+    let _ = fs::remove_file(final_path);
+    fs::rename(tmp_path, final_path).map_err(|e| {
+        let _ = fs::remove_file(tmp_path);
+        format!(
+            "Failed to finalize cached asset '{}': {e}",
+            final_path.display()
+        )
+    })
+}
+
+/// Computes the deterministic thumbnail cache file path for a given video file.
+pub fn cached_thumbnail_path(video_path: &Path, thumb_dir: &Path) -> PathBuf {
+    cached_asset_path(video_path, thumb_dir, ".jpg")
 }
 
 /// Generates (or returns a cached) 640px-wide JPEG thumbnail for `video_path`.
@@ -494,21 +532,31 @@ pub fn generate_thumbnail(
 
     let run_extract = |seek_sec: f64| -> Result<bool, String> {
         let seek_str = format!("{seek_sec:.3}");
+        let tmp_path = unique_temp_asset_path(thumb_dir, "thumb", "jpg");
         let status = new_command("ffmpeg")
             .args(["-v", "error", "-y", "-ss", &seek_str, "-i"])
             .arg(video_path)
             .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3"])
-            .arg(&thumb_path)
+            .arg(&tmp_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|e| format!("Failed to run ffmpeg for thumbnail: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("Failed to run ffmpeg for thumbnail: {e}")
+            })?;
 
-        let non_empty = fs::metadata(&thumb_path)
+        let non_empty = fs::metadata(&tmp_path)
             .map(|m| m.len() > 0)
             .unwrap_or(false);
-        Ok(status.success() && non_empty)
+        if status.success() && non_empty {
+            finalize_temp_asset(&tmp_path, &thumb_path)?;
+            Ok(true)
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(false)
+        }
     };
 
     if run_extract(seek)? {
@@ -519,11 +567,73 @@ pub fn generate_thumbnail(
         return Ok(thumb_path);
     }
 
-    let _ = fs::remove_file(&thumb_path);
     Err(format!(
         "FFmpeg could not extract thumbnail for '{}'",
         video_path.display()
     ))
+}
+
+/// Generates (or returns a cached) horizontal JPEG filmstrip (`frames` tiles) for timeline scrubbing.
+pub fn generate_filmstrip(
+    video_path: &Path,
+    thumb_dir: &Path,
+    duration_sec: f64,
+    frames: usize,
+) -> Result<PathBuf, String> {
+    if !video_path.is_file() {
+        return Err(format!("Video file not found: '{}'", video_path.display()));
+    }
+
+    fs::create_dir_all(thumb_dir)
+        .map_err(|e| format!("Failed to create thumbnail directory: {e}"))?;
+
+    let count = frames.clamp(4, 16);
+    let strip_path = cached_asset_path(video_path, thumb_dir, &format!("_strip_{count}.jpg"));
+    if let Ok(meta) = fs::metadata(&strip_path) {
+        if meta.len() > 0 {
+            return Ok(strip_path);
+        }
+    }
+
+    let safe_duration = if duration_sec > 0.2 {
+        duration_sec
+    } else {
+        probe_video(video_path)
+            .map(|p| p.duration_sec)
+            .unwrap_or(1.0)
+            .max(0.5)
+    };
+    let sample_fps = (count as f64) / safe_duration;
+    let vf = format!("fps={sample_fps:.6},scale=160:-2:flags=fast_bilinear,tile={count}x1");
+
+    let tmp_path = unique_temp_asset_path(thumb_dir, "strip", "jpg");
+    let status = new_command("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(video_path)
+        .args(["-vf", &vf, "-frames:v", "1", "-q:v", "5"])
+        .arg(&tmp_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Failed to run ffmpeg for filmstrip: {e}")
+        })?;
+
+    let non_empty = fs::metadata(&tmp_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+    if status.success() && non_empty {
+        finalize_temp_asset(&tmp_path, &strip_path)?;
+        Ok(strip_path)
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+        Err(format!(
+            "FFmpeg could not generate filmstrip for '{}'",
+            video_path.display()
+        ))
+    }
 }
 
 /// Captures a fast 320px-wide JPEG snapshot of a monitor region for settings preview.
@@ -708,10 +818,10 @@ pub fn extract_track_waveforms(
     }
 
     let count = if track_count > 0 {
-        track_count.min(3)
+        track_count.min(8)
     } else {
         probe_video(video_path)
-            .map(|p| p.audio_tracks.min(3))
+            .map(|p| p.audio_tracks.min(8))
             .unwrap_or(0)
     };
 
@@ -736,6 +846,106 @@ pub fn extract_track_waveforms(
     }
 
     Ok(tracks)
+}
+
+/// Extracts cached `.m4a` preview files for secondary audio streams (`1..min(track_count, 3)`).
+/// Index `0` is always `None` because the HTML5 `<video>` element plays stream `0` directly.
+pub fn extract_audio_preview_tracks(
+    video_path: &Path,
+    cache_dir: &Path,
+    track_count: usize,
+) -> Result<Vec<Option<String>>, String> {
+    if !video_path.is_file() {
+        return Err(format!("Video file not found: '{}'", video_path.display()));
+    }
+
+    let count = if track_count > 0 {
+        track_count.min(8)
+    } else {
+        probe_video(video_path)
+            .map(|p| p.audio_tracks.min(8))
+            .unwrap_or(0)
+    };
+
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("Failed to create audio preview cache dir: {e}"))?;
+
+    let mut result = vec![None];
+    for idx in 1..count {
+        let out_path = cached_asset_path(video_path, cache_dir, &format!("_a{idx}_v2.m4a"));
+        if fs::metadata(&out_path).is_ok_and(|m| m.len() > 0) {
+            result.push(Some(out_path.to_string_lossy().to_string()));
+            continue;
+        }
+
+        let map_spec = format!("0:a:{idx}");
+        let tmp_copy = unique_temp_asset_path(cache_dir, &format!("a{idx}"), "m4a");
+        let copy_ok = new_command("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(video_path)
+            .args([
+                "-map",
+                &map_spec,
+                "-vn",
+                "-c:a",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&tmp_copy)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            && fs::metadata(&tmp_copy).is_ok_and(|m| m.len() > 0);
+
+        if copy_ok {
+            finalize_temp_asset(&tmp_copy, &out_path)?;
+            result.push(Some(out_path.to_string_lossy().to_string()));
+            continue;
+        }
+        let _ = fs::remove_file(&tmp_copy);
+
+        let tmp_transcode = unique_temp_asset_path(cache_dir, &format!("a{idx}"), "m4a");
+        let transcode_ok = new_command("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(video_path)
+            .args([
+                "-map",
+                &map_spec,
+                "-vn",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ac",
+                "2",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&tmp_transcode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            && fs::metadata(&tmp_transcode).is_ok_and(|m| m.len() > 0);
+
+        if transcode_ok {
+            finalize_temp_asset(&tmp_transcode, &out_path)?;
+            result.push(Some(out_path.to_string_lossy().to_string()));
+        } else {
+            let _ = fs::remove_file(&tmp_transcode);
+            result.push(None);
+        }
+    }
+
+    Ok(result)
 }
 
 /// Calculates target video bitrate in kbps for a desired output file size in MiB,
@@ -776,6 +986,83 @@ pub fn build_video_filter(aspect_ratio: &str, max_height_720: bool) -> Option<St
         (false, true) => Some("scale=-2:min(ih\\,720)".to_string()),
         (false, false) => None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_audio_filter_with_tracks(
+    audio_tracks: usize,
+    audio_track_roles: &[String],
+    game_volume_pct: u32,
+    game_muted: bool,
+    chat_volume_pct: u32,
+    chat_muted: bool,
+    mic_volume_pct: u32,
+    mic_muted: bool,
+    track_volumes: &HashMap<String, u32>,
+    track_mutes: &HashMap<String, bool>,
+) -> Option<(Vec<String>, bool)> {
+    let game_gain = gain_factor(game_volume_pct, game_muted);
+    let chat_gain = gain_factor(chat_volume_pct, chat_muted);
+    let mic_gain = gain_factor(mic_volume_pct, mic_muted);
+
+    if !audio_track_roles.is_empty() {
+        let count = audio_tracks.min(audio_track_roles.len());
+        if count == 0 {
+            return None;
+        }
+        let gains: Vec<f64> = audio_track_roles[..count]
+            .iter()
+            .map(|role| {
+                if track_mutes.contains_key(role) || track_volumes.contains_key(role) {
+                    let vol = track_volumes.get(role).copied().unwrap_or(100);
+                    let muted = track_mutes.get(role).copied().unwrap_or(false);
+                    return gain_factor(vol, muted);
+                }
+                match role.as_str() {
+                    "game" => game_gain,
+                    "chat" => chat_gain,
+                    "mic" => mic_gain,
+                    _ => 1.0,
+                }
+            })
+            .collect();
+
+        if count == 1 {
+            return if (gains[0] - 1.0).abs() > 1e-6 {
+                Some((
+                    vec!["-af".to_string(), format!("volume={:.2}", gains[0])],
+                    false,
+                ))
+            } else {
+                None
+            };
+        }
+
+        let mut filter_parts = Vec::with_capacity(count + 1);
+        let mut inputs = String::new();
+        for (idx, gain) in gains.iter().enumerate() {
+            filter_parts.push(format!("[0:a:{idx}]volume={gain:.2}[a{idx}]"));
+            inputs.push_str(&format!("[a{idx}]"));
+        }
+        filter_parts.push(format!(
+            "{inputs}amix=inputs={count}:duration=first:dropout_transition=0[aout]"
+        ));
+        return Some((
+            vec!["-filter_complex".to_string(), filter_parts.join(";")],
+            true,
+        ));
+    }
+
+    build_audio_filter(
+        audio_tracks,
+        audio_track_roles,
+        game_volume_pct,
+        game_muted,
+        chat_volume_pct,
+        chat_muted,
+        mic_volume_pct,
+        mic_muted,
+    )
 }
 
 /// Builds FFmpeg audio filter arguments for 1, 2, or 3+ audio tracks (`Audiogerät`, `Chatgerät`, `Mikrofon`).
@@ -928,6 +1215,8 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         || params.chat_muted
         || params.mic_volume_pct != 100
         || params.mic_muted
+        || !params.track_volumes.is_empty()
+        || !params.track_mutes.is_empty()
         || audio_tracks >= 2;
 
     if preset_slug == "lossless" && !needs_vertical_crop {
@@ -945,7 +1234,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         .arg(&params.input_path);
 
         if audio_needs_processing && audio_tracks > 0 {
-            if let Some((audio_args, is_complex)) = build_audio_filter(
+            if let Some((audio_args, is_complex)) = build_audio_filter_with_tracks(
                 audio_tracks,
                 &params.audio_track_roles,
                 params.game_volume_pct,
@@ -954,6 +1243,8 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
                 params.chat_muted,
                 params.mic_volume_pct,
                 params.mic_muted,
+                &params.track_volumes,
+                &params.track_mutes,
             ) {
                 cmd.args(audio_args);
                 if is_complex {
@@ -1022,7 +1313,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
 
             let mut used_complex_audio = false;
             if audio_tracks > 0 {
-                if let Some((audio_args, is_complex)) = build_audio_filter(
+                if let Some((audio_args, is_complex)) = build_audio_filter_with_tracks(
                     audio_tracks,
                     &params.audio_track_roles,
                     params.game_volume_pct,
@@ -1031,6 +1322,8 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
                     params.chat_muted,
                     params.mic_volume_pct,
                     params.mic_muted,
+                    &params.track_volumes,
+                    &params.track_mutes,
                 ) {
                     cmd.args(audio_args);
                     used_complex_audio = is_complex;
@@ -1224,5 +1517,15 @@ mod tests {
         assert_eq!(parse_target_height("4K"), Some(2160));
         assert_eq!(parse_target_height("Original"), None);
         assert_eq!(parse_target_height("Nativ"), None);
+    }
+
+    #[test]
+    fn unique_temp_asset_path_preserves_extension_and_differs_across_calls() {
+        let dir = Path::new("thumbs");
+        let p1 = unique_temp_asset_path(dir, "a1", "m4a");
+        let p2 = unique_temp_asset_path(dir, "a1", ".m4a");
+        assert_ne!(p1, p2);
+        assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("m4a"));
+        assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("m4a"));
     }
 }

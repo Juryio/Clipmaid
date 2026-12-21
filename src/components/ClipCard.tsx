@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check,
   FolderOpen,
@@ -17,6 +17,7 @@ import { ClipThumbnail } from "./ClipThumbnail";
 interface ClipCardProps {
   clip: ClipItem;
   isSelected: boolean;
+  priority?: boolean;
   onSelect: (clip: ClipItem) => void;
   onOpenEditor: (clip: ClipItem) => void;
   onToggleFavorite: (clipId: string) => void;
@@ -32,9 +33,9 @@ function renderBadge(badge: ClipBadge, idx: number) {
       return (
         <span
           key={idx}
-          className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 backdrop-blur-sm"
+          className="inline-flex items-center gap-1 rounded-lg border border-accent bg-paper px-1.5 py-0.5 text-[11px] font-medium text-accent"
         >
-          <Mic className="h-2.5 w-2.5" />
+          <Mic className="h-2.5 w-2.5" aria-hidden="true" />
           {badge.label}
         </span>
       );
@@ -42,26 +43,18 @@ function renderBadge(badge: ClipBadge, idx: number) {
       return (
         <span
           key={idx}
-          className="inline-flex items-center gap-1 rounded border border-amber-500/25 bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 backdrop-blur-sm"
+          className="inline-flex items-center gap-1 rounded-lg border border-warning bg-paper px-1.5 py-0.5 text-[11px] font-medium text-warning"
         >
-          <Check className="h-2.5 w-2.5" />
+          <Check className="h-2.5 w-2.5" aria-hidden="true" />
           {badge.label}
         </span>
       );
     case "desktop":
-      return (
-        <span
-          key={idx}
-          className="inline-flex items-center rounded border border-white/10 bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-200 backdrop-blur-sm"
-        >
-          {badge.label}
-        </span>
-      );
     default:
       return (
         <span
           key={idx}
-          className="inline-flex items-center rounded border border-violet-500/25 bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-violet-200 backdrop-blur-sm"
+          className="inline-flex items-center rounded-lg border border-rule bg-paper px-1.5 py-0.5 text-[11px] font-medium text-ink-2"
         >
           {badge.label}
         </span>
@@ -72,6 +65,7 @@ function renderBadge(badge: ClipBadge, idx: number) {
 export function ClipCard({
   clip,
   isSelected,
+  priority = false,
   onSelect,
   onOpenEditor,
   onToggleFavorite,
@@ -80,23 +74,29 @@ export function ClipCard({
   onRevealFile,
 }: ClipCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      setConfirmDelete(false);
+    }
+  }, [menuOpen]);
 
   return (
     <article
       onClick={() => onSelect(clip)}
       onDoubleClick={() => onOpenEditor(clip)}
-      className={`group relative flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-[#13151e] transition duration-200 ${
-        isSelected
-          ? "border-violet-500/60 shadow-[0_0_24px_rgba(124,58,237,0.18)]"
-          : "border-white/[0.07] hover:border-white/[0.16] hover:bg-[#161924]"
+      className={`group relative flex cursor-pointer flex-col overflow-hidden rounded-[20px] border bg-paper-2 transition-colors hover:bg-paper-3 ${
+        isSelected ? "border-accent shadow-sm" : "border-rule"
       }`}
     >
       {/* Thumbnail */}
-      <div className="relative aspect-video w-full overflow-hidden bg-black">
+      <div className="relative aspect-video w-full overflow-hidden bg-frame">
         <ClipThumbnail
           thumbnailUrl={clip.thumbnailUrl}
           videoUrl={clip.videoUrl}
           alt={clip.title}
+          priority={priority}
         />
 
         {/* Top-left capture tags */}
@@ -114,27 +114,34 @@ export function ClipCard({
           title={
             clip.isFavorite ? "Aus Favoriten entfernen" : "Als Favorit markieren"
           }
-          className={`absolute top-2 right-2 flex h-6 w-6 items-center justify-center rounded-md bg-black/65 backdrop-blur-sm transition ${
+          aria-label={
+            clip.isFavorite ? "Aus Favoriten entfernen" : "Als Favorit markieren"
+          }
+          className={`absolute top-2 right-2 flex h-7 w-7 items-center justify-center rounded-lg bg-scrim transition-opacity ${
             clip.isFavorite
-              ? "text-amber-400 opacity-100"
-              : "text-zinc-300 opacity-0 group-hover:opacity-100 hover:text-amber-300"
+              ? "text-warning opacity-100"
+              : "text-overlay-ink opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-warning"
           }`}
         >
           <Star
-            className={`h-3.5 w-3.5 ${clip.isFavorite ? "fill-amber-400" : ""}`}
+            aria-hidden="true"
+            className={`h-3.5 w-3.5 ${clip.isFavorite ? "fill-current" : ""}`}
           />
         </button>
 
         {/* Center hover play badge */}
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition group-hover:bg-black/25">
-          <div className="flex h-10 w-10 scale-90 items-center justify-center rounded-full bg-violet-600/90 text-white opacity-0 shadow-lg transition group-hover:scale-100 group-hover:opacity-100">
-            <Play className="h-4 w-4 translate-x-[1px] fill-current" />
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-scrim-soft opacity-0 transition-opacity group-hover:opacity-100">
+          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-accent text-accent-ink">
+            <Play
+              aria-hidden="true"
+              className="h-4 w-4 translate-x-[1px] fill-current"
+            />
           </div>
         </div>
 
         {/* Bottom-right duration */}
         {clip.durationSec > 0 && (
-          <span className="absolute right-2 bottom-2 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-white backdrop-blur-sm">
+          <span className="absolute right-2 bottom-2 rounded-lg bg-scrim px-2 py-0.5 text-[11px] font-medium tabular-nums text-overlay-ink">
             {formatDuration(clip.durationSec)}
           </span>
         )}
@@ -142,37 +149,42 @@ export function ClipCard({
 
       {/* Metadata body */}
       <div className="flex flex-1 flex-col p-3.5">
-        <div className="flex items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center justify-between gap-2 text-xs">
           <span
-            className="truncate font-semibold"
-            style={{ color: clip.gameColor }}
+            className={`truncate font-medium ${
+              clip.category === "desktop"
+                ? "text-clip-desktop"
+                : "text-clip-gaming"
+            }`}
           >
             {clip.game}
           </span>
-          <span className="shrink-0 text-zinc-500">
+          <span className="shrink-0 text-muted tabular-nums">
             {formatRelativeTime(clip.createdAtMs)}
           </span>
         </div>
 
-        <h3 className="mt-1 truncate text-[13px] font-semibold text-zinc-100">
+        <h3 className="mt-1 truncate text-sm font-medium text-ink">
           {clip.title}
         </h3>
 
-        <p className="mt-1 font-mono text-[11px] text-zinc-500">
-          {clip.resolution} · {clip.fps}fps · {clip.sizeMb} MB
-        </p>
+        <div className="mt-1 flex flex-wrap items-center gap-2.5 text-xs text-muted tabular-nums">
+          <span>{clip.resolution}</span>
+          <span>{clip.fps} FPS</span>
+          <span>{clip.sizeMb} MB</span>
+        </div>
 
         {/* Footer actions */}
-        <div className="mt-3 flex items-center justify-between border-t border-white/[0.06] pt-2.5">
+        <div className="mt-3 flex items-center justify-between border-t border-rule pt-2.5">
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
               onShare(clip);
             }}
-            className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:bg-violet-600/25 hover:text-white"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 py-1 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
           >
-            <Share2 className="h-3 w-3" />
+            <Share2 className="h-3 w-3" aria-hidden="true" />
             Teilen
           </button>
 
@@ -184,15 +196,16 @@ export function ClipCard({
                 setMenuOpen((prev) => !prev);
               }}
               aria-label="Weitere Aktionen"
-              className="flex h-6 w-7 items-center justify-center rounded-md text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-200"
+              aria-expanded={menuOpen}
+              className="flex h-7 w-7 items-center justify-center rounded-xl text-muted transition-colors hover:bg-paper-3 hover:text-ink"
             >
-              <MoreHorizontal className="h-4 w-4" />
+              <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
             </button>
 
             {menuOpen && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-0 bottom-8 z-30 w-48 rounded-xl border border-white/[0.1] bg-[#181b26] p-1.5 shadow-2xl"
+                className="absolute right-0 bottom-8 z-30 w-52 rounded-xl border border-rule-2 bg-paper-3 p-1.5 shadow-card"
               >
                 <button
                   type="button"
@@ -200,9 +213,12 @@ export function ClipCard({
                     setMenuOpen(false);
                     onOpenEditor(clip);
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-white/[0.06]"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
                 >
-                  <Scissors className="h-3.5 w-3.5 text-violet-400" />
+                  <Scissors
+                    className="h-3.5 w-3.5 text-accent"
+                    aria-hidden="true"
+                  />
                   Im Editor trimmen
                 </button>
                 <button
@@ -211,9 +227,12 @@ export function ClipCard({
                     setMenuOpen(false);
                     onToggleFavorite(clip.id);
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-white/[0.06]"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
                 >
-                  <Star className="h-3.5 w-3.5 text-amber-400" />
+                  <Star
+                    className="h-3.5 w-3.5 text-warning"
+                    aria-hidden="true"
+                  />
                   {clip.isFavorite ? "Favorit entfernen" : "Zu Favoriten"}
                 </button>
                 {clip.filePath && onRevealFile && (
@@ -223,23 +242,46 @@ export function ClipCard({
                       setMenuOpen(false);
                       onRevealFile(clip);
                     }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-white/[0.06]"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
                   >
-                    <FolderOpen className="h-3.5 w-3.5 text-sky-400" />
+                    <FolderOpen
+                      className="h-3.5 w-3.5 text-accent"
+                      aria-hidden="true"
+                    />
                     Im Explorer zeigen
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onDelete(clip.id);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-400 transition hover:bg-rose-500/10"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  {clip.filePath ? "Datei löschen" : "Aus Liste entfernen"}
-                </button>
+
+                {!confirmDelete ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-error transition-colors hover:bg-error-soft"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    {clip.filePath ? "Datei löschen" : "Aus Liste entfernen"}
+                  </button>
+                ) : (
+                  <div className="mt-1 flex items-center gap-1 border-t border-rule pt-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onDelete(clip.id);
+                      }}
+                      className="flex-1 bg-error px-2 py-1.5 text-center text-xs font-medium text-accent-ink transition-opacity hover:opacity-90"
+                    >
+                      Löschen bestätigen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="border border-rule-2 bg-paper px-2 py-1.5 text-xs text-ink-2 transition-colors hover:bg-paper-2"
+                    >
+                      Abbrechen
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

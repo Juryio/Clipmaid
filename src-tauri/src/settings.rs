@@ -28,6 +28,69 @@ fn default_desktop_capture_hotkey() -> String {
     "Alt+P".to_string()
 }
 
+fn default_recording_hotkey() -> String {
+    "Alt+R".to_string()
+}
+
+fn default_screenshot_hotkey() -> String {
+    "F9".to_string()
+}
+
+fn default_ui_theme() -> String {
+    "arctic".to_string()
+}
+
+fn default_ui_font() -> String {
+    "modern".to_string()
+}
+
+fn default_overlay_position() -> String {
+    "top-right".to_string()
+}
+
+fn default_ui_radius() -> String {
+    "rounded".to_string()
+}
+
+fn default_ui_border_style() -> String {
+    "crisp".to_string()
+}
+
+fn default_ui_density() -> String {
+    "comfortable".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipHotkeyPreset {
+    pub id: String,
+    pub label: String,
+    pub hotkey: String,
+    pub duration_sec: u32,
+}
+
+fn default_clip_hotkeys() -> Vec<ClipHotkeyPreset> {
+    vec![
+        ClipHotkeyPreset {
+            id: "clip-30".to_string(),
+            label: "30s Clip".to_string(),
+            hotkey: "Ctrl+F8".to_string(),
+            duration_sec: 30,
+        },
+        ClipHotkeyPreset {
+            id: "clip-60".to_string(),
+            label: "1 Min Clip".to_string(),
+            hotkey: "F8".to_string(),
+            duration_sec: 60,
+        },
+        ClipHotkeyPreset {
+            id: "clip-120".to_string(),
+            label: "2 Min Clip".to_string(),
+            hotkey: "Ctrl+Shift+F8".to_string(),
+            duration_sec: 120,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ClipmaidSettings {
@@ -57,6 +120,32 @@ pub struct ClipmaidSettings {
     pub mic_mute_hotkey: String,
     #[serde(default = "default_desktop_capture_hotkey")]
     pub desktop_capture_hotkey: String,
+    #[serde(default)]
+    pub tracked_audio_apps: Vec<String>,
+    #[serde(default)]
+    pub autostart_with_windows: bool,
+    #[serde(default = "default_clip_hotkeys")]
+    pub clip_hotkeys: Vec<ClipHotkeyPreset>,
+    #[serde(default = "default_recording_hotkey")]
+    pub recording_hotkey: String,
+    #[serde(default = "default_screenshot_hotkey")]
+    pub screenshot_hotkey: String,
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
+    #[serde(default = "default_ui_font")]
+    pub ui_font: String,
+    #[serde(default = "default_overlay_position")]
+    pub overlay_position: String,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    #[serde(default)]
+    pub custom_clip_sound_path: String,
+    #[serde(default = "default_ui_radius")]
+    pub ui_radius: String,
+    #[serde(default = "default_ui_border_style")]
+    pub ui_border_style: String,
+    #[serde(default = "default_ui_density")]
+    pub ui_density: String,
 }
 
 impl Default for ClipmaidSettings {
@@ -71,7 +160,7 @@ impl Default for ClipmaidSettings {
             auto_clip_enabled: true,
             hotkey: "F8 / Alt+C".to_string(),
             replay_buffer_seconds: 60,
-            desktop_capture_enabled: false,
+            desktop_capture_enabled: true,
             selected_monitor_id: String::new(),
             capture_cursor: true,
             video_quality: default_video_quality(),
@@ -81,19 +170,32 @@ impl Default for ClipmaidSettings {
             mic_audio_device: default_device_id(),
             mic_mute_hotkey: default_mic_mute_hotkey(),
             desktop_capture_hotkey: default_desktop_capture_hotkey(),
+            tracked_audio_apps: Vec::new(),
+            autostart_with_windows: false,
+            clip_hotkeys: default_clip_hotkeys(),
+            recording_hotkey: default_recording_hotkey(),
+            screenshot_hotkey: default_screenshot_hotkey(),
+            ui_theme: default_ui_theme(),
+            ui_font: default_ui_font(),
+            overlay_position: default_overlay_position(),
+            sound_enabled: true,
+            custom_clip_sound_path: String::new(),
+            ui_radius: default_ui_radius(),
+            ui_border_style: default_ui_border_style(),
+            ui_density: default_ui_density(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct ClipUserMetadata {
     pub title: Option<String>,
     pub game: Option<String>,
     pub category: Option<String>,
     pub is_favorite: bool,
-    pub trim_start_sec: Option<u32>,
-    pub trim_end_sec: Option<u32>,
+    pub trim_start_sec: Option<f64>,
+    pub trim_end_sec: Option<f64>,
     pub badges: Vec<String>,
     pub description: Option<String>,
     pub aspect_ratio: Option<String>,
@@ -104,6 +206,10 @@ pub struct ClipUserMetadata {
     pub chat_muted: bool,
     pub mic_muted: bool,
     pub audio_track_roles: Vec<String>,
+    #[serde(default)]
+    pub track_volumes: HashMap<String, u32>,
+    #[serde(default)]
+    pub track_mutes: HashMap<String, bool>,
 }
 
 pub type MetadataStore = HashMap<String, ClipUserMetadata>;
@@ -325,7 +431,7 @@ mod tests {
         assert_eq!(settings.fps, 60);
         assert_eq!(settings.replay_buffer_seconds, 60);
         assert!(settings.auto_clip_enabled);
-        assert!(!settings.desktop_capture_enabled);
+        assert!(settings.desktop_capture_enabled);
         assert!(settings.capture_cursor);
     }
 
@@ -346,10 +452,21 @@ mod tests {
         let parsed: ClipmaidSettings =
             serde_json::from_str(legacy_json).expect("legacy JSON should parse");
         assert_eq!(parsed.clips_folder, "D:/Clips");
-        assert!(!parsed.desktop_capture_enabled);
+        assert!(parsed.desktop_capture_enabled);
         assert!(parsed.capture_cursor);
         assert_eq!(parsed.video_quality, "Hoch");
         assert_eq!(parsed.mic_mute_hotkey, "Alt+M");
+        assert_eq!(parsed.recording_hotkey, "Alt+R");
+        assert_eq!(parsed.screenshot_hotkey, "F9");
+        assert_eq!(parsed.ui_theme, "arctic");
+        assert_eq!(parsed.ui_font, "modern");
+        assert_eq!(parsed.overlay_position, "top-right");
+        assert!(parsed.sound_enabled);
+        assert!(parsed.custom_clip_sound_path.is_empty());
+        assert_eq!(parsed.ui_radius, "rounded");
+        assert_eq!(parsed.ui_border_style, "crisp");
+        assert_eq!(parsed.ui_density, "comfortable");
+        assert_eq!(parsed.clip_hotkeys.len(), 3);
     }
 
     #[test]
@@ -375,6 +492,24 @@ mod tests {
             mic_audio_device: "HyperX".to_string(),
             mic_mute_hotkey: "Alt+M".to_string(),
             desktop_capture_hotkey: "Alt+P".to_string(),
+            tracked_audio_apps: vec!["Spotify".to_string(), "Discord".to_string()],
+            autostart_with_windows: true,
+            clip_hotkeys: vec![ClipHotkeyPreset {
+                id: "c1".to_string(),
+                label: "45s".to_string(),
+                hotkey: "Ctrl+F7".to_string(),
+                duration_sec: 45,
+            }],
+            recording_hotkey: "Ctrl+R".to_string(),
+            screenshot_hotkey: "F10".to_string(),
+            ui_theme: "cyber".to_string(),
+            ui_font: "esports".to_string(),
+            overlay_position: "top-left".to_string(),
+            sound_enabled: false,
+            custom_clip_sound_path: "D:/Sounds/clip.wav".to_string(),
+            ui_radius: "pill".to_string(),
+            ui_border_style: "soft".to_string(),
+            ui_density: "compact".to_string(),
         };
 
         save_settings_to(&dir, &custom).expect("save_settings_to should succeed");
@@ -395,8 +530,8 @@ mod tests {
                 game: Some("Valorant".to_string()),
                 category: Some("gaming".to_string()),
                 is_favorite: true,
-                trim_start_sec: Some(5),
-                trim_end_sec: Some(25),
+                trim_start_sec: Some(5.0),
+                trim_end_sec: Some(25.0),
                 badges: vec!["F8".to_string()],
                 description: Some("Ace on A-Site".to_string()),
                 aspect_ratio: Some("9:16".to_string()),
@@ -407,6 +542,8 @@ mod tests {
                 chat_muted: false,
                 mic_muted: true,
                 audio_track_roles: vec!["game".to_string(), "mic".to_string()],
+                track_volumes: HashMap::new(),
+                track_mutes: HashMap::new(),
             },
         );
 
@@ -415,5 +552,20 @@ mod tests {
         assert_eq!(loaded, store);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_integer_trim_metadata_deserializes_as_float() {
+        let legacy_meta = r#"{
+            "d:/clips/match.mp4": {
+                "trim_start_sec": 3,
+                "trim_end_sec": 18
+            }
+        }"#;
+        let parsed: MetadataStore =
+            serde_json::from_str(legacy_meta).expect("legacy integer trim metadata should parse");
+        let entry = parsed.get("d:/clips/match.mp4").expect("entry exists");
+        assert_eq!(entry.trim_start_sec, Some(3.0));
+        assert_eq!(entry.trim_end_sec, Some(18.0));
     }
 }

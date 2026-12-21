@@ -10,7 +10,7 @@ export const DEFAULT_SETTINGS: ClipmaidSettings = {
   auto_clip_enabled: true,
   hotkey: "F8 / Alt+C",
   replay_buffer_seconds: 60,
-  desktop_capture_enabled: false,
+  desktop_capture_enabled: true,
   selected_monitor_id: "",
   capture_cursor: true,
   video_quality: "Hoch",
@@ -20,6 +20,28 @@ export const DEFAULT_SETTINGS: ClipmaidSettings = {
   mic_audio_device: "default",
   mic_mute_hotkey: "Alt+M",
   desktop_capture_hotkey: "Alt+P",
+  tracked_audio_apps: [],
+  autostart_with_windows: false,
+  clip_hotkeys: [
+    { id: "clip-30", label: "30s Clip", hotkey: "Ctrl+F8", duration_sec: 30 },
+    { id: "clip-60", label: "1 Min Clip", hotkey: "F8", duration_sec: 60 },
+    {
+      id: "clip-120",
+      label: "2 Min Clip",
+      hotkey: "Ctrl+Shift+F8",
+      duration_sec: 120,
+    },
+  ],
+  recording_hotkey: "Alt+R",
+  screenshot_hotkey: "F9",
+  ui_theme: "arctic",
+  ui_font: "modern",
+  overlay_position: "top-right",
+  sound_enabled: true,
+  custom_clip_sound_path: "",
+  ui_radius: "rounded",
+  ui_border_style: "crisp",
+  ui_density: "comfortable",
 };
 
 const WEEKDAY_LABELS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"] as const;
@@ -88,6 +110,15 @@ export function formatShortTime(totalSeconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatTimecode(totalSeconds: number): string {
+  const safe = Math.max(0, totalSeconds);
+  const tenthsTotal = Math.round(safe * 10);
+  const mins = Math.floor(tenthsTotal / 600);
+  const secs = Math.floor((tenthsTotal % 600) / 10);
+  const tenths = tenthsTotal % 10;
+  return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
 }
 
 export function formatSessionClock(totalSeconds: number): string {

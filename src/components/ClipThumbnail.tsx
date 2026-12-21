@@ -4,20 +4,23 @@ interface ClipThumbnailProps {
   thumbnailUrl?: string;
   videoUrl?: string;
   alt?: string;
+  priority?: boolean;
 }
 
 export function ClipThumbnail({
   thumbnailUrl,
   videoUrl,
   alt = "Clip Vorschaubild",
+  priority = false,
 }: ClipThumbnailProps) {
   if (thumbnailUrl) {
     return (
       <img
         src={thumbnailUrl}
         alt={alt}
-        loading="lazy"
-        className="h-full w-full object-cover"
+        loading={priority ? "eager" : "lazy"}
+        fetchPriority={priority ? "high" : "auto"}
+        className="h-full w-full bg-frame object-cover"
       />
     );
   }
@@ -26,17 +29,19 @@ export function ClipThumbnail({
     return (
       <video
         src={videoUrl}
+        poster={thumbnailUrl}
         muted
         playsInline
         preload="metadata"
-        className="h-full w-full object-cover"
+        aria-label={alt}
+        className="h-full w-full bg-frame object-cover"
       />
     );
   }
 
   return (
-    <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#161926] to-[#0d0f17] text-zinc-600">
-      <Film className="h-8 w-8" />
+    <div className="flex h-full w-full items-center justify-center bg-frame text-muted">
+      <Film className="h-8 w-8" aria-hidden="true" />
     </div>
   );
 }

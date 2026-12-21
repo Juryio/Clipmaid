@@ -22,19 +22,27 @@ import {
   deleteClipFile,
   fetchAppInfo,
   fetchAudioDevices,
+  fetchAudioSessions,
   fetchCaptureStatus,
   fetchClips,
+  fetchDrives,
+  fetchManualRecordingStatus,
   fetchMonitors,
   fetchSettings,
   fetchStorageStats,
   onGlobalHotkey,
   openClipsFolderInExplorer,
   persistSettings,
+  pickClipsFolder,
+  pickCustomSoundFile,
   revealFileInExplorer,
   saveReplayClip,
-  setDesktopCaptureMode,
+  startManualRecording,
   startReplayBuffer,
+  stopManualRecording,
   stopReplayBuffer,
+  take4kScreenshot,
+  testNotificationOverlay,
   toAssetUrl,
   toggleMicMute,
   trimAndExportClip,
@@ -43,6 +51,7 @@ import {
 import type {
   AppInfo,
   AspectRatioMode,
+  AudioAppSession,
   AudioDevicesSnapshot,
   CaptureStatus,
   ClipBadge,
@@ -50,6 +59,7 @@ import type {
   ClipItem,
   ClipmaidSettings,
   ClipRecord,
+  DriveInfo,
   ExportResult,
   MonitorInfo,
   NavTab,
@@ -82,7 +92,7 @@ function clipRecordToItem(record: ClipRecord): ClipItem {
   return {
     id: record.id,
     game: record.game,
-    gameColor: record.category === "desktop" ? "#94a3b8" : "#a78bfa",
+    gameColor: record.category === "desktop" ? "desktop" : "gaming",
     title: record.title,
     category: record.category === "desktop" ? "desktop" : "gaming",
     durationSec: record.duration_sec,
@@ -110,6 +120,8 @@ function clipRecordToItem(record: ClipRecord): ClipItem {
     gameMuted: record.game_muted ?? false,
     chatMuted: record.chat_muted ?? false,
     micMuted: record.mic_muted ?? false,
+    trackVolumes: record.track_volumes ?? {},
+    trackMutes: record.track_mutes ?? {},
   };
 }
 
@@ -131,15 +143,23 @@ export default function App() {
     playback_devices: [],
     capture_devices: [],
   });
+  const [audioSessions, setAudioSessions] = useState<AudioAppSession[]>([]);
+  const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [clips, setClips] = useState<ClipItem[]>([]);
+  const [isLoadingClips, setIsLoadingClips] = useState(true);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [filter, setFilter] = useState<ClipFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [captureStatus, setCaptureStatus] = useState<CaptureStatus | null>(null);
   const [isArmed, setIsArmed] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [isTogglingReplay, setIsTogglingReplay] = useState(false);
   const [isSavingClip, setIsSavingClip] = useState(false);
   const [sessionSeconds, setSessionSeconds] = useState(0);
+  const [isManualRecording, setIsManualRecording] = useState(false);
+  const [isTogglingManualRec, setIsTogglingManualRec] = useState(false);
+  const [manualRecSeconds, setManualRecSeconds] = useState(0);
+  const [isTakingScreenshot, setIsTakingScreenshot] = useState(false);
   const [usedGb, setUsedGb] = useState(0);
   const [showRightPanel, setShowRightPanel] = useState(true);
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -148,6 +168,26 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const blobUrlsRef = useRef<Set<string>>(new Set());
   const isSavingClipRef = useRef(false);
+  const isTogglingReplayRef = useRef(false);
+  const isTogglingManualRecRef = useRef(false);
+  const isTakingScreenshotRef = useRef(false);
+
+  // Apply selected theme, font, radius, border & density immediately to document root
+  useEffect(() => {
+    document.documentElement.dataset.theme = settings.ui_theme || "arctic";
+    document.documentElement.dataset.font = settings.ui_font || "modern";
+    document.documentElement.dataset.radius = settings.ui_radius || "rounded";
+    document.documentElement.dataset.border =
+      settings.ui_border_style || "crisp";
+    document.documentElement.dataset.density =
+      settings.ui_density || "comfortable";
+  }, [
+    settings.ui_theme,
+    settings.ui_font,
+    settings.ui_radius,
+    settings.ui_border_style,
+    settings.ui_density,
+  ]);
 
   useEffect(() => {
     const urls = blobUrlsRef.current;
@@ -171,25 +211,29 @@ export default function App() {
   );
 
   const refreshLibrary = useCallback(async () => {
-    const [records, stats] = await Promise.all([
-      fetchClips(),
-      fetchStorageStats(),
-    ]);
-    const items = records.map(clipRecordToItem);
-    setClips((prev) => {
-      const localUrls = prev.filter((c) => !c.filePath && c.videoUrl);
-      const merged = [...items, ...localUrls];
-      setSelectedClipId((currentId) => {
-        if (currentId && merged.some((c) => c.id === currentId)) {
-          return currentId;
-        }
-        return merged[0]?.id ?? null;
+    try {
+      const [records, stats] = await Promise.all([
+        fetchClips(),
+        fetchStorageStats(),
+      ]);
+      const items = records.map(clipRecordToItem);
+      setClips((prev) => {
+        const localUrls = prev.filter((c) => !c.filePath && c.videoUrl);
+        const merged = [...items, ...localUrls];
+        setSelectedClipId((currentId) => {
+          if (currentId && merged.some((c) => c.id === currentId)) {
+            return currentId;
+          }
+          return merged[0]?.id ?? null;
+        });
+        return merged;
       });
-      return merged;
-    });
-    if (stats) {
-      setStorageStats(stats);
-      setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
+      if (stats) {
+        setStorageStats(stats);
+        setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
+      }
+    } finally {
+      setIsLoadingClips(false);
     }
   }, []);
 
@@ -205,16 +249,31 @@ export default function App() {
   }, []);
 
   const refreshAudio = useCallback(async () => {
-    const snapshot = await fetchAudioDevices();
+    const [snapshot, sessions] = await Promise.all([
+      fetchAudioDevices(),
+      fetchAudioSessions(),
+    ]);
     setAudioDevices(snapshot);
+    setAudioSessions(sessions);
   }, []);
 
-  // Load Tauri backend info, settings, monitors, audio devices, capture status, and clips on mount
+  const refreshAudioSessions = useCallback(async () => {
+    const sessions = await fetchAudioSessions();
+    setAudioSessions(sessions);
+  }, []);
+
+  const refreshDrives = useCallback(async () => {
+    const list = await fetchDrives();
+    setDrives(list);
+  }, []);
+
+  // Load Tauri backend info, settings, monitors, audio devices, drives, capture status, and clips on mount
   useEffect(() => {
     void fetchAppInfo().then(setAppInfo);
     void fetchSettings().then(setSettings);
     void refreshMonitors(true);
     void refreshAudio();
+    void refreshDrives();
     void fetchCaptureStatus().then((status) => {
       if (status) {
         setCaptureStatus(status);
@@ -222,8 +281,13 @@ export default function App() {
         setIsRecording(status.is_recording);
       }
     });
+    void fetchManualRecordingStatus().then((status) => {
+      if (status) {
+        setIsManualRecording(status.is_recording);
+      }
+    });
     void refreshLibrary();
-  }, [refreshAudio, refreshLibrary, refreshMonitors]);
+  }, [refreshAudio, refreshDrives, refreshLibrary, refreshMonitors]);
 
   // Poll capture status while armed (for fullscreen detection transitions) and tick clock while recording
   useEffect(() => {
@@ -263,49 +327,131 @@ export default function App() {
     };
   }, [isRecording]);
 
-  const handleSaveReplayClip = useCallback(async () => {
-    if (isSavingClipRef.current) return;
-    isSavingClipRef.current = true;
-    setIsSavingClip(true);
-    try {
-      const record = await saveReplayClip(settings.replay_buffer_seconds);
-      const item = clipRecordToItem(record);
-      setClips((prev) => [item, ...prev]);
-      setSelectedClipId(item.id);
-      const status = await fetchCaptureStatus();
-      if (status) setCaptureStatus(status);
-      const stats = await fetchStorageStats();
-      if (stats) {
-        setStorageStats(stats);
-        setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
-      }
-      pushToast(`Clip gespeichert: "${item.title}"`, "success");
-    } catch (err) {
-      pushToast(formatErrorMessage(err), "warning");
-    } finally {
-      isSavingClipRef.current = false;
-      setIsSavingClip(false);
+  useEffect(() => {
+    if (!isManualRecording) {
+      setManualRecSeconds(0);
+      return;
     }
-  }, [pushToast, settings.replay_buffer_seconds]);
+    const clockInterval = window.setInterval(() => {
+      setManualRecSeconds((s) => s + 1);
+    }, 1000);
+    return () => {
+      window.clearInterval(clockInterval);
+    };
+  }, [isManualRecording]);
 
-  const handleToggleDesktopCapture = useCallback(async () => {
-    const nextEnabled = !settings.desktop_capture_enabled;
-    setSettings((prev) => ({ ...prev, desktop_capture_enabled: nextEnabled }));
+  const handleSaveReplayClip = useCallback(
+    async (customDurationSec?: number) => {
+      if (isSavingClipRef.current) return;
+      isSavingClipRef.current = true;
+      setIsSavingClip(true);
+      const durationToSave =
+        customDurationSec ?? settings.replay_buffer_seconds;
+      try {
+        const record = await saveReplayClip(durationToSave);
+        const item = clipRecordToItem(record);
+        setClips((prev) => [item, ...prev]);
+        setSelectedClipId(item.id);
+        const status = await fetchCaptureStatus();
+        if (status) setCaptureStatus(status);
+        const stats = await fetchStorageStats();
+        if (stats) {
+          setStorageStats(stats);
+          setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
+        }
+        pushToast(`Clip gespeichert (${durationToSave}s): "${item.title}"`, "success");
+      } catch (err) {
+        pushToast(formatErrorMessage(err), "warning");
+      } finally {
+        isSavingClipRef.current = false;
+        setIsSavingClip(false);
+      }
+    },
+    [pushToast, settings.replay_buffer_seconds],
+  );
+
+  const handleToggleArmed = useCallback(async () => {
+    if (isTogglingReplayRef.current) return;
+    isTogglingReplayRef.current = true;
+    setIsTogglingReplay(true);
     try {
-      const status = await setDesktopCaptureMode(nextEnabled);
+      if (isArmed) {
+        const status = await stopReplayBuffer();
+        setCaptureStatus(status);
+        setIsArmed(false);
+        setIsRecording(false);
+        pushToast("Replay-Buffer beendet.", "info");
+        return;
+      }
+
+      const status = await startReplayBuffer();
       setCaptureStatus(status);
       setIsArmed(status.is_armed);
       setIsRecording(status.is_recording);
       pushToast(
-        nextEnabled
-          ? "Desktop-Erfassungsmodus AN (nimmt gewählten Monitor auf)"
-          : "Desktop-Erfassungsmodus AUS (nur Vollbildanwendungen)",
-        "info",
+        `Replay-Buffer gestartet (${settings.hotkey || "F8"} zum Clippen)`,
+        "success",
+      );
+    } catch (err) {
+      setIsArmed(false);
+      setIsRecording(false);
+      pushToast(formatErrorMessage(err), "warning");
+    } finally {
+      isTogglingReplayRef.current = false;
+      setIsTogglingReplay(false);
+    }
+  }, [isArmed, pushToast, settings.hotkey]);
+
+  const handleToggleManualRecording = useCallback(async () => {
+    if (isTogglingManualRecRef.current) return;
+    isTogglingManualRecRef.current = true;
+    setIsTogglingManualRec(true);
+    try {
+      if (isManualRecording) {
+        const record = await stopManualRecording();
+        setIsManualRecording(false);
+        const item = clipRecordToItem(record);
+        setClips((prev) => [item, ...prev]);
+        setSelectedClipId(item.id);
+        const stats = await fetchStorageStats();
+        if (stats) {
+          setStorageStats(stats);
+          setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
+        }
+        pushToast(`Aufnahme gespeichert: "${item.title}"`, "success");
+        return;
+      }
+
+      const status = await startManualRecording();
+      setIsManualRecording(status.is_recording);
+      pushToast("Durchgehende Bildschirmaufnahme gestartet!", "success");
+    } catch (err) {
+      pushToast(formatErrorMessage(err), "warning");
+    } finally {
+      isTogglingManualRecRef.current = false;
+      setIsTogglingManualRec(false);
+    }
+  }, [isManualRecording, pushToast]);
+
+  const handleTakeScreenshot = useCallback(async () => {
+    if (isTakingScreenshotRef.current) return;
+    isTakingScreenshotRef.current = true;
+    setIsTakingScreenshot(true);
+    try {
+      const res = await take4kScreenshot();
+      pushToast(
+        res.copied_to_clipboard
+          ? `4K Screenshot in Zwischenablage kopiert (${res.file_name})`
+          : `4K Screenshot gespeichert (${res.file_name})`,
+        "success",
       );
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
+    } finally {
+      isTakingScreenshotRef.current = false;
+      setIsTakingScreenshot(false);
     }
-  }, [pushToast, settings.desktop_capture_enabled]);
+  }, [pushToast]);
 
   const handleToggleMicMute = useCallback(async () => {
     try {
@@ -324,17 +470,27 @@ export default function App() {
 
   const hotkeyHandlersRef = useRef({
     saveClip: handleSaveReplayClip,
-    toggleDesktop: handleToggleDesktopCapture,
+    toggleReplayBuffer: handleToggleArmed,
     toggleMicMute: handleToggleMicMute,
+    toggleManualRecording: handleToggleManualRecording,
+    takeScreenshot: handleTakeScreenshot,
   });
 
   useEffect(() => {
     hotkeyHandlersRef.current = {
       saveClip: handleSaveReplayClip,
-      toggleDesktop: handleToggleDesktopCapture,
+      toggleReplayBuffer: handleToggleArmed,
       toggleMicMute: handleToggleMicMute,
+      toggleManualRecording: handleToggleManualRecording,
+      takeScreenshot: handleTakeScreenshot,
     };
-  }, [handleSaveReplayClip, handleToggleDesktopCapture, handleToggleMicMute]);
+  }, [
+    handleSaveReplayClip,
+    handleToggleArmed,
+    handleToggleManualRecording,
+    handleToggleMicMute,
+    handleTakeScreenshot,
+  ]);
 
   // Native Windows global hotkeys (work even while fullscreen games have focus)
   useEffect(() => {
@@ -345,10 +501,19 @@ export default function App() {
       if (!active) return;
       if (action === "save_clip") {
         void hotkeyHandlersRef.current.saveClip();
+      } else if (action.startsWith("save_clip:")) {
+        const secs = Number(action.slice("save_clip:".length));
+        void hotkeyHandlersRef.current.saveClip(
+          Number.isFinite(secs) && secs > 0 ? secs : undefined,
+        );
       } else if (action === "toggle_desktop_capture") {
-        void hotkeyHandlersRef.current.toggleDesktop();
+        void hotkeyHandlersRef.current.toggleReplayBuffer();
       } else if (action === "toggle_mic_mute") {
         void hotkeyHandlersRef.current.toggleMicMute();
+      } else if (action === "toggle_manual_recording") {
+        void hotkeyHandlersRef.current.toggleManualRecording();
+      } else if (action === "take_screenshot") {
+        void hotkeyHandlersRef.current.takeScreenshot();
       }
     }).then((fn) => {
       if (active) {
@@ -411,46 +576,6 @@ export default function App() {
     const latest = Math.max(...clips.map((c) => c.createdAtMs));
     return formatRelativeTime(latest).toLowerCase();
   }, [clips]);
-
-  const handleToggleArmed = async () => {
-    if (isArmed) {
-      const status = await stopReplayBuffer();
-      setCaptureStatus(status);
-      setIsArmed(false);
-      setIsRecording(false);
-      pushToast("Aufnahme-Überwachung gestoppt", "info");
-      return;
-    }
-
-    try {
-      const status = await startReplayBuffer();
-      setCaptureStatus(status);
-      setIsArmed(status.is_armed);
-      setIsRecording(status.is_recording);
-      pushToast(
-        settings.desktop_capture_enabled
-          ? "Desktop-Replay-Buffer gestartet (F8 zum Clippen)"
-          : "Vollbild-Überwachung aktiv — startet Aufnahme bei Vollbild-App",
-        "success",
-      );
-    } catch (err) {
-      pushToast(formatErrorMessage(err), "warning");
-    }
-  };
-
-  const handleToggleAutoClip = async () => {
-    const next = { ...settings, auto_clip_enabled: !settings.auto_clip_enabled };
-    try {
-      const saved = await persistSettings(next);
-      setSettings(saved);
-      pushToast(
-        saved.auto_clip_enabled ? "Auto-Clip aktiviert" : "Auto-Clip pausiert",
-        "info",
-      );
-    } catch (err) {
-      pushToast(formatErrorMessage(err), "warning");
-    }
-  };
 
   const handleOpenFolder = async () => {
     const res = await openClipsFolderInExplorer();
@@ -579,6 +704,8 @@ export default function App() {
           gameMuted: patch.game_muted ?? c.gameMuted,
           chatMuted: patch.chat_muted ?? c.chatMuted,
           micMuted: patch.mic_muted ?? c.micMuted,
+          trackVolumes: patch.track_volumes ?? c.trackVolumes,
+          trackMutes: patch.track_mutes ?? c.trackMutes,
         };
       }),
     );
@@ -630,6 +757,8 @@ export default function App() {
       chatMuted: boolean;
       micVolumePct: number;
       micMuted: boolean;
+      trackVolumes?: Record<string, number>;
+      trackMutes?: Record<string, boolean>;
     },
   ): Promise<ExportResult | null> => {
     if (!clip.filePath) {
@@ -644,7 +773,7 @@ export default function App() {
       const result = await trimAndExportClip({
         file_path: clip.filePath,
         start_sec: params.startSec,
-        end_sec: Math.max(params.startSec + 1, params.endSec),
+        end_sec: Math.max(params.startSec + 0.2, params.endSec),
         preset,
         aspect_ratio: params.aspectRatio,
         game_volume_pct: params.gameVolumePct,
@@ -653,6 +782,8 @@ export default function App() {
         chat_muted: params.chatMuted,
         mic_volume_pct: params.micVolumePct,
         mic_muted: params.micMuted,
+        track_volumes: params.trackVolumes,
+        track_mutes: params.trackMutes,
       });
       await refreshLibrary();
       pushToast(`Export abgeschlossen: ${result.file_name}`, "success");
@@ -687,14 +818,17 @@ export default function App() {
       pushToast("Videodatei konnte nicht geladen werden.", "warning");
     };
     probe.onloadedmetadata = () => {
-      const durationSec = Math.max(1, Math.round(probe.duration || 0));
+      const durationSec = Math.max(
+        1,
+        Math.round((probe.duration || 0) * 10) / 10,
+      );
       const resolution =
-        probe.videoHeight > 0 ? `${probe.videoHeight}p` : "—";
+        probe.videoHeight > 0 ? `${probe.videoHeight}p` : "-";
 
       const imported: ClipItem = {
         id: clipId,
         game: "Importiertes Video",
-        gameColor: "#a78bfa",
+        gameColor: "desktop",
         title: cleanTitle,
         category: "desktop",
         durationSec,
@@ -716,6 +850,8 @@ export default function App() {
         gameMuted: false,
         chatMuted: false,
         micMuted: false,
+        trackVolumes: {},
+        trackMutes: {},
       };
 
       setClips((prev) => [imported, ...prev]);
@@ -744,7 +880,7 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[#0b0c10] text-zinc-100">
+    <div className="flex h-full w-full overflow-hidden bg-paper text-ink">
       {/* Hidden file input for local video import */}
       <input
         ref={fileInputRef}
@@ -762,11 +898,14 @@ export default function App() {
         <TopBar
           captureStatus={captureStatus}
           isArmed={isArmed}
+          isTogglingReplay={isTogglingReplay}
           onToggleArmed={() => void handleToggleArmed()}
-          desktopCaptureEnabled={settings.desktop_capture_enabled}
-          onToggleDesktopCapture={() => void handleToggleDesktopCapture()}
-          autoClipEnabled={settings.auto_clip_enabled}
-          onToggleAutoClip={() => void handleToggleAutoClip()}
+          isManualRecording={isManualRecording}
+          isTogglingManualRec={isTogglingManualRec}
+          manualRecSeconds={manualRecSeconds}
+          onToggleManualRecording={() => void handleToggleManualRecording()}
+          isTakingScreenshot={isTakingScreenshot}
+          onTakeScreenshot={() => void handleTakeScreenshot()}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           showRightPanel={showRightPanel}
@@ -781,6 +920,7 @@ export default function App() {
                 <LiveSessionHero
                   isArmed={isArmed}
                   isRecording={isRecording}
+                  isTogglingReplay={isTogglingReplay}
                   captureStatus={captureStatus}
                   monitors={monitors}
                   activeMonitor={activeMonitor}
@@ -791,15 +931,24 @@ export default function App() {
                   lastClipLabel={lastClipLabel}
                   settings={settings}
                   isSavingClip={isSavingClip}
+                  isManualRecording={isManualRecording}
+                  isTogglingManualRec={isTogglingManualRec}
+                  manualRecSeconds={manualRecSeconds}
+                  isTakingScreenshot={isTakingScreenshot}
                   onToggleArmed={() => void handleToggleArmed()}
-                  onToggleDesktopCapture={() => void handleToggleDesktopCapture()}
+                  onToggleManualRecording={() =>
+                    void handleToggleManualRecording()
+                  }
+                  onTakeScreenshot={() => void handleTakeScreenshot()}
                   onSelectMonitor={(monitorId) =>
                     void handleSaveSettings({
                       ...settings,
                       selected_monitor_id: monitorId,
                     })
                   }
-                  onSaveReplayClip={() => void handleSaveReplayClip()}
+                  onSaveReplayClip={(durSec) =>
+                    void handleSaveReplayClip(durSec)
+                  }
                 />
 
                 <StorageCard
@@ -815,10 +964,10 @@ export default function App() {
               <section className="mt-6">
                 <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
-                    <h2 className="text-[15px] font-bold tracking-tight text-white">
+                    <h2 className="min-w-0 break-words text-[15px] font-medium text-ink">
                       Kürzliche Clips
                     </h2>
-                    <span className="rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-300">
+                    <span className="rounded-lg border border-rule bg-paper-2 px-2 py-0.5 text-xs font-medium tabular-nums text-ink-2">
                       {clips.length}
                     </span>
                   </div>
@@ -839,18 +988,19 @@ export default function App() {
                           key={item.id}
                           type="button"
                           onClick={() => setFilter(item.id)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                          className={`inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-xs font-medium transition-colors ${
                             active
-                              ? "bg-violet-600 text-white shadow-[0_0_14px_rgba(124,58,237,0.4)]"
-                              : "border border-white/[0.07] bg-[#141720] text-zinc-400 hover:border-white/[0.14] hover:text-zinc-200"
+                              ? "bg-accent text-accent-ink"
+                              : "border border-rule-2 bg-paper-2 text-muted hover:bg-paper-3 hover:text-ink"
                           }`}
                         >
                           {item.id === "favorites" && (
                             <Star
+                              aria-hidden="true"
                               className={`h-3 w-3 ${
                                 active
-                                  ? "fill-amber-300 text-amber-300"
-                                  : "fill-amber-400 text-amber-400"
+                                  ? "fill-accent-ink text-accent-ink"
+                                  : "fill-warning text-warning"
                               }`}
                             />
                           )}
@@ -862,36 +1012,50 @@ export default function App() {
                 </div>
 
                 {/* Clips Grid + Import Card */}
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {filteredClips.map((clip) => (
-                    <ClipCard
-                      key={clip.id}
-                      clip={clip}
-                      isSelected={clip.id === selectedClip?.id}
-                      onSelect={(c) => setSelectedClipId(c.id)}
-                      onOpenEditor={handleOpenEditor}
-                      onToggleFavorite={(id) => void handleToggleFavorite(id)}
-                      onShare={handleShareClip}
-                      onDelete={(id) => void handleDeleteClip(id)}
-                      onRevealFile={(c) =>
-                        c.filePath ? void handleRevealFilePath(c.filePath) : undefined
-                      }
-                    />
-                  ))}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-[repeat(2,minmax(0,1fr))] lg:grid-cols-[repeat(3,minmax(0,1fr))]">
+                  {isLoadingClips && clips.length === 0
+                    ? Array.from({ length: 3 }).map((_, idx) => (
+                        <div
+                          key={`clip-skeleton-${idx}`}
+                          aria-hidden="true"
+                          className="flex flex-col overflow-hidden rounded-2xl border border-rule bg-paper-2"
+                        >
+                          <div className="aspect-video w-full animate-pulse bg-paper-3" />
+                          <div className="space-y-2 p-3">
+                            <div className="h-3.5 w-3/4 animate-pulse bg-paper-3" />
+                            <div className="h-3 w-1/2 animate-pulse bg-paper-3" />
+                          </div>
+                        </div>
+                      ))
+                    : filteredClips.map((clip) => (
+                        <ClipCard
+                          key={clip.id}
+                          clip={clip}
+                          isSelected={clip.id === selectedClip?.id}
+                          onSelect={(c) => setSelectedClipId(c.id)}
+                          onOpenEditor={handleOpenEditor}
+                          onToggleFavorite={(id) => void handleToggleFavorite(id)}
+                          onShare={handleShareClip}
+                          onDelete={(id) => void handleDeleteClip(id)}
+                          onRevealFile={(c) =>
+                            c.filePath ? void handleRevealFilePath(c.filePath) : undefined
+                          }
+                        />
+                      ))}
 
                   {/* Import Video Card */}
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="group flex min-h-[248px] flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-white/[0.1] bg-[#11131b]/75 p-6 text-zinc-400 transition hover:border-violet-500/50 hover:bg-[#151824] hover:text-zinc-100"
+                    className="nowrap-btn group flex min-h-[248px] flex-col items-center justify-center gap-2.5 whitespace-nowrap rounded-2xl border border-dashed border-rule-2 bg-paper-2 p-6 text-muted transition-colors hover:border-accent hover:bg-paper-3 hover:text-ink"
                   >
-                    <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/[0.08] bg-[#181b26] text-zinc-400 transition group-hover:border-violet-500/40 group-hover:text-violet-300">
-                      <Upload className="h-5 w-5" />
+                    <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-rule bg-paper-3 text-muted transition-colors group-hover:border-accent group-hover:text-accent">
+                      <Upload className="h-5 w-5" aria-hidden="true" />
                     </span>
-                    <span className="text-xs font-semibold">
+                    <span className="whitespace-nowrap text-xs font-medium">
                       Video importieren
                     </span>
-                    <span className="text-[11px] text-zinc-500">
+                    <span className="text-xs text-muted">
                       MP4, MKV, WebM oder MOV
                     </span>
                   </button>
@@ -903,6 +1067,7 @@ export default function App() {
           {activeTab === "library" && (
             <LibraryView
               clips={clips}
+              isLoading={isLoadingClips}
               selectedClipId={selectedClip?.id ?? null}
               onSelectClip={(c) => setSelectedClipId(c.id)}
               onOpenEditor={handleOpenEditor}
@@ -954,10 +1119,17 @@ export default function App() {
               monitors={monitors}
               monitorPreviewVersion={monitorPreviewVersion}
               audioDevices={audioDevices}
+              audioSessions={audioSessions}
+              drives={drives}
               storageStats={storageStats}
               isRefreshingMonitors={isRefreshingMonitors}
               onRefreshMonitors={() => void refreshMonitors(true)}
               onRefreshAudio={() => void refreshAudio()}
+              onRefreshAudioSessions={() => void refreshAudioSessions()}
+              onRefreshDrives={() => void refreshDrives()}
+              onPickClipsFolder={pickClipsFolder}
+              onPickCustomSound={pickCustomSoundFile}
+              onTestOverlay={() => void testNotificationOverlay()}
               onSave={(next) => void handleSaveSettings(next)}
             />
           )}
@@ -978,18 +1150,19 @@ export default function App() {
       {toast && (
         <div
           key={toast.id}
-          className="fixed right-5 bottom-5 z-50 flex items-center gap-2 rounded-xl border border-white/[0.1] bg-[#181b27]/95 px-4 py-2.5 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur-md"
+          className="fixed right-5 bottom-5 z-50 flex items-center gap-2.5 rounded-2xl border border-rule-2 bg-paper-3 px-4 py-2.5 text-xs font-medium text-ink shadow-card"
         >
           <span
-            className={`h-2 w-2 rounded-full ${
+            aria-hidden="true"
+            className={`h-2 w-2 shrink-0 rounded-full ${
               toast.tone === "success"
-                ? "bg-emerald-400"
+                ? "bg-success"
                 : toast.tone === "warning"
-                  ? "bg-amber-400"
-                  : "bg-violet-400"
+                  ? "bg-warning"
+                  : "bg-accent"
             }`}
           />
-          {toast.text}
+          <span>{toast.text}</span>
         </div>
       )}
     </div>
