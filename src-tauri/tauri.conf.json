@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "io.jury.clipmaid",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeDevCommand": "node scripts/dev-server.mjs",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
@@ -35,6 +35,17 @@
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": [
+      "binaries/ffmpeg.exe",
+      "binaries/ffprobe.exe"
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "languages": ["German", "English"],
+        "displayLanguageSelector": false
+      }
+    }
   }
 }

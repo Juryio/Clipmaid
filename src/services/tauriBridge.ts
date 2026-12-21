@@ -4,13 +4,17 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { DEFAULT_SETTINGS } from "../utils/format";
 import type {
   AppInfo,
+  AudioAppSession,
   AudioDevicesSnapshot,
   CaptureStatus,
   CleanupResult,
   ClipmaidSettings,
   ClipRecord,
+  DriveInfo,
   ExportResult,
+  ManualRecordingStatus,
   MonitorInfo,
+  ScreenshotResult,
   StorageStats,
   TrimExportRequest,
   UpdateClipMetadataRequest,
@@ -85,6 +89,15 @@ export async function persistSettings(
   });
 }
 
+export async function setHotkeysPaused(paused: boolean): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke<void>("set_hotkeys_paused", { paused });
+  } catch {
+    // Ignore if backend is unavailable
+  }
+}
+
 export async function fetchStorageStats(): Promise<StorageStats | null> {
   if (!isTauri()) return null;
   try {
@@ -113,6 +126,42 @@ export async function fetchAudioDevices(): Promise<AudioDevicesSnapshot> {
     return await invoke<AudioDevicesSnapshot>("list_audio_devices");
   } catch {
     return { playback_devices: [], capture_devices: [] };
+  }
+}
+
+export async function fetchAudioSessions(): Promise<AudioAppSession[]> {
+  if (!isTauri()) return [];
+  try {
+    return await invoke<AudioAppSession[]>("list_audio_sessions");
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchDrives(): Promise<DriveInfo[]> {
+  if (!isTauri()) return [];
+  try {
+    return await invoke<DriveInfo[]>("list_drives");
+  } catch {
+    return [];
+  }
+}
+
+export async function pickClipsFolder(): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<string | null>("pick_clips_folder");
+  } catch {
+    return null;
+  }
+}
+
+export async function pickCustomSoundFile(): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<string | null>("pick_custom_sound_file");
+  } catch {
+    return null;
   }
 }
 
@@ -301,23 +350,15 @@ export async function toggleMicMute(): Promise<CaptureStatus> {
   return await invoke<CaptureStatus>("toggle_mic_mute");
 }
 
-export type GlobalHotkeyAction =
-  | "save_clip"
-  | "toggle_desktop_capture"
-  | "toggle_mic_mute";
+export type GlobalHotkeyAction = string;
 
 export async function onGlobalHotkey(
   handler: (action: GlobalHotkeyAction) => void,
 ): Promise<() => void> {
   if (!isTauri()) return () => {};
   const unlisten = await listen<string>("clipmaid://hotkey", (event) => {
-    const action = event.payload;
-    if (
-      action === "save_clip" ||
-      action === "toggle_desktop_capture" ||
-      action === "toggle_mic_mute"
-    ) {
-      handler(action);
+    if (typeof event.payload === "string" && event.payload.length > 0) {
+      handler(event.payload);
     }
   });
   return unlisten;
@@ -342,6 +383,51 @@ export async function fetchCaptureStatus(): Promise<CaptureStatus | null> {
     return await invoke<CaptureStatus>("get_capture_status");
   } catch {
     return null;
+  }
+}
+
+export async function startManualRecording(): Promise<ManualRecordingStatus> {
+  if (!isTauri()) {
+    throw new Error(
+      "Daueraufnahme ist nur in der Windows Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<ManualRecordingStatus>("start_manual_recording");
+}
+
+export async function stopManualRecording(): Promise<ClipRecord> {
+  if (!isTauri()) {
+    throw new Error(
+      "Daueraufnahme ist nur in der Windows Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<ClipRecord>("stop_manual_recording");
+}
+
+export async function fetchManualRecordingStatus(): Promise<ManualRecordingStatus | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<ManualRecordingStatus>("get_manual_recording_status");
+  } catch {
+    return null;
+  }
+}
+
+export async function take4kScreenshot(): Promise<ScreenshotResult> {
+  if (!isTauri()) {
+    throw new Error(
+      "4K-Screenshots sind nur in der Windows Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<ScreenshotResult>("take_screenshot");
+}
+
+export async function testNotificationOverlay(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke<void>("test_notification_overlay");
+  } catch {
+    // Ignore if unavailable
   }
 }
 

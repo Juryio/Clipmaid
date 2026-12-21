@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
@@ -8,12 +9,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
-use crate::capture::{self, AudioDevicesSnapshot, CaptureStatus, MonitorInfo, ReplayBufferManager};
+use crate::capture::{
+    self, AudioAppSession, AudioDevicesSnapshot, CaptureStatus, DriveInfo, ManualRecorder,
+    ManualRecordingStatus, MonitorInfo, ReplayBufferManager, ScreenshotResult,
+};
 use crate::ffmpeg::{self, ExportResult, TrimExportParams};
 use crate::hotkeys::HotkeysManager;
+use crate::notify;
 use crate::settings::{
     self, ClipUserMetadata, ClipmaidSettings, MetadataStore, ProbeCacheEntry, ProbeCacheStore,
 };
+use crate::sound::{self, SoundKind};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
@@ -31,6 +37,7 @@ pub struct AppState {
     pub metadata: Arc<Mutex<MetadataStore>>,
     pub probe_cache: Arc<Mutex<ProbeCacheStore>>,
     pub capture: Arc<Mutex<ReplayBufferManager>>,
+    pub manual_recorder: Arc<Mutex<ManualRecorder>>,
     pub hotkeys: Arc<Mutex<HotkeysManager>>,
 }
 
@@ -41,6 +48,7 @@ impl Default for AppState {
             metadata: Arc::new(Mutex::new(settings::load_metadata())),
             probe_cache: Arc::new(Mutex::new(settings::load_probe_cache())),
             capture: Arc::new(Mutex::new(ReplayBufferManager::new())),
+            manual_recorder: Arc::new(Mutex::new(ManualRecorder::new())),
             hotkeys: Arc::new(Mutex::new(HotkeysManager::new())),
         }
     }
@@ -87,6 +95,8 @@ pub struct ClipRecord {
     pub chat_muted: bool,
     pub mic_muted: bool,
     pub audio_track_roles: Vec<String>,
+    pub track_volumes: HashMap<String, u32>,
+    pub track_mutes: HashMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +115,8 @@ pub struct UpdateClipMetadataRequest {
     pub game_muted: Option<bool>,
     pub chat_muted: Option<bool>,
     pub mic_muted: Option<bool>,
+    pub track_volumes: Option<HashMap<String, u32>>,
+    pub track_mutes: Option<HashMap<String, bool>>,
 }
 
 fn default_volume_pct() -> u32 {
@@ -128,6 +140,10 @@ pub struct TrimExportRequest {
     pub chat_muted: bool,
     pub mic_volume_pct: u32,
     pub mic_muted: bool,
+    #[serde(default)]
+    pub track_volumes: HashMap<String, u32>,
+    #[serde(default)]
+    pub track_mutes: HashMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -383,6 +399,12 @@ fn build_clip_record(
         audio_track_roles: user_meta
             .map(|m| m.audio_track_roles.clone())
             .unwrap_or_default(),
+        track_volumes: user_meta
+            .map(|m| m.track_volumes.clone())
+            .unwrap_or_default(),
+        track_mutes: user_meta
+            .map(|m| m.track_mutes.clone())
+            .unwrap_or_default(),
     };
 
     Some((record, new_probe_entry))
@@ -422,6 +444,48 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<ClipmaidSettings, Stri
         .map_err(|_| "Failed to acquire settings lock".to_string())
 }
 
+fn apply_windows_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to locate executable for autostart: {e}"))?;
+            let exe_quoted = format!("\"{}\"", exe.display());
+            let status = std::process::Command::new("reg")
+                .args([
+                    "add",
+                    run_key,
+                    "/v",
+                    "Clipmaid",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &exe_quoted,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Failed to update Windows autostart registry key: {e}"))?;
+            if !status.success() {
+                return Err("Windows-Autostart konnte nicht aktiviert werden.".to_string());
+            }
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", run_key, "/v", "Clipmaid", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn save_settings(
     new_settings: ClipmaidSettings,
@@ -429,6 +493,7 @@ pub async fn save_settings(
     state: State<'_, AppState>,
 ) -> Result<ClipmaidSettings, String> {
     settings::save_settings(&new_settings)?;
+    let _ = apply_windows_autostart(new_settings.autostart_with_windows);
     {
         let mut guard = state
             .settings
@@ -452,6 +517,29 @@ pub async fn save_settings(
     .map_err(|e| format!("Failed to apply capture settings: {e}"))?;
 
     Ok(new_settings)
+}
+
+#[tauri::command]
+pub fn set_hotkeys_paused(
+    paused: bool,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    let mut hk = state
+        .hotkeys
+        .lock()
+        .map_err(|_| "Failed to acquire hotkeys lock".to_string())?;
+    if paused {
+        hk.stop();
+    } else {
+        hk.start(app_handle, &current_settings);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -531,6 +619,131 @@ pub async fn list_audio_devices() -> Result<AudioDevicesSnapshot, String> {
     tauri::async_runtime::spawn_blocking(capture::list_audio_devices)
         .await
         .map_err(|e| format!("Failed to enumerate audio devices: {e}"))
+}
+
+#[tauri::command]
+pub async fn list_audio_sessions() -> Result<Vec<AudioAppSession>, String> {
+    tauri::async_runtime::spawn_blocking(capture::list_audio_sessions)
+        .await
+        .map_err(|e| format!("Failed to enumerate audio sessions: {e}"))
+}
+
+#[tauri::command]
+pub async fn list_drives() -> Result<Vec<DriveInfo>, String> {
+    tauri::async_runtime::spawn_blocking(capture::list_drives)
+        .await
+        .map_err(|e| format!("Failed to enumerate drives: {e}"))
+}
+
+#[tauri::command]
+pub async fn pick_clips_folder(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let initial = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            let safe_initial = initial.replace('/', "\\").replace('\'', "''");
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                 $dlg.Description = 'Speicherort für Clipmaid-Clips auswählen'; \
+                 $dlg.UseDescriptionForTitle = $true; \
+                 if (Test-Path '{safe_initial}') {{ $dlg.SelectedPath = '{safe_initial}' }}; \
+                 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+                   [Console]::Out.Write($dlg.SelectedPath) \
+                 }}"
+            );
+            let mut cmd = Command::new("powershell");
+            ffmpeg::configure_no_window(&mut cmd);
+            let out = cmd
+                .args(["-NoProfile", "-STA", "-Command", &script])
+                .output()
+                .map_err(|e| format!("Ordner-Dialog konnte nicht geöffnet werden: {e}"))?;
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if chosen.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(chosen.replace('\\', "/")))
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = initial;
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| format!("Folder picker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pick_custom_sound_file() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; \
+                 $dlg = New-Object System.Windows.Forms.OpenFileDialog; \
+                 $dlg.Title = 'Eigenen Clip-Sound auswählen'; \
+                 $dlg.Filter = 'Audio-Dateien (*.wav;*.mp3;*.ogg;*.flac;*.m4a)|*.wav;*.mp3;*.ogg;*.flac;*.m4a'; \
+                 $dlg.Multiselect = $false; \
+                 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+                   [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                   [Console]::Out.Write($dlg.FileName) \
+                 }";
+            let mut cmd = Command::new("powershell");
+            ffmpeg::configure_no_window(&mut cmd);
+            let out = cmd
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .output()
+                .map_err(|e| format!("Audio-Dialog konnte nicht geöffnet werden: {e}"))?;
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if chosen.is_empty() {
+                return Ok(None);
+            }
+
+            let src = PathBuf::from(&chosen);
+            let ext = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .unwrap_or_else(|| "wav".to_string());
+            let sounds_dir = settings::config_dir().join("sounds");
+            fs::create_dir_all(&sounds_dir).map_err(|e| {
+                format!(
+                    "Sound-Ordner '{}' konnte nicht erstellt werden: {e}",
+                    sounds_dir.display()
+                )
+            })?;
+            let dest = sounds_dir.join(format!("custom_clip_sound.{ext}"));
+            let same_file = fs::canonicalize(&src)
+                .ok()
+                .zip(fs::canonicalize(&dest).ok())
+                .map(|(a, b)| a == b)
+                .unwrap_or(false);
+            if !same_file {
+                fs::copy(&src, &dest).map_err(|e| {
+                    format!(
+                        "Sound-Datei konnte nicht nach '{}' kopiert werden: {e}",
+                        dest.display()
+                    )
+                })?;
+            }
+
+            Ok(Some(dest.to_string_lossy().replace('\\', "/")))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| format!("Sound picker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -723,6 +936,12 @@ pub fn update_clip_metadata(
     }
     if let Some(muted) = request.mic_muted {
         entry.mic_muted = muted;
+    }
+    if let Some(vols) = request.track_volumes {
+        entry.track_volumes = vols;
+    }
+    if let Some(mutes) = request.track_mutes {
+        entry.track_mutes = mutes;
     }
 
     let updated = entry.clone();
@@ -1014,6 +1233,8 @@ pub async fn trim_and_export_clip(
         mic_volume_pct: request.mic_volume_pct,
         mic_muted: request.mic_muted,
         audio_track_roles,
+        track_volumes: request.track_volumes,
+        track_mutes: request.track_mutes,
         encoder: current_settings.encoder,
     };
 
@@ -1084,19 +1305,92 @@ pub async fn set_desktop_capture_mode(
 #[tauri::command]
 pub async fn toggle_mic_mute(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
     let capture_arc = Arc::clone(&state.capture);
+    let recorder_arc = Arc::clone(&state.manual_recorder);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut manager = capture_arc
-            .lock()
-            .map_err(|_| "Failed to acquire capture lock".to_string())?;
-        manager.toggle_mic_mute()
+        let status = {
+            let mut manager = capture_arc
+                .lock()
+                .map_err(|_| "Failed to acquire capture lock".to_string())?;
+            manager.toggle_mic_mute()?
+        };
+        if let Ok(recorder) = recorder_arc.lock() {
+            recorder.set_mic_muted(status.is_mic_muted);
+        }
+        Ok(status)
     })
     .await
     .map_err(|e| format!("Failed to toggle microphone mute: {e}"))?
 }
 
+fn finalize_recorded_file(
+    saved_path: &Path,
+    clips_dir: &Path,
+    game_label: String,
+    category: &str,
+    badge: String,
+    audio_roles: Vec<String>,
+    meta_arc: &Arc<Mutex<MetadataStore>>,
+    probe_cache_arc: &Arc<Mutex<ProbeCacheStore>>,
+) -> Result<ClipRecord, String> {
+    let key = settings::normalize_metadata_key(saved_path);
+    {
+        let mut meta_guard = meta_arc
+            .lock()
+            .map_err(|_| "Failed to acquire metadata lock".to_string())?;
+        meta_guard.insert(
+            key,
+            ClipUserMetadata {
+                title: None,
+                game: Some(game_label),
+                category: Some(category.to_string()),
+                is_favorite: false,
+                trim_start_sec: None,
+                trim_end_sec: None,
+                badges: vec![badge],
+                audio_track_roles: audio_roles,
+                ..Default::default()
+            },
+        );
+        settings::save_metadata(&meta_guard)?;
+    }
+
+    let meta_snapshot = meta_arc
+        .lock()
+        .map_err(|_| "Failed to acquire metadata lock".to_string())?
+        .clone();
+    let thumb_dir = clips_dir.join(".clipmaid_thumbs");
+    let ffmpeg_enabled = ffmpeg::is_available();
+    let probe_enabled = ffmpeg::ffprobe_available();
+    let probe_cache_snapshot = probe_cache_arc
+        .lock()
+        .map_err(|_| "Failed to acquire probe cache lock".to_string())?
+        .clone();
+
+    let (record, new_probe) = build_clip_record(
+        saved_path,
+        false,
+        &thumb_dir,
+        probe_enabled,
+        ffmpeg_enabled,
+        &meta_snapshot,
+        &probe_cache_snapshot,
+    )
+    .ok_or_else(|| "Gespeicherter Clip konnte nicht eingelesen werden.".to_string())?;
+
+    if let Some((k, v)) = new_probe {
+        if let Ok(mut guard) = probe_cache_arc.lock() {
+            guard.insert(k, v);
+            let _ = settings::save_probe_cache(&guard);
+        }
+    }
+
+    Ok(record)
+}
+
 #[tauri::command]
 pub async fn save_replay_clip(
     duration_sec: Option<u32>,
+    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ClipRecord, String> {
     let current_settings = state
@@ -1109,8 +1403,10 @@ pub async fn save_replay_clip(
     let probe_cache_arc = Arc::clone(&state.probe_cache);
 
     let clip_duration = duration_sec.unwrap_or(current_settings.replay_buffer_seconds);
+    let handle_for_notify = app_handle.clone();
+    let settings_for_notify = current_settings.clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let record = tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
         let (saved_path, active_game, is_desktop, audio_roles) = {
             let mut manager = capture_arc
@@ -1127,83 +1423,221 @@ pub async fn save_replay_clip(
             )
         };
 
-        let key = settings::normalize_metadata_key(&saved_path);
-        {
-            let mut meta_guard = meta_arc
-                .lock()
-                .map_err(|_| "Failed to acquire metadata lock".to_string())?;
-            let hotkey_badge = current_settings
-                .hotkey
-                .split('/')
-                .next()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "F8".to_string());
+        let hotkey_badge = current_settings
+            .clip_hotkeys
+            .iter()
+            .find(|p| p.duration_sec == clip_duration)
+            .map(|p| p.hotkey.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                current_settings
+                    .hotkey
+                    .split('/')
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| format!("{clip_duration}s"));
 
-            let game_label = active_game.unwrap_or_else(|| {
-                if is_desktop {
-                    "Desktop Screen".to_string()
-                } else {
-                    "Vollbildanwendung".to_string()
-                }
-            });
-
-            meta_guard.insert(
-                key,
-                ClipUserMetadata {
-                    title: None,
-                    game: Some(game_label),
-                    category: Some(if is_desktop {
-                        "desktop".to_string()
-                    } else {
-                        "gaming".to_string()
-                    }),
-                    is_favorite: false,
-                    trim_start_sec: None,
-                    trim_end_sec: None,
-                    badges: vec![hotkey_badge],
-                    audio_track_roles: audio_roles,
-                    ..Default::default()
-                },
-            );
-            settings::save_metadata(&meta_guard)?;
-        }
-
-        let meta_snapshot = meta_arc
-            .lock()
-            .map_err(|_| "Failed to acquire metadata lock".to_string())?
-            .clone();
-        let thumb_dir = clips_dir.join(".clipmaid_thumbs");
-        let ffmpeg_enabled = ffmpeg::is_available();
-        let probe_enabled = ffmpeg::ffprobe_available();
-
-        let probe_cache_snapshot = probe_cache_arc
-            .lock()
-            .map_err(|_| "Failed to acquire probe cache lock".to_string())?
-            .clone();
-
-        let (record, new_probe) = build_clip_record(
-            &saved_path,
-            false,
-            &thumb_dir,
-            probe_enabled,
-            ffmpeg_enabled,
-            &meta_snapshot,
-            &probe_cache_snapshot,
-        )
-        .ok_or_else(|| "Gespeicherter Clip konnte nicht eingelesen werden.".to_string())?;
-
-        if let Some((k, v)) = new_probe {
-            if let Ok(mut guard) = probe_cache_arc.lock() {
-                guard.insert(k, v);
-                let _ = settings::save_probe_cache(&guard);
+        let game_label = active_game.unwrap_or_else(|| {
+            if is_desktop {
+                "Desktop Screen".to_string()
+            } else {
+                "Vollbildanwendung".to_string()
             }
-        }
+        });
+        let category = if is_desktop { "desktop" } else { "gaming" };
 
-        Ok(record)
+        finalize_recorded_file(
+            &saved_path,
+            &clips_dir,
+            game_label,
+            category,
+            hotkey_badge,
+            audio_roles,
+            &meta_arc,
+            &probe_cache_arc,
+        )
     })
     .await
-    .map_err(|e| format!("Failed to save replay clip: {e}"))?
+    .map_err(|e| format!("Failed to save replay clip: {e}"))??;
+
+    if settings_for_notify.sound_enabled {
+        sound::play_sound_with_custom(
+            SoundKind::Clip,
+            Some(&settings_for_notify.custom_clip_sound_path),
+        );
+    }
+    notify::show_overlay(
+        &handle_for_notify,
+        &settings_for_notify,
+        "Clipmaid hat geclippt!",
+        &format!("{}s Clip gespeichert · {}", clip_duration, record.resolution),
+        "clip",
+    );
+
+    Ok(record)
+}
+
+#[tauri::command]
+pub async fn start_manual_recording(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ManualRecordingStatus, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    let recorder_arc = Arc::clone(&state.manual_recorder);
+    let settings_for_notify = current_settings.clone();
+
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        let mut recorder = recorder_arc
+            .lock()
+            .map_err(|_| "Failed to acquire recorder lock".to_string())?;
+        recorder.start(&current_settings)
+    })
+    .await
+    .map_err(|e| format!("Failed to start manual recording: {e}"))??;
+
+    if settings_for_notify.sound_enabled {
+        sound::play_sound(SoundKind::RecordStart);
+    }
+    notify::show_overlay(
+        &app_handle,
+        &settings_for_notify,
+        "Aufnahme gestartet",
+        "Durchgehende Bildschirmaufnahme läuft",
+        "record_start",
+    );
+
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn stop_manual_recording(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ClipRecord, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    let recorder_arc = Arc::clone(&state.manual_recorder);
+    let meta_arc = Arc::clone(&state.metadata);
+    let probe_cache_arc = Arc::clone(&state.probe_cache);
+    let settings_for_notify = current_settings.clone();
+
+    let record = tauri::async_runtime::spawn_blocking(move || {
+        let clips_dir = PathBuf::from(&current_settings.clips_folder);
+        let (saved_path, audio_roles) = {
+            let mut recorder = recorder_arc
+                .lock()
+                .map_err(|_| "Failed to acquire recorder lock".to_string())?;
+            recorder.stop()?
+        };
+
+        finalize_recorded_file(
+            &saved_path,
+            &clips_dir,
+            "Aufnahme".to_string(),
+            "desktop",
+            "Aufnahme".to_string(),
+            audio_roles,
+            &meta_arc,
+            &probe_cache_arc,
+        )
+    })
+    .await
+    .map_err(|e| format!("Failed to stop manual recording: {e}"))??;
+
+    if settings_for_notify.sound_enabled {
+        sound::play_sound(SoundKind::RecordStop);
+    }
+    notify::show_overlay(
+        &app_handle,
+        &settings_for_notify,
+        "Aufnahme gespeichert!",
+        &format!("{} · {}", record.file_name, record.resolution),
+        "record_stop",
+    );
+
+    Ok(record)
+}
+
+#[tauri::command]
+pub async fn get_manual_recording_status(
+    state: State<'_, AppState>,
+) -> Result<ManualRecordingStatus, String> {
+    let recorder_arc = Arc::clone(&state.manual_recorder);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut recorder = recorder_arc
+            .lock()
+            .map_err(|_| "Failed to acquire recorder lock".to_string())?;
+        Ok(recorder.status())
+    })
+    .await
+    .map_err(|e| format!("Failed to get manual recording status: {e}"))?
+}
+
+#[tauri::command]
+pub async fn take_screenshot(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ScreenshotResult, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    let settings_for_notify = current_settings.clone();
+
+    let result =
+        tauri::async_runtime::spawn_blocking(move || capture::capture_4k_screenshot(&current_settings))
+            .await
+            .map_err(|e| format!("Screenshot task failed: {e}"))??;
+
+    if settings_for_notify.sound_enabled {
+        sound::play_sound(SoundKind::Screenshot);
+    }
+    let subtitle = if result.copied_to_clipboard {
+        format!("In Zwischenablage · {}", result.file_name)
+    } else {
+        format!("Gespeichert · {}", result.file_name)
+    };
+    notify::show_overlay(
+        &app_handle,
+        &settings_for_notify,
+        "4K Screenshot erstellt!",
+        &subtitle,
+        "screenshot",
+    );
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn test_notification_overlay(app_handle: AppHandle, state: State<'_, AppState>) {
+    let current_settings = state
+        .settings
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if current_settings.sound_enabled {
+        sound::play_sound_with_custom(
+            SoundKind::Clip,
+            Some(&current_settings.custom_clip_sound_path),
+        );
+    }
+    notify::show_overlay(
+        &app_handle,
+        &current_settings,
+        "Clipmaid hat geclippt!",
+        "Test-Benachrichtigung & Sound aktiv",
+        "clip",
+    );
 }
 
 #[tauri::command]

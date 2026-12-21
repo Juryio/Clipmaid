@@ -17,7 +17,6 @@
     font-family: var(--font-body);
     overflow-x: clip;
     overflow-y: hidden;
-    color-scheme: dark;
   }
 
   #root {
@@ -37,9 +36,15 @@
   input,
   textarea,
   summary {
-    transition-property: color, background-color, border-color, opacity;
+    border-radius: var(--radius-control);
+    transition-property: color, background-color, border-color, opacity, box-shadow;
     transition-duration: var(--dur-micro);
     transition-timing-function: var(--ease-out);
+  }
+
+  section,
+  article {
+    border-radius: var(--radius-card);
   }
 
   button:focus-visible,
@@ -83,6 +88,29 @@
 
 h1, h2, h3 { overflow-wrap: break-word; min-width: 0; }
 
+html:not(.overlay-mode) section,
+html:not(.overlay-mode) article {
+  border-radius: var(--radius-card) !important;
+  box-shadow: var(--card-glow);
+}
+
+html:not(.overlay-mode) section:not(.border):not(.bg-paper-2) {
+  box-shadow: none;
+}
+
+html:not(.overlay-mode) section.bg-paper-2 {
+  padding: var(--panel-pad);
+}
+
+html:not(.overlay-mode) button:not(.rounded-full),
+html:not(.overlay-mode) a:not(.rounded-full),
+html:not(.overlay-mode) select:not(.rounded-full),
+html:not(.overlay-mode) input:not(.rounded-full),
+html:not(.overlay-mode) textarea:not(.rounded-full),
+html:not(.overlay-mode) summary:not(.rounded-full) {
+  border-radius: var(--radius-control);
+}
+
 .nowrap-btn { white-space: nowrap; }
 
 .display-head {
@@ -107,7 +135,7 @@ h1, h2, h3 { overflow-wrap: break-word; min-width: 0; }
 
 ::-webkit-scrollbar-thumb {
   background: var(--color-rule-2);
-  border-radius: 0;
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -128,6 +156,27 @@ h1, h2, h3 { overflow-wrap: break-word; min-width: 0; }
 
 .animate-rec-dot {
   animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+html.overlay-mode,
+html.overlay-mode body,
+html.overlay-mode #root {
+  background: transparent !important;
+  overflow: hidden !important;
+}
+
+@keyframes overlay-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.animate-overlay-progress {
+  transform-origin: left;
+  animation: overlay-progress 3.4s linear forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -53,7 +53,7 @@ export function LibraryView({
     <div className="flex flex-1 flex-col gap-5 overflow-y-auto p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center bg-accent-soft text-accent">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent-soft text-accent">
             <Film className="h-4 w-4" aria-hidden="true" />
           </div>
           <div>
@@ -71,7 +71,7 @@ export function LibraryView({
             onChange={(e) =>
               setSortBy(e.target.value as "recent" | "size" | "duration")
             }
-            className="h-8 border border-rule-2 bg-paper px-3 text-xs text-ink transition-colors hover:bg-paper-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="h-8 rounded-xl border border-rule-2 bg-paper px-3 text-xs text-ink transition-colors hover:bg-paper-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <option value="recent">Sortieren: Neueste</option>
             <option value="size">Sortieren: Dateigröße</option>
@@ -81,7 +81,7 @@ export function LibraryView({
           <button
             type="button"
             onClick={onTriggerImport}
-            className="inline-flex h-8 items-center gap-1.5 bg-accent px-3 text-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-accent px-3 text-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             Importieren
@@ -97,7 +97,7 @@ export function LibraryView({
               key={game}
               type="button"
               onClick={() => setSelectedGame(game)}
-              className={`px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
                 selectedGame === game
                   ? "bg-ink text-paper"
                   : "border border-rule-2 bg-paper text-muted hover:bg-paper-2 hover:text-ink"
@@ -115,7 +115,7 @@ export function LibraryView({
             <div
               key={idx}
               aria-hidden="true"
-              className="flex flex-col border border-rule bg-paper-2 animate-pulse"
+              className="flex flex-col overflow-hidden rounded-2xl border border-rule bg-paper-2 animate-pulse"
             >
               <div className="aspect-video w-full bg-frame" />
               <div className="flex flex-col gap-2 p-3.5">
@@ -147,7 +147,7 @@ export function LibraryView({
           ))}
         </div>
       ) : (
-        <div className="flex flex-1 flex-col items-center justify-center border border-dashed border-rule-2 bg-paper-2 p-10 text-center">
+        <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-rule-2 bg-paper-2 p-10 text-center">
           <Film className="mb-3 h-8 w-8 text-muted" aria-hidden="true" />
           <p className="text-sm font-medium text-ink">
             Deine Bibliothek ist noch leer
@@ -159,7 +159,7 @@ export function LibraryView({
           <button
             type="button"
             onClick={onTriggerImport}
-            className="mt-4 inline-flex h-8 items-center gap-1.5 bg-accent px-3.5 text-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-xl bg-accent px-3.5 text-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             Erstes Video importieren

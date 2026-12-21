@@ -25,12 +25,12 @@ export function Sidebar({ activeTab, onSelectTab }: SidebarProps) {
         type="button"
         onClick={() => onSelectTab("dashboard")}
         title="Clipmaid"
-        className="mb-6 flex h-10 w-10 items-center justify-center rounded-none border border-rule-2 bg-paper transition-colors hover:border-accent"
+        className="mb-6 flex h-10 w-10 items-center justify-center overflow-hidden rounded-xl border border-rule-2 bg-paper shadow-sm transition-colors hover:border-accent"
       >
         <img
           src={clipmaidLogo}
           alt="Clipmaid"
-          className="h-9 w-9 object-cover"
+          className="h-10 w-10 object-cover"
         />
       </button>
 
@@ -46,9 +46,9 @@ export function Sidebar({ activeTab, onSelectTab }: SidebarProps) {
               onClick={() => onSelectTab(item.id)}
               title={item.label}
               aria-label={item.label}
-              className={`relative flex h-10 w-10 items-center justify-center rounded-none transition-colors ${
+              className={`relative flex h-10 w-10 items-center justify-center rounded-xl transition-colors ${
                 isActive
-                  ? "border-l-2 border-accent bg-paper-3 text-ink"
+                  ? "border border-accent/50 bg-accent-soft text-accent shadow-sm"
                   : "text-muted hover:bg-paper-3 hover:text-ink"
               }`}
             >
@@ -65,9 +65,9 @@ export function Sidebar({ activeTab, onSelectTab }: SidebarProps) {
           onClick={() => onSelectTab("settings")}
           title="Einstellungen"
           aria-label="Einstellungen"
-          className={`flex h-10 w-10 items-center justify-center rounded-none transition-colors ${
+          className={`flex h-10 w-10 items-center justify-center rounded-xl transition-colors ${
             activeTab === "settings"
-              ? "border-l-2 border-accent bg-paper-3 text-ink"
+              ? "border border-accent/50 bg-accent-soft text-accent shadow-sm"
               : "text-muted hover:bg-paper-3 hover:text-ink"
           }`}
         >

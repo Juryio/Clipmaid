@@ -79,7 +79,7 @@ export function EditorInspector({
           <button
             type="button"
             onClick={() => onChangeAspectRatio("original")}
-            className={`flex flex-col items-center gap-1 rounded-none border p-2.5 text-xs font-medium transition-colors ${
+            className={`flex flex-col items-center gap-1 rounded-xl border p-2.5 text-xs font-medium transition-colors ${
               aspectRatio === "original"
                 ? "border-accent bg-accent-soft text-ink"
                 : "border-rule bg-paper text-muted hover:bg-paper-3 hover:text-ink"
@@ -92,7 +92,7 @@ export function EditorInspector({
           <button
             type="button"
             onClick={() => onChangeAspectRatio("9:16")}
-            className={`flex flex-col items-center gap-1 rounded-none border p-2.5 text-xs font-medium transition-colors ${
+            className={`flex flex-col items-center gap-1 rounded-xl border p-2.5 text-xs font-medium transition-colors ${
               aspectRatio === "9:16"
                 ? "border-accent bg-accent-soft text-ink"
                 : "border-rule bg-paper text-muted hover:bg-paper-3 hover:text-ink"
@@ -113,7 +113,7 @@ export function EditorInspector({
                 role="radio"
                 aria-checked={active}
                 onClick={() => onChangeExportPreset(preset.id)}
-                className={`flex w-full items-center justify-between rounded-none border px-3 py-2 text-left text-xs transition-colors ${
+                className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
                   active
                     ? "border-accent bg-accent-soft text-ink"
                     : "border-rule bg-paper text-ink-2 hover:bg-paper-3 hover:text-ink"
@@ -142,7 +142,7 @@ export function EditorInspector({
           type="button"
           disabled={!canExport || isExporting}
           onClick={onExport}
-          className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-none bg-accent px-4 text-xs font-medium text-accent-ink transition-colors hover:bg-accent-2 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-xl bg-accent px-4 text-xs font-medium text-accent-ink transition-colors hover:bg-accent-2 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" />
           {isExporting ? "Exportiert..." : "Clip exportieren"}
@@ -182,7 +182,7 @@ export function EditorInspector({
             value={title}
             onChange={(e) => onChangeTitle(e.target.value)}
             onBlur={onCommitDetails}
-            className="mt-1 w-full rounded-none border border-muted bg-paper px-2.5 py-1.5 text-xs text-ink placeholder:text-muted"
+            className="mt-1 w-full rounded-xl border border-muted bg-paper px-2.5 py-1.5 text-xs text-ink placeholder:text-muted"
           />
         </label>
 
@@ -194,7 +194,7 @@ export function EditorInspector({
             onChange={(e) => onChangeDescription(e.target.value)}
             onBlur={onCommitDetails}
             placeholder="Beschreibung hier eingeben"
-            className="mt-1 w-full resize-none rounded-none border border-muted bg-paper px-2.5 py-1.5 text-xs text-ink placeholder:text-muted"
+            className="mt-1 w-full resize-none rounded-xl border border-muted bg-paper px-2.5 py-1.5 text-xs text-ink placeholder:text-muted"
           />
         </label>
       </section>
@@ -230,7 +230,7 @@ export function EditorInspector({
           <button
             type="button"
             onClick={() => onRevealFile(clip.filePath!)}
-            className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-none border border-rule-2 bg-paper px-3 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
+            className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
           >
             <FolderOpen className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
             Quelldatei im Explorer

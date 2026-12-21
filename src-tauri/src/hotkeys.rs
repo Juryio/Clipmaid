@@ -1,19 +1,24 @@
 //! Native Windows global hotkey manager (`RegisterHotKey` / `UnregisterHotKey`)
 //! so Clipmaid shortcuts work even while fullscreen games have focus.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyAction {
-    SaveClip,
+    SaveClip(Option<u32>),
     ToggleDesktopCapture,
     ToggleMicMute,
+    ToggleManualRecording,
+    TakeScreenshot,
 }
 
 impl HotkeyAction {
-    pub fn event_name(self) -> &'static str {
+    pub fn event_payload(&self) -> String {
         match self {
-            HotkeyAction::SaveClip => "save_clip",
-            HotkeyAction::ToggleDesktopCapture => "toggle_desktop_capture",
-            HotkeyAction::ToggleMicMute => "toggle_mic_mute",
+            HotkeyAction::SaveClip(Some(secs)) => format!("save_clip:{secs}"),
+            HotkeyAction::SaveClip(None) => "save_clip".to_string(),
+            HotkeyAction::ToggleDesktopCapture => "toggle_desktop_capture".to_string(),
+            HotkeyAction::ToggleMicMute => "toggle_mic_mute".to_string(),
+            HotkeyAction::ToggleManualRecording => "toggle_manual_recording".to_string(),
+            HotkeyAction::TakeScreenshot => "take_screenshot".to_string(),
         }
     }
 }
@@ -85,6 +90,15 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
         }
     }
 
+    // Numpad keys Numpad0..Numpad9 (VK_NUMPAD0 = 0x60)
+    if let Some(num_str) = token.strip_prefix("numpad") {
+        if let Ok(n) = num_str.parse::<u32>() {
+            if n <= 9 {
+                return Some(0x60 + n);
+            }
+        }
+    }
+
     match token {
         "space" | "leertaste" => Some(0x20),
         "insert" | "ins" | "einfg" => Some(0x2D),
@@ -96,6 +110,24 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
         "pause" => Some(0x13),
         "printscreen" | "prtsc" | "druck" => Some(0x2C),
         "scrolllock" => Some(0x91),
+        "up" | "arrowup" => Some(0x26),
+        "down" | "arrowdown" => Some(0x28),
+        "left" | "arrowleft" => Some(0x25),
+        "right" | "arrowright" => Some(0x27),
+        "numpadadd" | "num+" => Some(0x6B),
+        "numpadsubtract" | "num-" => Some(0x6D),
+        "numpadmultiply" | "num*" => Some(0x6A),
+        "numpaddivide" | "num/" => Some(0x6F),
+        "minus" | "-" => Some(0xBD),
+        "equal" | "=" => Some(0xBB),
+        "comma" | "," => Some(0xBC),
+        "period" | "." => Some(0xBE),
+        "slash" | "/" => Some(0xBF),
+        "semicolon" | ";" => Some(0xBA),
+        "bracketleft" | "[" => Some(0xDB),
+        "bracketright" | "]" => Some(0xDD),
+        "backslash" | "\\" => Some(0xDC),
+        "backquote" | "`" => Some(0xC0),
         _ => None,
     }
 }
@@ -178,7 +210,7 @@ mod imp {
                         if msg.message == WM_HOTKEY {
                             let id = msg.wParam.0 as i32;
                             if let Some(action) = registered.get(&id) {
-                                let _ = app_handle.emit("clipmaid://hotkey", action.event_name());
+                                let _ = app_handle.emit("clipmaid://hotkey", action.event_payload());
                             }
                         }
                     }
@@ -216,14 +248,39 @@ mod imp {
 
     fn collect_bindings(settings: &ClipmaidSettings) -> Vec<(ParsedHotkey, HotkeyAction)> {
         let mut out = Vec::new();
+        let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+
+        for preset in &settings.clip_hotkeys {
+            for hk in parse_hotkey_list(&preset.hotkey) {
+                if seen.insert((hk.modifiers, hk.vk)) {
+                    out.push((hk, HotkeyAction::SaveClip(Some(preset.duration_sec))));
+                }
+            }
+        }
         for hk in parse_hotkey_list(&settings.hotkey) {
-            out.push((hk, HotkeyAction::SaveClip));
+            if seen.insert((hk.modifiers, hk.vk)) {
+                out.push((hk, HotkeyAction::SaveClip(None)));
+            }
         }
         for hk in parse_hotkey_list(&settings.desktop_capture_hotkey) {
-            out.push((hk, HotkeyAction::ToggleDesktopCapture));
+            if seen.insert((hk.modifiers, hk.vk)) {
+                out.push((hk, HotkeyAction::ToggleDesktopCapture));
+            }
         }
         for hk in parse_hotkey_list(&settings.mic_mute_hotkey) {
-            out.push((hk, HotkeyAction::ToggleMicMute));
+            if seen.insert((hk.modifiers, hk.vk)) {
+                out.push((hk, HotkeyAction::ToggleMicMute));
+            }
+        }
+        for hk in parse_hotkey_list(&settings.recording_hotkey) {
+            if seen.insert((hk.modifiers, hk.vk)) {
+                out.push((hk, HotkeyAction::ToggleManualRecording));
+            }
+        }
+        for hk in parse_hotkey_list(&settings.screenshot_hotkey) {
+            if seen.insert((hk.modifiers, hk.vk)) {
+                out.push((hk, HotkeyAction::TakeScreenshot));
+            }
         }
         out
     }

@@ -2,6 +2,7 @@
 //! detection, thumbnail caching, multi-track audio waveform extraction,
 //! lossless & vertical 9:16 trimming, multi-track audio mixing, and Discord exports.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -42,6 +43,8 @@ pub struct TrimExportParams {
     pub mic_volume_pct: u32,
     pub mic_muted: bool,
     pub audio_track_roles: Vec<String>,
+    pub track_volumes: HashMap<String, u32>,
+    pub track_mutes: HashMap<String, bool>,
     pub encoder: String,
 }
 
@@ -815,10 +818,10 @@ pub fn extract_track_waveforms(
     }
 
     let count = if track_count > 0 {
-        track_count.min(3)
+        track_count.min(8)
     } else {
         probe_video(video_path)
-            .map(|p| p.audio_tracks.min(3))
+            .map(|p| p.audio_tracks.min(8))
             .unwrap_or(0)
     };
 
@@ -857,10 +860,10 @@ pub fn extract_audio_preview_tracks(
     }
 
     let count = if track_count > 0 {
-        track_count.min(3)
+        track_count.min(8)
     } else {
         probe_video(video_path)
-            .map(|p| p.audio_tracks.min(3))
+            .map(|p| p.audio_tracks.min(8))
             .unwrap_or(0)
     };
 
@@ -983,6 +986,83 @@ pub fn build_video_filter(aspect_ratio: &str, max_height_720: bool) -> Option<St
         (false, true) => Some("scale=-2:min(ih\\,720)".to_string()),
         (false, false) => None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_audio_filter_with_tracks(
+    audio_tracks: usize,
+    audio_track_roles: &[String],
+    game_volume_pct: u32,
+    game_muted: bool,
+    chat_volume_pct: u32,
+    chat_muted: bool,
+    mic_volume_pct: u32,
+    mic_muted: bool,
+    track_volumes: &HashMap<String, u32>,
+    track_mutes: &HashMap<String, bool>,
+) -> Option<(Vec<String>, bool)> {
+    let game_gain = gain_factor(game_volume_pct, game_muted);
+    let chat_gain = gain_factor(chat_volume_pct, chat_muted);
+    let mic_gain = gain_factor(mic_volume_pct, mic_muted);
+
+    if !audio_track_roles.is_empty() {
+        let count = audio_tracks.min(audio_track_roles.len());
+        if count == 0 {
+            return None;
+        }
+        let gains: Vec<f64> = audio_track_roles[..count]
+            .iter()
+            .map(|role| {
+                if track_mutes.contains_key(role) || track_volumes.contains_key(role) {
+                    let vol = track_volumes.get(role).copied().unwrap_or(100);
+                    let muted = track_mutes.get(role).copied().unwrap_or(false);
+                    return gain_factor(vol, muted);
+                }
+                match role.as_str() {
+                    "game" => game_gain,
+                    "chat" => chat_gain,
+                    "mic" => mic_gain,
+                    _ => 1.0,
+                }
+            })
+            .collect();
+
+        if count == 1 {
+            return if (gains[0] - 1.0).abs() > 1e-6 {
+                Some((
+                    vec!["-af".to_string(), format!("volume={:.2}", gains[0])],
+                    false,
+                ))
+            } else {
+                None
+            };
+        }
+
+        let mut filter_parts = Vec::with_capacity(count + 1);
+        let mut inputs = String::new();
+        for (idx, gain) in gains.iter().enumerate() {
+            filter_parts.push(format!("[0:a:{idx}]volume={gain:.2}[a{idx}]"));
+            inputs.push_str(&format!("[a{idx}]"));
+        }
+        filter_parts.push(format!(
+            "{inputs}amix=inputs={count}:duration=first:dropout_transition=0[aout]"
+        ));
+        return Some((
+            vec!["-filter_complex".to_string(), filter_parts.join(";")],
+            true,
+        ));
+    }
+
+    build_audio_filter(
+        audio_tracks,
+        audio_track_roles,
+        game_volume_pct,
+        game_muted,
+        chat_volume_pct,
+        chat_muted,
+        mic_volume_pct,
+        mic_muted,
+    )
 }
 
 /// Builds FFmpeg audio filter arguments for 1, 2, or 3+ audio tracks (`Audiogerät`, `Chatgerät`, `Mikrofon`).
@@ -1135,6 +1215,8 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         || params.chat_muted
         || params.mic_volume_pct != 100
         || params.mic_muted
+        || !params.track_volumes.is_empty()
+        || !params.track_mutes.is_empty()
         || audio_tracks >= 2;
 
     if preset_slug == "lossless" && !needs_vertical_crop {
@@ -1152,7 +1234,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         .arg(&params.input_path);
 
         if audio_needs_processing && audio_tracks > 0 {
-            if let Some((audio_args, is_complex)) = build_audio_filter(
+            if let Some((audio_args, is_complex)) = build_audio_filter_with_tracks(
                 audio_tracks,
                 &params.audio_track_roles,
                 params.game_volume_pct,
@@ -1161,6 +1243,8 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
                 params.chat_muted,
                 params.mic_volume_pct,
                 params.mic_muted,
+                &params.track_volumes,
+                &params.track_mutes,
             ) {
                 cmd.args(audio_args);
                 if is_complex {
@@ -1229,7 +1313,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
 
             let mut used_complex_audio = false;
             if audio_tracks > 0 {
-                if let Some((audio_args, is_complex)) = build_audio_filter(
+                if let Some((audio_args, is_complex)) = build_audio_filter_with_tracks(
                     audio_tracks,
                     &params.audio_track_roles,
                     params.game_volume_pct,
@@ -1238,6 +1322,8 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
                     params.chat_muted,
                     params.mic_volume_pct,
                     params.mic_muted,
+                    &params.track_volumes,
+                    &params.track_mutes,
                 ) {
                     cmd.args(audio_args);
                     used_complex_audio = is_complex;

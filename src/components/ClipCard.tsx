@@ -33,7 +33,7 @@ function renderBadge(badge: ClipBadge, idx: number) {
       return (
         <span
           key={idx}
-          className="inline-flex items-center gap-1 border border-accent bg-paper px-1.5 py-0.5 text-[11px] font-medium text-accent"
+          className="inline-flex items-center gap-1 rounded-lg border border-accent bg-paper px-1.5 py-0.5 text-[11px] font-medium text-accent"
         >
           <Mic className="h-2.5 w-2.5" aria-hidden="true" />
           {badge.label}
@@ -43,7 +43,7 @@ function renderBadge(badge: ClipBadge, idx: number) {
       return (
         <span
           key={idx}
-          className="inline-flex items-center gap-1 border border-warning bg-paper px-1.5 py-0.5 text-[11px] font-medium text-warning"
+          className="inline-flex items-center gap-1 rounded-lg border border-warning bg-paper px-1.5 py-0.5 text-[11px] font-medium text-warning"
         >
           <Check className="h-2.5 w-2.5" aria-hidden="true" />
           {badge.label}
@@ -54,7 +54,7 @@ function renderBadge(badge: ClipBadge, idx: number) {
       return (
         <span
           key={idx}
-          className="inline-flex items-center border border-rule bg-paper px-1.5 py-0.5 text-[11px] font-medium text-ink-2"
+          className="inline-flex items-center rounded-lg border border-rule bg-paper px-1.5 py-0.5 text-[11px] font-medium text-ink-2"
         >
           {badge.label}
         </span>
@@ -86,8 +86,8 @@ export function ClipCard({
     <article
       onClick={() => onSelect(clip)}
       onDoubleClick={() => onOpenEditor(clip)}
-      className={`group relative flex cursor-pointer flex-col border bg-paper-2 transition-colors hover:bg-paper-3 ${
-        isSelected ? "border-accent" : "border-rule"
+      className={`group relative flex cursor-pointer flex-col overflow-hidden rounded-[20px] border bg-paper-2 transition-colors hover:bg-paper-3 ${
+        isSelected ? "border-accent shadow-sm" : "border-rule"
       }`}
     >
       {/* Thumbnail */}
@@ -117,7 +117,7 @@ export function ClipCard({
           aria-label={
             clip.isFavorite ? "Aus Favoriten entfernen" : "Als Favorit markieren"
           }
-          className={`absolute top-2 right-2 flex h-6 w-6 items-center justify-center bg-scrim transition-opacity ${
+          className={`absolute top-2 right-2 flex h-7 w-7 items-center justify-center rounded-lg bg-scrim transition-opacity ${
             clip.isFavorite
               ? "text-warning opacity-100"
               : "text-overlay-ink opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-warning"
@@ -131,7 +131,7 @@ export function ClipCard({
 
         {/* Center hover play badge */}
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-scrim-soft opacity-0 transition-opacity group-hover:opacity-100">
-          <div className="flex h-10 w-10 items-center justify-center bg-accent text-accent-ink">
+          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-accent text-accent-ink">
             <Play
               aria-hidden="true"
               className="h-4 w-4 translate-x-[1px] fill-current"
@@ -141,7 +141,7 @@ export function ClipCard({
 
         {/* Bottom-right duration */}
         {clip.durationSec > 0 && (
-          <span className="absolute right-2 bottom-2 bg-scrim px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-overlay-ink">
+          <span className="absolute right-2 bottom-2 rounded-lg bg-scrim px-2 py-0.5 text-[11px] font-medium tabular-nums text-overlay-ink">
             {formatDuration(clip.durationSec)}
           </span>
         )}
@@ -182,7 +182,7 @@ export function ClipCard({
               e.stopPropagation();
               onShare(clip);
             }}
-            className="inline-flex items-center gap-1.5 border border-rule-2 bg-paper px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 py-1 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
           >
             <Share2 className="h-3 w-3" aria-hidden="true" />
             Teilen
@@ -197,7 +197,7 @@ export function ClipCard({
               }}
               aria-label="Weitere Aktionen"
               aria-expanded={menuOpen}
-              className="flex h-7 w-7 items-center justify-center text-muted transition-colors hover:bg-paper-3 hover:text-ink"
+              className="flex h-7 w-7 items-center justify-center rounded-xl text-muted transition-colors hover:bg-paper-3 hover:text-ink"
             >
               <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -205,7 +205,7 @@ export function ClipCard({
             {menuOpen && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-0 bottom-8 z-30 w-52 border border-rule-2 bg-paper-3 p-1.5 shadow-card"
+                className="absolute right-0 bottom-8 z-30 w-52 rounded-xl border border-rule-2 bg-paper-3 p-1.5 shadow-card"
               >
                 <button
                   type="button"
@@ -213,7 +213,7 @@ export function ClipCard({
                     setMenuOpen(false);
                     onOpenEditor(clip);
                   }}
-                  className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
                 >
                   <Scissors
                     className="h-3.5 w-3.5 text-accent"
@@ -227,7 +227,7 @@ export function ClipCard({
                     setMenuOpen(false);
                     onToggleFavorite(clip.id);
                   }}
-                  className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
                 >
                   <Star
                     className="h-3.5 w-3.5 text-warning"
@@ -242,7 +242,7 @@ export function ClipCard({
                       setMenuOpen(false);
                       onRevealFile(clip);
                     }}
-                    className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:bg-paper-2"
                   >
                     <FolderOpen
                       className="h-3.5 w-3.5 text-accent"
@@ -256,7 +256,7 @@ export function ClipCard({
                   <button
                     type="button"
                     onClick={() => setConfirmDelete(true)}
-                    className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-error transition-colors hover:bg-error-soft"
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-error transition-colors hover:bg-error-soft"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     {clip.filePath ? "Datei löschen" : "Aus Liste entfernen"}

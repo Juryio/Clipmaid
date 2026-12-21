@@ -15,9 +15,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+pub use crate::capture::wasapi_loopback::{list_audio_sessions, AudioAppSession};
 use crate::capture::wasapi_loopback::WasapiLoopbackPipe;
 use crate::ffmpeg;
 use crate::settings::ClipmaidSettings;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct DriveInfo {
+    pub letter: String,
+    pub path: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct MonitorInfo {
@@ -70,6 +79,24 @@ pub struct CaptureStatus {
     pub active_monitor: Option<String>,
     pub is_mic_muted: bool,
     pub active_audio_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ManualRecordingStatus {
+    pub is_recording: bool,
+    pub started_at_epoch_secs: Option<u64>,
+    pub output_path: Option<String>,
+    pub active_encoder: String,
+    pub active_audio_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenshotResult {
+    pub file_path: String,
+    pub file_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub copied_to_clipboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,10 +181,15 @@ impl ReplayBufferManager {
         #[cfg(target_os = "windows")]
         {
             self.is_armed = true;
-            self.desktop_capture_enabled = settings.desktop_capture_enabled;
+            // Always capture continuously while the replay buffer is running
+            self.desktop_capture_enabled = true;
             self.last_settings = Some(settings.clone());
             self.fullscreen_lost_since = None;
-            self.sync_capture_state()?;
+            if let Err(err) = self.sync_capture_state() {
+                self.is_armed = false;
+                self.reset_active_session();
+                return Err(err);
+            }
             Ok(self.build_status_snapshot())
         }
     }
@@ -209,6 +241,15 @@ impl ReplayBufferManager {
     }
 
     pub fn apply_settings(&mut self, settings: &ClipmaidSettings) -> Result<CaptureStatus, String> {
+        let max_dur = |s: &ClipmaidSettings| {
+            let m = s
+                .clip_hotkeys
+                .iter()
+                .map(|p| p.duration_sec)
+                .max()
+                .unwrap_or(0);
+            s.replay_buffer_seconds.max(m).clamp(15, 600)
+        };
         let needs_restart = self.last_settings.as_ref().is_some_and(|prev| {
             prev.selected_monitor_id != settings.selected_monitor_id
                 || prev.resolution != settings.resolution
@@ -220,11 +261,12 @@ impl ReplayBufferManager {
                 || prev.game_audio_device != settings.game_audio_device
                 || prev.chat_audio_device != settings.chat_audio_device
                 || prev.mic_audio_device != settings.mic_audio_device
-                || prev.replay_buffer_seconds != settings.replay_buffer_seconds
+                || max_dur(prev) != max_dur(settings)
                 || prev.desktop_capture_enabled != settings.desktop_capture_enabled
+                || prev.tracked_audio_apps != settings.tracked_audio_apps
         });
 
-        self.desktop_capture_enabled = settings.desktop_capture_enabled;
+        self.desktop_capture_enabled = true;
         self.last_settings = Some(settings.clone());
 
         if self.is_armed && needs_restart {
@@ -432,7 +474,17 @@ impl ReplayBufferManager {
             .map_err(|e| format!("Session-Buffer-Ordner konnte nicht erstellt werden: {e}"))?;
 
         let seg_secs = self.segment_seconds.max(1);
-        let segment_wrap = (settings.replay_buffer_seconds / seg_secs).max(5) + 3;
+        let max_hotkey_secs = settings
+            .clip_hotkeys
+            .iter()
+            .map(|p| p.duration_sec)
+            .max()
+            .unwrap_or(0);
+        let effective_buffer_secs = settings
+            .replay_buffer_seconds
+            .max(max_hotkey_secs)
+            .clamp(15, 600);
+        let segment_wrap = (effective_buffer_secs / seg_secs).max(5) + 3;
 
         let (child, audio_pipes, codec_used, audio_roles) = spawn_windows_replay_process(
             &session_dir,
@@ -542,6 +594,201 @@ impl ReplayBufferManager {
     }
 }
 
+/// Manages continuous manual screen + multi-track audio recording into a standalone MP4 file.
+pub struct ManualRecorder {
+    child: Option<Child>,
+    audio_pipes: Vec<WasapiLoopbackPipe>,
+    mic_muted: Arc<AtomicBool>,
+    output_path: Option<PathBuf>,
+    started_at_epoch_secs: Option<u64>,
+    active_encoder: String,
+    active_audio_roles: Vec<String>,
+}
+
+impl Default for ManualRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ManualRecorder {
+    fn drop(&mut self) {
+        self.force_cleanup();
+    }
+}
+
+impl ManualRecorder {
+    pub fn new() -> Self {
+        Self {
+            child: None,
+            audio_pipes: Vec::new(),
+            mic_muted: Arc::new(AtomicBool::new(false)),
+            output_path: None,
+            started_at_epoch_secs: None,
+            active_encoder: String::new(),
+            active_audio_roles: Vec::new(),
+        }
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::SeqCst);
+    }
+
+    fn is_child_alive(&mut self) -> bool {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => true,
+                _ => {
+                    self.child = None;
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    fn clear_state(&mut self) {
+        self.audio_pipes.clear();
+        self.output_path = None;
+        self.started_at_epoch_secs = None;
+        self.active_encoder.clear();
+        self.active_audio_roles.clear();
+    }
+
+    fn force_cleanup(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"q\n");
+                let _ = stdin.flush();
+            }
+            for _ in 0..20 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.clear_state();
+    }
+
+    pub fn status(&mut self) -> ManualRecordingStatus {
+        let recording = self.is_child_alive();
+        if !recording && self.started_at_epoch_secs.is_some() {
+            self.clear_state();
+        }
+        ManualRecordingStatus {
+            is_recording: recording,
+            started_at_epoch_secs: self.started_at_epoch_secs,
+            output_path: self
+                .output_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            active_encoder: self.active_encoder.clone(),
+            active_audio_roles: self.active_audio_roles.clone(),
+        }
+    }
+
+    pub fn start(&mut self, settings: &ClipmaidSettings) -> Result<ManualRecordingStatus, String> {
+        if !ffmpeg::is_available() {
+            return Err("FFmpeg wurde nicht gefunden.".to_string());
+        }
+        if self.is_child_alive() {
+            return Ok(self.status());
+        }
+        self.force_cleanup();
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = settings;
+            Err("Manuelle Aufnahme wird nur unter Windows unterstützt.".to_string())
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let clips_dir = PathBuf::from(&settings.clips_folder);
+            fs::create_dir_all(&clips_dir)
+                .map_err(|e| format!("Clipping-Ordner konnte nicht erstellt werden: {e}"))?;
+
+            let epoch = now_epoch_secs();
+            let mut out_path = clips_dir.join(format!("Clipmaid_Aufnahme_{epoch}.mp4"));
+            let mut idx = 1u32;
+            while out_path.exists() {
+                out_path = clips_dir.join(format!("Clipmaid_Aufnahme_{epoch}_{idx}.mp4"));
+                idx += 1;
+            }
+
+            let buffer_root = clips_dir.join(".clipmaid_buffer");
+            let _ = fs::create_dir_all(&buffer_root);
+            let log_path = buffer_root.join(format!("ffmpeg_manual_{epoch}.log"));
+
+            let region = resolve_selected_monitor_region(&settings.selected_monitor_id);
+            let fps = settings.fps.clamp(15, 120);
+            let gop = fps * 2;
+            let extra_args = ["-movflags", "+faststart"];
+
+            let (child, pipes, codec_used, roles) = spawn_windows_capture_ffmpeg(
+                settings,
+                &region,
+                true,
+                gop,
+                &log_path,
+                &extra_args,
+                &out_path,
+                Arc::clone(&self.mic_muted),
+            )?;
+
+            self.child = Some(child);
+            self.audio_pipes = pipes;
+            self.output_path = Some(out_path);
+            self.started_at_epoch_secs = Some(epoch);
+            self.active_encoder = codec_used;
+            self.active_audio_roles = roles;
+            Ok(self.status())
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<(PathBuf, Vec<String>), String> {
+        let Some(mut child) = self.child.take() else {
+            self.clear_state();
+            return Err("Es läuft aktuell keine manuelle Aufnahme.".to_string());
+        };
+
+        let out_path = self.output_path.take();
+        let roles = std::mem::take(&mut self.active_audio_roles);
+        self.started_at_epoch_secs = None;
+        self.active_encoder.clear();
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+
+        // Wait up to 5 seconds (50 * 100ms) for graceful MP4 moov atom finalization
+        for _ in 0..50 {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if let Ok(None) = child.try_wait() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        self.audio_pipes.clear();
+
+        let path = out_path
+            .filter(|p| p.is_file())
+            .ok_or_else(|| "Die Aufnahmedatei konnte nicht gespeichert werden.".to_string())?;
+        Ok((path, roles))
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn resolve_monitor_output_idx(x: i32, y: i32) -> usize {
     let monitors = list_monitors(None);
@@ -593,6 +840,7 @@ fn quality_bitrate_arg(quality: &str) -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn spawn_windows_replay_process(
     buffer_dir: &Path,
     settings: &ClipmaidSettings,
@@ -601,9 +849,50 @@ fn spawn_windows_replay_process(
     segment_wrap: u32,
     mic_muted: Arc<AtomicBool>,
 ) -> Result<(Child, Vec<WasapiLoopbackPipe>, String, Vec<String>), String> {
+    let gop = settings.fps.clamp(15, 120) * segment_seconds;
+    let segment_pattern = buffer_dir.join("seg_%03d.ts");
+    let log_path = buffer_dir.join("ffmpeg_capture.log");
+    let seg_time_str = segment_seconds.to_string();
+    let seg_wrap_str = segment_wrap.to_string();
+    let extra_args = [
+        "-f",
+        "segment",
+        "-segment_time",
+        seg_time_str.as_str(),
+        "-segment_wrap",
+        seg_wrap_str.as_str(),
+        "-reset_timestamps",
+        "1",
+        "-segment_format",
+        "mpegts",
+    ];
+    spawn_windows_capture_ffmpeg(
+        settings,
+        region,
+        false,
+        gop,
+        &log_path,
+        &extra_args,
+        &segment_pattern,
+        mic_muted,
+    )
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn spawn_windows_capture_ffmpeg(
+    settings: &ClipmaidSettings,
+    region: &CaptureRegion,
+    allow_av1: bool,
+    gop: u32,
+    log_path: &Path,
+    extra_output_args: &[&str],
+    output_target: &Path,
+    mic_muted: Arc<AtomicBool>,
+) -> Result<(Child, Vec<WasapiLoopbackPipe>, String, Vec<String>), String> {
     let available = ffmpeg::detect_hardware_encoders();
     let preferred_codec = ffmpeg::map_encoder_label_to_codec(&settings.encoder, &available);
-    let ts_codec = if preferred_codec.starts_with("av1_") {
+    let target_codec = if !allow_av1 && preferred_codec.starts_with("av1_") {
         if available.iter().any(|e| e == "NVENC HEVC") {
             "hevc_nvenc"
         } else if available.iter().any(|e| e == "NVENC H.264") {
@@ -616,9 +905,6 @@ fn spawn_windows_replay_process(
     };
 
     let fps = settings.fps.clamp(15, 120);
-    let gop = fps * segment_seconds;
-    let segment_pattern = buffer_dir.join("seg_%03d.ts");
-    let log_path = buffer_dir.join("ffmpeg_capture.log");
     let draw_mouse = if settings.capture_cursor { "1" } else { "0" };
     let bitrate = quality_bitrate_arg(&settings.video_quality);
     let target_height = ffmpeg::parse_target_height(&settings.resolution)
@@ -628,11 +914,69 @@ fn spawn_windows_replay_process(
         let mut pipes = Vec::new();
         let mut roles = Vec::new();
 
+        // Start per-application isolated WASAPI Process Loopback tracks first so we can exclude
+        // the tracked process tree from the system ("game") loopback and prevent double audio.
+        let mut tracked_pipes = Vec::new();
+        let mut tracked_roles = Vec::new();
+        let mut tracked_pids = Vec::new();
+        if !settings.tracked_audio_apps.is_empty() {
+            let active_sessions = list_audio_sessions();
+            for wanted in &settings.tracked_audio_apps {
+                if tracked_pipes.len() >= 5 {
+                    break;
+                }
+                let wanted_lower = wanted.trim().to_ascii_lowercase();
+                if wanted_lower.is_empty() {
+                    continue;
+                }
+                if let Some(session) = active_sessions.iter().find(|s| {
+                    s.process_name.eq_ignore_ascii_case(&wanted_lower)
+                        || s.display_name.eq_ignore_ascii_case(&wanted_lower)
+                }) {
+                    if tracked_roles
+                        .iter()
+                        .any(|r: &String| r.eq_ignore_ascii_case(&session.display_name))
+                        || matches!(
+                            session.display_name.to_ascii_lowercase().as_str(),
+                            "game" | "chat" | "mic"
+                        )
+                    {
+                        continue;
+                    }
+                    match WasapiLoopbackPipe::start_process_loopback(session.pid) {
+                        Ok(pipe) => {
+                            tracked_pipes.push(pipe);
+                            tracked_roles.push(session.display_name.clone());
+                            tracked_pids.push(session.pid);
+                        }
+                        Err(err) => eprintln!(
+                            "Clipmaid per-app WASAPI loopback failed for {}: {err}",
+                            session.display_name
+                        ),
+                    }
+                }
+            }
+        }
+
         let game_dev = settings.game_audio_device.trim();
         let mut game_endpoint_id = None;
         if !game_dev.eq_ignore_ascii_case("none") {
             game_endpoint_id = WasapiLoopbackPipe::resolve_endpoint_id(false, false, game_dev);
-            match WasapiLoopbackPipe::start_loopback(game_dev, false) {
+            let use_default_dev = game_dev.is_empty() || game_dev.eq_ignore_ascii_case("default");
+            let game_pipe = if use_default_dev && !tracked_pids.is_empty() {
+                // shortcut: Windows WASAPI PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE supports one TargetProcessId; upgrade if multi-app exclusion is needed
+                WasapiLoopbackPipe::start_process_loopback_exclude(tracked_pids[0])
+                    .or_else(|err| {
+                        eprintln!(
+                            "Clipmaid WASAPI exclude-process loopback failed for pid {}: {err}; falling back to full system loopback",
+                            tracked_pids[0]
+                        );
+                        WasapiLoopbackPipe::start_loopback(game_dev, false)
+                    })
+            } else {
+                WasapiLoopbackPipe::start_loopback(game_dev, false)
+            };
+            match game_pipe {
                 Ok(pipe) => {
                     pipes.push(pipe);
                     roles.push("game".to_string());
@@ -669,6 +1013,14 @@ fn spawn_windows_replay_process(
             }
         }
 
+        for (pipe, role) in tracked_pipes.into_iter().zip(tracked_roles.into_iter()) {
+            if pipes.len() >= 8 {
+                break;
+            }
+            pipes.push(pipe);
+            roles.push(role);
+        }
+
         (pipes, roles)
     };
 
@@ -690,16 +1042,18 @@ fn spawn_windows_replay_process(
         let mut next_input_idx: usize = 0;
         let mut audio_input_indices: Vec<usize> = Vec::new();
 
+        let scale_expr = if let Some(h) = target_height {
+            format!("scale=-2:{h}:out_color_matrix=bt709:out_range=tv,format=yuv420p")
+        } else {
+            "scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuv420p".to_string()
+        };
+
         if use_ddagrab {
-            // DXGI Desktop Duplication via ddagrab filter (zero-copy GPU frame grab)
-            let mut filter = format!(
-                "ddagrab=output_idx={}:framerate={}:draw_mouse={},hwdownload,format=bgra",
-                region.output_idx, fps, draw_mouse
+            // DXGI Desktop Duplication via ddagrab filter with explicit BT.709 color conversion
+            let filter = format!(
+                "ddagrab=output_idx={}:framerate={}:draw_mouse={},hwdownload,format=bgra,{}[vout]",
+                region.output_idx, fps, draw_mouse, scale_expr
             );
-            if let Some(h) = target_height {
-                filter.push_str(&format!(",scale=-2:{h}"));
-            }
-            filter.push_str("[vout]");
             cmd.args(["-filter_complex", &filter]);
         } else {
             cmd.args([
@@ -724,7 +1078,7 @@ fn spawn_windows_replay_process(
             next_input_idx += 1;
         }
 
-        // Native WASAPI Loopback & Microphone PCM streams via Named Pipes
+        // Native WASAPI Loopback, Per-App & Microphone PCM streams via Named Pipes
         for pipe in &pipes {
             cmd.args([
                 "-f",
@@ -743,10 +1097,7 @@ fn spawn_windows_replay_process(
         if use_ddagrab {
             cmd.args(["-map", "[vout]"]);
         } else {
-            cmd.args(["-map", "0:v"]);
-            if let Some(h) = target_height {
-                cmd.args(["-vf", &format!("scale=-2:{h}")]);
-            }
+            cmd.args(["-map", "0:v", "-vf", &scale_expr]);
         }
 
         for a_idx in &audio_input_indices {
@@ -762,6 +1113,14 @@ fn spawn_windows_replay_process(
             &gop.to_string(),
             "-keyint_min",
             &gop.to_string(),
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
         ]);
 
         if codec == "libx264" {
@@ -781,21 +1140,12 @@ fn spawn_windows_replay_process(
             cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]);
         }
 
-        cmd.args([
-            "-f",
-            "segment",
-            "-segment_time",
-            &segment_seconds.to_string(),
-            "-segment_wrap",
-            &segment_wrap.to_string(),
-            "-reset_timestamps",
-            "1",
-            "-segment_format",
-            "mpegts",
-        ])
-        .arg(&segment_pattern);
+        if !extra_output_args.is_empty() {
+            cmd.args(extra_output_args);
+        }
+        cmd.arg(output_target);
 
-        let stderr_stdio = fs::File::create(&log_path)
+        let stderr_stdio = fs::File::create(log_path)
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
 
@@ -814,16 +1164,16 @@ fn spawn_windows_replay_process(
     let mut attempts: Vec<(&str, bool, bool, bool)> = Vec::new();
     // 1. Audio-enabled attempts first (ddagrab -> gdigrab -> libx264)
     if prefer_ddagrab {
-        attempts.push((ts_codec, true, true, want_mic));
+        attempts.push((target_codec, true, true, want_mic));
         if want_mic {
-            attempts.push((ts_codec, true, true, false));
+            attempts.push((target_codec, true, true, false));
         }
     }
-    attempts.push((ts_codec, false, true, want_mic));
+    attempts.push((target_codec, false, true, want_mic));
     if want_mic {
-        attempts.push((ts_codec, false, true, false));
+        attempts.push((target_codec, false, true, false));
     }
-    if ts_codec != "libx264" {
+    if target_codec != "libx264" {
         if prefer_ddagrab {
             attempts.push(("libx264", true, true, want_mic));
         }
@@ -833,8 +1183,8 @@ fn spawn_windows_replay_process(
         }
     }
     // 2. Last-resort video-only fallbacks
-    attempts.push((ts_codec, false, false, false));
-    if ts_codec != "libx264" {
+    attempts.push((target_codec, false, false, false));
+    if target_codec != "libx264" {
         attempts.push(("libx264", false, false, false));
     }
 
@@ -856,7 +1206,7 @@ fn spawn_windows_replay_process(
                 };
                 return Ok((child, pipes, label, roles));
             }
-            if let Ok(err_log) = fs::read_to_string(&log_path) {
+            if let Ok(err_log) = fs::read_to_string(log_path) {
                 let trimmed = err_log.trim();
                 if !trimmed.is_empty() {
                     eprintln!(
@@ -1295,6 +1645,177 @@ pub fn detect_foreground_fullscreen() -> Option<FullscreenAppInfo> {
             monitor_y: mon.top,
             monitor_width: (mon.right - mon.left).max(0) as u32,
             monitor_height: (mon.bottom - mon.top).max(0) as u32,
+        })
+    }
+}
+
+/// Lists available local storage drives with free/total bytes.
+pub fn list_drives() -> Vec<DriveInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+
+        const DRIVE_REMOVABLE: u32 = 2;
+        const DRIVE_FIXED: u32 = 3;
+
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+        let mut drives = Vec::new();
+        if len == 0 || len > buf.len() {
+            return drives;
+        }
+
+        for slice in buf[..len].split(|&c| c == 0) {
+            if slice.is_empty() {
+                continue;
+            }
+            let root = String::from_utf16_lossy(slice);
+            let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+            if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
+                continue;
+            }
+
+            let root_path = PathBuf::from(&root);
+            let (free_bytes, total_bytes) = get_disk_space(&root_path).unwrap_or((0, 0));
+            if total_bytes == 0 {
+                continue;
+            }
+            let letter = root.trim_end_matches(['\\', '/']).to_string();
+            let normalized = root.replace('\\', "/");
+            drives.push(DriveInfo {
+                letter,
+                path: normalized,
+                free_bytes,
+                total_bytes,
+            });
+        }
+        drives
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Captures a 4K (3840x2160) PNG screenshot of the configured monitor and copies it to the Windows clipboard.
+pub fn capture_4k_screenshot(settings: &ClipmaidSettings) -> Result<ScreenshotResult, String> {
+    if !ffmpeg::is_available() {
+        return Err("FFmpeg wurde nicht gefunden.".to_string());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = settings;
+        Err("4K-Screenshots werden nur unter Windows unterstützt.".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let clips_dir = PathBuf::from(&settings.clips_folder);
+        let shots_dir = clips_dir.join("Screenshots");
+        fs::create_dir_all(&shots_dir)
+            .map_err(|e| format!("Screenshot-Ordner konnte nicht erstellt werden: {e}"))?;
+
+        let epoch = now_epoch_secs();
+        let mut out_path = shots_dir.join(format!("Clipmaid_4K_{epoch}.png"));
+        let mut idx = 1u32;
+        while out_path.exists() {
+            out_path = shots_dir.join(format!("Clipmaid_4K_{epoch}_{idx}.png"));
+            idx += 1;
+        }
+
+        let region = resolve_selected_monitor_region(&settings.selected_monitor_id);
+        let draw_mouse = if settings.capture_cursor { "1" } else { "0" };
+
+        let mut captured = false;
+        if ffmpeg::supports_ddagrab() {
+            let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
+            ffmpeg::configure_no_window(&mut cmd);
+            let filter = format!(
+                "ddagrab=output_idx={}:framerate=30:draw_mouse={},hwdownload,format=bgra,scale=3840:2160:flags=lanczos",
+                region.output_idx, draw_mouse
+            );
+            let status = cmd
+                .args(["-v", "error", "-y", "-filter_complex", &filter, "-frames:v", "1", "-compression_level", "3"])
+                .arg(&out_path)
+                .stdin(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) && out_path.is_file() {
+                captured = true;
+            }
+        }
+
+        if !captured {
+            let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
+            ffmpeg::configure_no_window(&mut cmd);
+            cmd.args(["-v", "error", "-y", "-f", "gdigrab", "-draw_mouse", draw_mouse]);
+            if region.width > 0 && region.height > 0 {
+                cmd.args([
+                    "-offset_x",
+                    &region.x.to_string(),
+                    "-offset_y",
+                    &region.y.to_string(),
+                    "-video_size",
+                    &format!("{}x{}", region.width, region.height),
+                ]);
+            }
+            let status = cmd
+                .args([
+                    "-i",
+                    "desktop",
+                    "-vf",
+                    "scale=3840:2160:flags=lanczos",
+                    "-frames:v",
+                    "1",
+                    "-compression_level",
+                    "3",
+                ])
+                .arg(&out_path)
+                .stdin(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) && out_path.is_file() {
+                captured = true;
+            }
+        }
+
+        if !captured {
+            let _ = fs::remove_file(&out_path);
+            return Err("4K-Screenshot konnte nicht aufgenommen werden.".to_string());
+        }
+
+        let ps_script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Drawing.Image]::FromFile($env:CLIPMAID_IMG); [System.Windows.Forms.Clipboard]::SetImage($img); $img.Dispose()";
+        let clip_status = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script])
+            .env("CLIPMAID_IMG", &out_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let copied_to_clipboard = clip_status.is_ok_and(|s| s.success());
+
+        let file_name = out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Clipmaid_4K.png")
+            .to_string();
+
+        Ok(ScreenshotResult {
+            file_path: out_path.to_string_lossy().to_string(),
+            file_name,
+            width: 3840,
+            height: 2160,
+            copied_to_clipboard,
         })
     }
 }

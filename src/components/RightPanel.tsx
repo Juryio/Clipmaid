@@ -185,7 +185,7 @@ export function RightPanel({
       {/* Streak Section */}
       <section className="p-4">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center bg-warning-soft text-warning">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-warning-soft text-warning">
             <Flame className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
@@ -217,18 +217,18 @@ export function RightPanel({
                 {day.label}
               </span>
               {day.status === "done" ? (
-                <span className="flex h-6 w-6 items-center justify-center bg-success text-accent-ink">
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-success text-accent-ink">
                   <Check
                     className="h-3.5 w-3.5 stroke-[2.5]"
                     aria-hidden="true"
                   />
                 </span>
               ) : day.status === "today" ? (
-                <span className="flex h-6 w-6 items-center justify-center bg-warning text-accent-ink">
-                  <span aria-hidden="true" className="h-1.5 w-1.5 bg-accent-ink" />
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-warning text-accent-ink">
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent-ink" />
                 </span>
               ) : (
-                <span className="flex h-6 w-6 items-center justify-center border border-rule bg-paper" />
+                <span className="flex h-6 w-6 items-center justify-center rounded-full border border-rule bg-paper" />
               )}
             </div>
           ))}
@@ -273,7 +273,7 @@ export function RightPanel({
                 />
               ) : null,
             )}
-            <div className="group relative aspect-video w-full overflow-hidden border border-rule bg-frame">
+            <div className="group relative aspect-video w-full overflow-hidden rounded-2xl border border-rule bg-frame">
               {selectedClip.videoUrl ? (
                 <video
                   ref={videoRef}
@@ -320,7 +320,7 @@ export function RightPanel({
                   }
                   className="absolute inset-0 flex items-center justify-center bg-scrim-soft transition-colors hover:bg-scrim"
                 >
-                  <span className="flex h-10 w-10 items-center justify-center bg-accent text-accent-ink">
+                  <span className="flex h-10 w-10 items-center justify-center rounded-full bg-accent text-accent-ink">
                     {isPlaying ? (
                       <Pause
                         className="h-4 w-4 fill-current"
@@ -336,9 +336,9 @@ export function RightPanel({
                 </button>
               )}
 
-              <div className="absolute inset-x-0 bottom-0 h-[2px] bg-rule-2">
+              <div className="absolute inset-x-0 bottom-0 h-1 rounded-full bg-rule-2">
                 <div
-                  className="h-full w-full origin-left bg-accent transition-transform duration-150"
+                  className="h-full w-full origin-left rounded-full bg-accent transition-transform duration-150"
                   style={{ transform: `scaleX(${progressRatio})` }}
                 />
               </div>
@@ -368,7 +368,7 @@ export function RightPanel({
                       className="flex h-full flex-1 items-end"
                     >
                       <span
-                        className={`w-full transition-colors ${
+                        className={`w-full rounded-full transition-colors ${
                           passed
                             ? "bg-accent"
                             : inTrim
@@ -398,7 +398,7 @@ export function RightPanel({
             </div>
           </>
         ) : (
-          <div className="flex aspect-video w-full flex-col items-center justify-center border border-dashed border-rule-2 bg-paper p-4 text-center">
+          <div className="flex aspect-video w-full flex-col items-center justify-center rounded-2xl border border-dashed border-rule-2 bg-paper p-4 text-center">
             <Film className="mb-2 h-6 w-6 text-muted" aria-hidden="true" />
             <p className="text-xs font-medium text-ink-2">
               Kein Clip ausgewählt

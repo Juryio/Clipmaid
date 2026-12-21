@@ -36,7 +36,11 @@ import type {
   UpdateClipMetadataRequest,
 } from "../types/clipmaid";
 import { EditorInspector } from "./EditorInspector";
-import { type AudioTrackRole, EditorTimeline } from "./EditorTimeline";
+import {
+  type AudioTrackRole,
+  EditorTimeline,
+  type TimelineAudioTrack,
+} from "./EditorTimeline";
 
 interface EditorViewProps {
   clip: ClipItem | null;
@@ -65,6 +69,8 @@ interface EditorViewProps {
       chatMuted: boolean;
       micVolumePct: number;
       micMuted: boolean;
+      trackVolumes?: Record<string, number>;
+      trackMutes?: Record<string, boolean>;
     },
   ) => Promise<ExportResult | null>;
 }
@@ -74,6 +80,33 @@ const MIN_TRIM_SEC = 0.2;
 
 function roundTenth(sec: number): number {
   return Math.round(sec * 10) / 10;
+}
+
+function formatTrackLabel(role: string): string {
+  if (role === "game") return "Spiel / System";
+  if (role === "chat") return "Chatgerät";
+  if (role === "mic") return "Mikrofon";
+  return role;
+}
+
+function buildInitialTrackVolumes(clip: ClipItem | null): Record<string, number> {
+  if (!clip) return {};
+  return {
+    game: clip.gameVolumePct ?? 100,
+    chat: clip.chatVolumePct ?? 100,
+    mic: clip.micVolumePct ?? 100,
+    ...(clip.trackVolumes ?? {}),
+  };
+}
+
+function buildInitialTrackMutes(clip: ClipItem | null): Record<string, boolean> {
+  if (!clip) return {};
+  return {
+    game: clip.gameMuted ?? false,
+    chat: clip.chatMuted ?? false,
+    mic: clip.micMuted ?? false,
+    ...(clip.trackMutes ?? {}),
+  };
 }
 
 export function EditorView({
@@ -108,12 +141,12 @@ export function EditorView({
   const [title, setTitle] = useState(clip?.title ?? "");
   const [description, setDescription] = useState(clip?.description ?? "");
 
-  const [gameVolume, setGameVolume] = useState(clip?.gameVolumePct ?? 100);
-  const [gameMuted, setGameMuted] = useState(clip?.gameMuted ?? false);
-  const [chatVolume, setChatVolume] = useState(clip?.chatVolumePct ?? 100);
-  const [chatMuted, setChatMuted] = useState(clip?.chatMuted ?? false);
-  const [micVolume, setMicVolume] = useState(clip?.micVolumePct ?? 100);
-  const [micMuted, setMicMuted] = useState(clip?.micMuted ?? false);
+  const [trackVolumes, setTrackVolumes] = useState<Record<string, number>>(() =>
+    buildInitialTrackVolumes(clip),
+  );
+  const [trackMutes, setTrackMutes] = useState<Record<string, boolean>>(() =>
+    buildInitialTrackMutes(clip),
+  );
 
   const [exportPreset, setExportPreset] =
     useState<TrimExportRequest["preset"]>("discord_10mb");
@@ -132,17 +165,21 @@ export function EditorView({
   const safeDuration = Math.max(1, clip?.durationSec ?? 1);
   const playbackRate = SPEED_OPTIONS[playbackSpeedIdx] ?? 1;
 
-  // Determine the semantic role of each audio stream index (0, 1, 2)
+  // Determine the semantic role / app name of each audio stream index (0..N)
   const streamRoles = useMemo<AudioTrackRole[]>(() => {
     if (!clip) return [];
     const roles = clip.audioTrackRoles;
     if (roles.length > 0) {
-      return roles.map((r) =>
-        r === "chat" ? "chat" : r === "mic" ? "mic" : "game",
-      );
+      return roles;
     }
     const count = clip.audioTracks ?? trackWaveforms.length;
-    if (count >= 3) return ["game", "chat", "mic"];
+    if (count >= 3) {
+      const list = ["game", "chat", "mic"];
+      for (let i = 3; i < count; i += 1) {
+        list.push(`Spur ${i + 1}`);
+      }
+      return list;
+    }
     if (count === 2) return ["game", "mic"];
     if (count === 1) return ["game"];
     return [];
@@ -151,33 +188,14 @@ export function EditorView({
   const effectiveRoleAudio = useCallback(
     (role: AudioTrackRole) => {
       const soloMuted = soloTrack !== null && soloTrack !== role;
-      if (role === "chat") {
-        return {
-          muted: masterMuted || chatMuted || soloMuted,
-          volume: Math.min(1, Math.max(0, chatVolume / 100)),
-        };
-      }
-      if (role === "mic") {
-        return {
-          muted: masterMuted || micMuted || soloMuted,
-          volume: Math.min(1, Math.max(0, micVolume / 100)),
-        };
-      }
+      const muted = trackMutes[role] ?? false;
+      const vol = trackVolumes[role] ?? 100;
       return {
-        muted: masterMuted || gameMuted || soloMuted,
-        volume: Math.min(1, Math.max(0, gameVolume / 100)),
+        muted: masterMuted || muted || soloMuted,
+        volume: Math.min(1, Math.max(0, vol / 100)),
       };
     },
-    [
-      chatMuted,
-      chatVolume,
-      gameMuted,
-      gameVolume,
-      masterMuted,
-      micMuted,
-      micVolume,
-      soloTrack,
-    ],
+    [masterMuted, soloTrack, trackMutes, trackVolumes],
   );
 
   // Reset editor local state when switching to a different clip
@@ -197,12 +215,8 @@ export function EditorView({
     setAspectRatio(clip?.aspectRatio ?? "original");
     setTitle(clip?.title ?? "");
     setDescription(clip?.description ?? "");
-    setGameVolume(clip?.gameVolumePct ?? 100);
-    setGameMuted(clip?.gameMuted ?? false);
-    setChatVolume(clip?.chatVolumePct ?? 100);
-    setChatMuted(clip?.chatMuted ?? false);
-    setMicVolume(clip?.micVolumePct ?? 100);
-    setMicMuted(clip?.micMuted ?? false);
+    setTrackVolumes(buildInitialTrackVolumes(clip));
+    setTrackMutes(buildInitialTrackMutes(clip));
     setLastExport(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clip?.id]);
@@ -251,7 +265,7 @@ export function EditorView({
       if (idx === 0 || !url) return;
       const audio = secondaryAudioRefs.current[idx];
       if (!audio) return;
-      const role = streamRoles[idx] ?? (idx === 1 ? "mic" : "chat");
+      const role = streamRoles[idx] ?? `Spur ${idx + 1}`;
       const cfg = effectiveRoleAudio(role);
       audio.muted = cfg.muted;
       audio.volume = cfg.volume;
@@ -490,7 +504,7 @@ export function EditorView({
   if (!clip) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-paper p-8 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-none border border-rule bg-paper-2 text-muted">
+        <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-rule bg-paper-2 text-muted">
           <Scissors className="h-5 w-5" aria-hidden="true" />
         </div>
         <h1 className="display-head text-lg text-ink">
@@ -504,14 +518,14 @@ export function EditorView({
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex h-8 items-center rounded-none border border-rule-2 bg-paper px-3.5 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
+            className="inline-flex h-8 items-center rounded-xl border border-rule-2 bg-paper px-3.5 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
           >
             Zur Startseite
           </button>
           <button
             type="button"
             onClick={onTriggerImport}
-            className="inline-flex h-8 items-center gap-1.5 rounded-none bg-accent px-3.5 text-xs font-medium text-accent-ink transition-colors hover:bg-accent-2"
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-accent px-3.5 text-xs font-medium text-accent-ink transition-colors hover:bg-accent-2"
           >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             Video importieren
@@ -528,12 +542,14 @@ export function EditorView({
       aspect_ratio: aspectRatio,
       trim_start_sec: roundTenth(trimStart),
       trim_end_sec: roundTenth(trimEnd),
-      game_volume_pct: gameVolume,
-      game_muted: gameMuted,
-      chat_volume_pct: chatVolume,
-      chat_muted: chatMuted,
-      mic_volume_pct: micVolume,
-      mic_muted: micMuted,
+      game_volume_pct: trackVolumes.game ?? 100,
+      game_muted: trackMutes.game ?? false,
+      chat_volume_pct: trackVolumes.chat ?? 100,
+      chat_muted: trackMutes.chat ?? false,
+      mic_volume_pct: trackVolumes.mic ?? 100,
+      mic_muted: trackMutes.mic ?? false,
+      track_volumes: trackVolumes,
+      track_mutes: trackMutes,
     });
   };
 
@@ -541,23 +557,32 @@ export function EditorView({
     setIsExporting(true);
     handleSaveDetails();
     try {
+      const exportTrackMutes: Record<string, boolean> = { ...trackMutes };
+      for (const role of streamRoles) {
+        const baseMuted = trackMutes[role] ?? false;
+        exportTrackMutes[role] =
+          baseMuted || (soloTrack !== null && soloTrack !== role);
+      }
+
       const exportGameMuted =
-        gameMuted || (soloTrack !== null && soloTrack !== "game");
+        exportTrackMutes.game ?? (soloTrack !== null && soloTrack !== "game");
       const exportChatMuted =
-        chatMuted || (soloTrack !== null && soloTrack !== "chat");
+        exportTrackMutes.chat ?? (soloTrack !== null && soloTrack !== "chat");
       const exportMicMuted =
-        micMuted || (soloTrack !== null && soloTrack !== "mic");
+        exportTrackMutes.mic ?? (soloTrack !== null && soloTrack !== "mic");
 
       const result = await onExport(clip, exportPreset, {
         startSec: trimStart,
         endSec: Math.max(trimStart + MIN_TRIM_SEC, trimEnd),
         aspectRatio,
-        gameVolumePct: gameVolume,
+        gameVolumePct: trackVolumes.game ?? 100,
         gameMuted: exportGameMuted,
-        chatVolumePct: chatVolume,
+        chatVolumePct: trackVolumes.chat ?? 100,
         chatMuted: exportChatMuted,
-        micVolumePct: micVolume,
+        micVolumePct: trackVolumes.mic ?? 100,
         micMuted: exportMicMuted,
+        trackVolumes,
+        trackMutes: exportTrackMutes,
       });
       if (result) {
         setLastExport(result);
@@ -567,29 +592,40 @@ export function EditorView({
     }
   };
 
-  const roles = clip.audioTrackRoles;
-  let track1Wave: number[] = [];
-  let track2Wave: number[] = [];
-  let track3Wave: number[] = [];
+  const timelineTracks: TimelineAudioTrack[] = streamRoles.map((role, idx) => ({
+    role,
+    label: formatTrackLabel(role),
+    volume: trackVolumes[role] ?? 100,
+    muted: trackMutes[role] ?? false,
+    wave: trackWaveforms[idx] ?? [],
+  }));
 
-  if (roles.length > 0) {
-    const gameIdx = roles.indexOf("game");
-    const chatIdx = roles.indexOf("chat");
-    const micIdx = roles.indexOf("mic");
-    if (gameIdx >= 0) track1Wave = trackWaveforms[gameIdx] ?? [];
-    if (chatIdx >= 0) track2Wave = trackWaveforms[chatIdx] ?? [];
-    if (micIdx >= 0) track3Wave = trackWaveforms[micIdx] ?? [];
-  } else {
-    const audioTrackCount = clip.audioTracks ?? trackWaveforms.length;
-    track1Wave = trackWaveforms[0] ?? [];
-    track2Wave = audioTrackCount >= 3 ? (trackWaveforms[1] ?? []) : [];
-    track3Wave =
-      audioTrackCount >= 3
-        ? (trackWaveforms[2] ?? [])
-        : audioTrackCount === 2
-          ? (trackWaveforms[1] ?? [])
-          : [];
-  }
+  const handleChangeTrackVolume = (role: AudioTrackRole, vol: number) => {
+    setTrackVolumes((prev) => ({ ...prev, [role]: vol }));
+  };
+
+  const handleCommitTrackVolume = (role: AudioTrackRole, vol: number) => {
+    const nextVolumes = { ...trackVolumes, [role]: vol };
+    setTrackVolumes(nextVolumes);
+    onSaveClipDetails(clip.id, {
+      track_volumes: nextVolumes,
+      ...(role === "game" ? { game_volume_pct: vol } : {}),
+      ...(role === "chat" ? { chat_volume_pct: vol } : {}),
+      ...(role === "mic" ? { mic_volume_pct: vol } : {}),
+    });
+  };
+
+  const handleToggleTrackMute = (role: AudioTrackRole) => {
+    const nextMuted = !(trackMutes[role] ?? false);
+    const nextMutes = { ...trackMutes, [role]: nextMuted };
+    setTrackMutes(nextMutes);
+    onSaveClipDetails(clip.id, {
+      track_mutes: nextMutes,
+      ...(role === "game" ? { game_muted: nextMuted } : {}),
+      ...(role === "chat" ? { chat_muted: nextMuted } : {}),
+      ...(role === "mic" ? { mic_muted: nextMuted } : {}),
+    });
+  };
 
   const audioTrackCount = clip.audioTracks ?? 0;
   const isTrimModified = trimStart > 0.05 || trimEnd < safeDuration - 0.05;
@@ -609,7 +645,7 @@ export function EditorView({
             preload="auto"
             onCanPlay={(e) => {
               const audio = e.currentTarget;
-              const role = streamRoles[idx] ?? (idx === 1 ? "mic" : "chat");
+              const role = streamRoles[idx] ?? `Spur ${idx + 1}`;
               const cfg = effectiveRoleAudio(role);
               audio.muted = cfg.muted;
               audio.volume = cfg.volume;
@@ -630,7 +666,7 @@ export function EditorView({
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex h-7 items-center gap-1.5 rounded-none border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
+            className="inline-flex h-7 items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             Zurück
@@ -643,7 +679,7 @@ export function EditorView({
               onClick={onPrevClip}
               title="Vorheriger Clip"
               aria-label="Vorheriger Clip"
-              className="flex h-7 w-7 items-center justify-center rounded-none border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-7 w-7 items-center justify-center rounded-xl border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
               <ChevronLeft className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -653,7 +689,7 @@ export function EditorView({
               onClick={onNextClip}
               title="Nächster Clip"
               aria-label="Nächster Clip"
-              className="flex h-7 w-7 items-center justify-center rounded-none border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-7 w-7 items-center justify-center rounded-xl border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
               <ChevronRight className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -677,7 +713,7 @@ export function EditorView({
             aria-label={
               clip.isFavorite ? "Favorit entfernen" : "Als Favorit markieren"
             }
-            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-none border transition-colors ${
+            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border transition-colors ${
               clip.isFavorite
                 ? "border-warning bg-warning-soft text-warning"
                 : "border-rule bg-paper text-muted hover:bg-paper-3 hover:text-ink"
@@ -718,7 +754,7 @@ export function EditorView({
               onClick={() => onRevealFile(clip.filePath!)}
               title="Quelldatei im Explorer öffnen"
               aria-label="Quelldatei im Explorer öffnen"
-              className="flex h-7 w-7 items-center justify-center rounded-none border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+              className="flex h-7 w-7 items-center justify-center rounded-xl border border-rule-2 bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
             >
               <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -733,7 +769,7 @@ export function EditorView({
             aria-label={
               inspectorOpen ? "Export-Leiste ausblenden" : "Export-Leiste einblenden"
             }
-            className="flex h-7 items-center gap-1.5 rounded-none border border-rule-2 bg-paper px-2.5 text-xs text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="flex h-7 items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-2.5 text-xs text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             {inspectorOpen ? (
               <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
@@ -752,7 +788,7 @@ export function EditorView({
           ref={stageRef}
           className="relative flex min-w-0 flex-1 items-center justify-center bg-paper p-3"
         >
-          <div className="relative flex h-full max-h-full w-full items-center justify-center overflow-hidden rounded-none border border-rule bg-frame">
+          <div className="relative flex h-full max-h-full w-full items-center justify-center overflow-hidden rounded-xl border border-rule bg-frame">
             {clip.videoUrl ? (
               <video
                 ref={videoRef}
@@ -798,7 +834,7 @@ export function EditorView({
                 aria-label="Abspielen"
                 className="absolute inset-0 flex items-center justify-center bg-transparent transition-colors hover:bg-scrim-soft"
               >
-                <span className="flex h-12 w-12 items-center justify-center rounded-none bg-accent text-accent-ink transition-colors hover:bg-accent-2">
+                <span className="flex h-12 w-12 items-center justify-center rounded-full bg-accent text-accent-ink transition-colors hover:bg-accent-2">
                   <Play
                     className="h-5 w-5 translate-x-[1px] fill-current"
                     aria-hidden="true"
@@ -835,10 +871,10 @@ export function EditorView({
       </div>
 
       {/* Studio Transport & Cut Toolbar (3 Zones) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule bg-paper-2 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rule bg-paper-2 px-3 py-2">
         {/* Left Zone: Precision In / Out Controls */}
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <div className="flex items-center border border-rule-2 bg-paper">
+          <div className="flex items-center overflow-hidden rounded-xl border border-rule-2 bg-paper">
             <button
               type="button"
               onClick={() => setInPoint(playhead)}
@@ -875,7 +911,7 @@ export function EditorView({
             </button>
           </div>
 
-          <div className="flex items-center border border-rule-2 bg-paper">
+          <div className="flex items-center overflow-hidden rounded-xl border border-rule-2 bg-paper">
             <button
               type="button"
               onClick={() => setOutPoint(playhead)}
@@ -912,7 +948,7 @@ export function EditorView({
             </button>
           </div>
 
-          <span className="border border-rule bg-paper px-2 py-1 text-ink-2 tabular-nums">
+          <span className="rounded-xl border border-rule bg-paper px-2.5 py-1 text-ink-2 tabular-nums">
             {formatTimecode(Math.max(0, trimEnd - trimStart))}
           </span>
 
@@ -921,7 +957,7 @@ export function EditorView({
             disabled={!isTrimModified}
             onClick={resetTrim}
             title="Schnitt auf gesamten Clip zurücksetzen (R)"
-            className="inline-flex h-7 items-center gap-1 rounded-none border border-rule-2 bg-paper px-2 text-xs text-muted transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-7 items-center gap-1 rounded-xl border border-rule-2 bg-paper px-2 text-xs text-muted transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RotateCcw className="h-3 w-3" aria-hidden="true" />
             Reset
@@ -935,7 +971,7 @@ export function EditorView({
             onClick={() => seekTo(trimStart)}
             title="Zum Startpunkt springen (Pos1)"
             aria-label="Zum Startpunkt springen"
-            className="flex h-8 w-8 items-center justify-center rounded-none text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             <SkipBack className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -945,7 +981,7 @@ export function EditorView({
             onClick={() => seekTo(playhead - frameStep)}
             title="1 Frame zurück (Pfeil links)"
             aria-label="1 Frame zurück"
-            className="flex h-8 w-8 items-center justify-center rounded-none text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -955,7 +991,7 @@ export function EditorView({
             onClick={togglePlay}
             title={isPlaying ? "Pause (Leertaste)" : "Abspielen (Leertaste)"}
             aria-label={isPlaying ? "Pause" : "Abspielen"}
-            className="flex h-8 w-9 items-center justify-center rounded-none bg-ink text-paper transition-colors hover:bg-ink-2"
+            className="flex h-8 w-9 items-center justify-center rounded-xl bg-ink text-paper transition-colors hover:bg-ink-2"
           >
             {isPlaying ? (
               <Pause className="h-4 w-4 fill-current" aria-hidden="true" />
@@ -972,7 +1008,7 @@ export function EditorView({
             onClick={() => seekTo(playhead + frameStep)}
             title="1 Frame vor (Pfeil rechts)"
             aria-label="1 Frame vor"
-            className="flex h-8 w-8 items-center justify-center rounded-none text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             <ChevronRight className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -982,7 +1018,7 @@ export function EditorView({
             onClick={() => seekTo(trimEnd)}
             title="Zum Endpunkt springen (Ende)"
             aria-label="Zum Endpunkt springen"
-            className="flex h-8 w-8 items-center justify-center rounded-none text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="flex h-8 w-8 items-center justify-center rounded-xl text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             <SkipForward className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -997,7 +1033,7 @@ export function EditorView({
             }
             aria-label="Auswahl wiederholen"
             aria-pressed={loopSelection}
-            className={`ml-1 flex h-8 w-8 items-center justify-center rounded-none border transition-colors ${
+            className={`ml-1 flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
               loopSelection
                 ? "border-accent bg-accent-soft text-accent"
                 : "border-rule bg-paper text-muted hover:bg-paper-3 hover:text-ink"
@@ -1012,7 +1048,7 @@ export function EditorView({
               setPlaybackSpeedIdx((idx) => (idx + 1) % SPEED_OPTIONS.length)
             }
             title="Wiedergabegeschwindigkeit umschalten"
-            className="flex h-8 items-center justify-center rounded-none border border-rule bg-paper px-2 text-xs font-medium text-ink-2 tabular-nums transition-colors hover:bg-paper-3 hover:text-ink"
+            className="flex h-8 items-center justify-center rounded-xl border border-rule bg-paper px-2 text-xs font-medium text-ink-2 tabular-nums transition-colors hover:bg-paper-3 hover:text-ink"
           >
             {playbackRate}×
           </button>
@@ -1030,7 +1066,7 @@ export function EditorView({
             onClick={() => void onCaptureSnapshot(clip, playhead)}
             title="Frame-Snapshot als PNG speichern"
             aria-label="Frame-Snapshot als PNG speichern"
-            className="flex h-8 w-8 items-center justify-center rounded-none border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex h-8 w-8 items-center justify-center rounded-xl border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Camera className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -1040,7 +1076,7 @@ export function EditorView({
             onClick={() => setMasterMuted((m) => !m)}
             title={masterMuted ? "Ton aktivieren (M)" : "Ton stummschalten (M)"}
             aria-label={masterMuted ? "Ton aktivieren" : "Ton stummschalten"}
-            className="flex h-8 w-8 items-center justify-center rounded-none border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="flex h-8 w-8 items-center justify-center rounded-xl border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             {masterMuted ? (
               <VolumeX className="h-3.5 w-3.5 text-error" aria-hidden="true" />
@@ -1056,7 +1092,7 @@ export function EditorView({
             }
             title="Vollbild"
             aria-label="Vollbild"
-            className="flex h-8 w-8 items-center justify-center rounded-none border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="flex h-8 w-8 items-center justify-center rounded-xl border border-rule bg-paper text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -1067,7 +1103,7 @@ export function EditorView({
             title="Tastenkürzel anzeigen"
             aria-label="Tastenkürzel anzeigen"
             aria-expanded={shortcutsOpen}
-            className={`flex h-8 w-8 items-center justify-center rounded-none border transition-colors ${
+            className={`flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
               shortcutsOpen
                 ? "border-accent bg-accent-soft text-accent"
                 : "border-rule bg-paper text-ink-2 hover:bg-paper-3 hover:text-ink"
@@ -1077,7 +1113,7 @@ export function EditorView({
           </button>
 
           {shortcutsOpen && (
-            <div className="absolute right-0 bottom-10 z-40 w-64 border border-rule-2 bg-paper-3 p-3 text-xs shadow-card">
+            <div className="absolute right-0 bottom-10 z-40 w-64 rounded-2xl border border-rule-2 bg-paper-3 p-3.5 text-xs shadow-card">
               <div className="mb-2 font-medium text-ink">
                 Editor Tastenkürzel
               </div>
@@ -1126,19 +1162,9 @@ export function EditorView({
         playhead={playhead}
         trimStart={trimStart}
         trimEnd={trimEnd}
-        audioTracks={audioTrackCount}
-        audioTrackRoles={clip.audioTrackRoles}
         filmstripUrl={filmstripUrl}
         soloTrack={soloTrack}
-        gameVolume={gameVolume}
-        gameMuted={gameMuted}
-        chatVolume={chatVolume}
-        chatMuted={chatMuted}
-        micVolume={micVolume}
-        micMuted={micMuted}
-        track1Wave={track1Wave}
-        track2Wave={track2Wave}
-        track3Wave={track3Wave}
+        tracks={timelineTracks}
         onSeek={seekTo}
         onChangeTrimStart={setTrimStart}
         onChangeTrimEnd={setTrimEnd}
@@ -1146,33 +1172,9 @@ export function EditorView({
         onToggleSoloTrack={(role) =>
           setSoloTrack((prev) => (prev === role ? null : role))
         }
-        onChangeGameVolume={setGameVolume}
-        onCommitGameVolume={(vol) =>
-          onSaveClipDetails(clip.id, { game_volume_pct: vol })
-        }
-        onToggleGameMute={() => {
-          const next = !gameMuted;
-          setGameMuted(next);
-          onSaveClipDetails(clip.id, { game_muted: next });
-        }}
-        onChangeChatVolume={setChatVolume}
-        onCommitChatVolume={(vol) =>
-          onSaveClipDetails(clip.id, { chat_volume_pct: vol })
-        }
-        onToggleChatMute={() => {
-          const next = !chatMuted;
-          setChatMuted(next);
-          onSaveClipDetails(clip.id, { chat_muted: next });
-        }}
-        onChangeMicVolume={setMicVolume}
-        onCommitMicVolume={(vol) =>
-          onSaveClipDetails(clip.id, { mic_volume_pct: vol })
-        }
-        onToggleMicMute={() => {
-          const next = !micMuted;
-          setMicMuted(next);
-          onSaveClipDetails(clip.id, { mic_muted: next });
-        }}
+        onChangeTrackVolume={handleChangeTrackVolume}
+        onCommitTrackVolume={handleCommitTrackVolume}
+        onToggleTrackMute={handleToggleTrackMute}
       />
     </div>
   );

@@ -1,5 +1,15 @@
-//! Native Windows WASAPI audio capture (Loopback + Microphone) streaming raw PCM
-//! into a Named Pipe for low-overhead multi-track recording in FFmpeg.
+//! Native Windows WASAPI audio capture (Loopback, Per-App Process Loopback & Microphone)
+//! streaming raw PCM into Named Pipes for low-overhead multi-track recording in FFmpeg.
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AudioAppSession {
+    pub pid: u32,
+    pub process_name: String,
+    pub display_name: String,
+    pub is_active: bool,
+}
 
 /// Resolves the FFmpeg raw PCM format string (`"f32le"`, `"s16le"`, `"s24le"`, `"s32le"`)
 /// from Windows `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` fields.
@@ -45,25 +55,34 @@ pub fn determine_ffmpeg_pcm_format(
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use windows::core::{GUID, PCWSTR};
+    use windows::core::{implement, Interface, GUID, PCWSTR, PROPVARIANT, PWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-        RPC_E_CHANGED_MODE,
+        RPC_E_CHANGED_MODE, S_OK,
     };
     use windows::Win32::Media::Audio::{
-        eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
-        IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE,
+        eCapture, eCommunications, eConsole, eRender, ActivateAudioInterfaceAsync,
+        AudioSessionStateActive, AudioSessionStateExpired, IActivateAudioInterfaceAsyncOperation,
+        IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+        IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
+        AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, DEVICE_STATE_ACTIVE,
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::Storage::FileSystem::{
@@ -71,15 +90,20 @@ mod imp {
         PIPE_ACCESS_OUTBOUND,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, BLOB, CLSCTX_ALL,
         COINIT_MULTITHREADED, STGM_READ,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::System::Variant::VT_BLOB;
 
-    use super::determine_ffmpeg_pcm_format;
+    use super::{determine_ffmpeg_pcm_format, AudioAppSession};
 
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
@@ -90,6 +114,7 @@ mod imp {
     #[derive(Debug, Clone, Copy)]
     enum CaptureKind {
         Loopback { use_communications_role: bool },
+        ProcessLoopback { pid: u32, exclude: bool },
         Microphone,
     }
 
@@ -118,6 +143,28 @@ mod imp {
                 CaptureKind::Loopback {
                     use_communications_role,
                 },
+                Arc::new(AtomicBool::new(false)),
+            )
+        }
+
+        /// Starts a Windows 10/11 Process Loopback capture thread isolating a single app's audio (by PID).
+        pub fn start_process_loopback(pid: u32) -> Result<Self, String> {
+            Self::start_internal(
+                "",
+                CaptureKind::ProcessLoopback {
+                    pid,
+                    exclude: false,
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+        }
+
+        /// Starts a Windows 10/11 Process Loopback capture thread capturing all system audio
+        /// EXCEPT the given process tree (by PID) so tracked apps are not recorded twice.
+        pub fn start_process_loopback_exclude(pid: u32) -> Result<Self, String> {
+            Self::start_internal(
+                "",
+                CaptureKind::ProcessLoopback { pid, exclude: true },
                 Arc::new(AtomicBool::new(false)),
             )
         }
@@ -265,6 +312,7 @@ mod imp {
                 },
             ),
             CaptureKind::Microphone => (eCapture, eConsole),
+            CaptureKind::ProcessLoopback { .. } => (eRender, eConsole),
         };
 
         if !device_id.is_empty() && !device_id.eq_ignore_ascii_case("default") {
@@ -365,6 +413,333 @@ mod imp {
         }
     }
 
+    #[implement(IActivateAudioInterfaceCompletionHandler)]
+    struct ActivationHandler {
+        tx: std::sync::Mutex<Option<mpsc::Sender<Result<IAudioClient, String>>>>,
+    }
+
+    impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
+        fn ActivateCompleted(
+            &self,
+            operation: Option<&IActivateAudioInterfaceAsyncOperation>,
+        ) -> windows::core::Result<()> {
+            let result = (|| -> Result<IAudioClient, String> {
+                let op = operation.ok_or_else(|| "Missing activation operation".to_string())?;
+                let mut hr = windows::core::HRESULT(0);
+                let mut iface = None;
+                unsafe {
+                    op.GetActivateResult(&mut hr, &mut iface)
+                        .map_err(|e| format!("GetActivateResult failed: {e}"))?;
+                }
+                hr.ok()
+                    .map_err(|e| format!("Process loopback activation HRESULT failed: {e}"))?;
+                let unknown =
+                    iface.ok_or_else(|| "Activated audio interface was null".to_string())?;
+                unknown
+                    .cast::<IAudioClient>()
+                    .map_err(|e| format!("Failed to cast to IAudioClient: {e}"))
+            })();
+
+            if let Ok(mut guard) = self.tx.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.send(result);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    unsafe fn activate_process_loopback_client(
+        pid: u32,
+        exclude: bool,
+    ) -> Result<IAudioClient, String> {
+        let mode = if exclude {
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+        } else {
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+        };
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: mode,
+                },
+            },
+        };
+
+        #[repr(C)]
+        struct RawPropVariantBlob {
+            vt: u16,
+            reserved1: u16,
+            reserved2: u16,
+            reserved3: u16,
+            blob: BLOB,
+        }
+
+        let raw_pv = RawPropVariantBlob {
+            vt: VT_BLOB.0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            blob: BLOB {
+                cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS) as *mut u8,
+            },
+        };
+        let prop_variant_ptr = (&raw_pv as *const RawPropVariantBlob) as *const PROPVARIANT;
+
+        let (tx, rx) = mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
+            tx: std::sync::Mutex::new(Some(tx)),
+        }
+        .into();
+
+        let _op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(prop_variant_ptr),
+            &handler,
+        )
+        .map_err(|e| format!("ActivateAudioInterfaceAsync failed: {e}"))?;
+
+        let client = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "Process loopback activation timed out".to_string())??;
+
+        Ok(client)
+    }
+
+    fn process_name_for_pid(pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if !ok {
+                return None;
+            }
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            Path::new(&full)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+        }
+    }
+
+    fn is_ignored_background_process(process_name: &str) -> bool {
+        let lower = process_name.to_ascii_lowercase();
+        const IGNORED: &[&str] = &[
+            "ledkeeper",
+            "ledkeeper2",
+            "msi.centralserver",
+            "msicenter",
+            "msi_companion",
+            "lightingservice",
+            "asusframework",
+            "armourycrate",
+            "armourycrate.usersessionhelper",
+            "icue",
+            "corsair.service",
+            "lghub_agent",
+            "lghub_updater",
+            "razercentral",
+            "rzsynapse",
+            "nzxt_cam",
+            "openrgb",
+            "signalrgb",
+            "audiodg",
+            "svchost",
+            "explorer",
+            "searchhost",
+            "searchapp",
+            "shellexperiencehost",
+            "startmenuexperiencehost",
+            "runtimebroker",
+            "textinputhost",
+            "dwm",
+            "conhost",
+            "dllhost",
+            "taskhostw",
+            "msedgewebview2",
+            "webview2",
+            "nvcontainer",
+            "widgets",
+            "widgetservice",
+            "phoneexperiencehost",
+            "lockapp",
+            "applicationframehost",
+            "systemsettings",
+            "cortana",
+            "sihost",
+            "ctfmon",
+            "backgroundtaskhost",
+            "clipmaid",
+            "ffmpeg",
+            "ffprobe",
+        ];
+        IGNORED
+            .iter()
+            .any(|pattern| lower == *pattern || lower.starts_with(pattern))
+    }
+
+    fn prettify_app_name(process_name: &str) -> String {
+        let lower = process_name.to_ascii_lowercase();
+        match lower.as_str() {
+            "spotify" => "Spotify".to_string(),
+            "discord" | "discordptb" | "discordcanary" => "Discord".to_string(),
+            "medal" | "medalencoder" => "Medal.tv".to_string(),
+            "chrome" => "Google Chrome".to_string(),
+            "msedge" => "Microsoft Edge".to_string(),
+            "firefox" => "Firefox".to_string(),
+            "opera" | "opera_gx" => "Opera GX".to_string(),
+            "brave" => "Brave Browser".to_string(),
+            "vivaldi" => "Vivaldi".to_string(),
+            "teamspeak" | "ts3client_win64" => "TeamSpeak".to_string(),
+            "obs64" => "OBS Studio".to_string(),
+            "vlc" => "VLC Media Player".to_string(),
+            "steam" | "steamwebhelper" => "Steam".to_string(),
+            "cs2" => "Counter-Strike 2".to_string(),
+            "valorant-win64-shipping" => "VALORANT".to_string(),
+            "fortniteclient-win64-shipping" => "Fortnite".to_string(),
+            "r5apex" => "Apex Legends".to_string(),
+            "rocketleague" => "Rocket League".to_string(),
+            "robloxplayerbeta" => "Roblox".to_string(),
+            "javaw" => "Minecraft (Java)".to_string(),
+            _ => {
+                let mut chars = process_name.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => process_name.to_string(),
+                }
+            }
+        }
+    }
+
+    fn process_name_from_session_id(ctrl2: &IAudioSessionControl2) -> Option<String> {
+        unsafe {
+            let pwstr = ctrl2.GetSessionIdentifier().ok()?;
+            let text = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            let text = text?;
+            // Session identifier format typically contains "...|<full_path_to_exe>%b{guid}"
+            let exe_idx = text.to_ascii_lowercase().find(".exe")?;
+            let prefix = &text[..exe_idx];
+            let last_sep = prefix.rfind(['\\', '/', '|']).map(|i| i + 1).unwrap_or(0);
+            let stem = &prefix[last_sep..];
+            if stem.is_empty() {
+                None
+            } else {
+                Some(stem.to_string())
+            }
+        }
+    }
+
+    /// Enumerates all currently active Windows audio sessions across all active render endpoints.
+    pub fn list_audio_sessions() -> Vec<AudioAppSession> {
+        let mut by_key: HashMap<String, AudioAppSession> = HashMap::new();
+        let self_pid = std::process::id();
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let should_uninit = hr.is_ok() && hr != RPC_E_CHANGED_MODE;
+            if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
+                if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                    &MMDeviceEnumerator,
+                    None,
+                    CLSCTX_ALL,
+                ) {
+                    if let Ok(collection) =
+                        enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                    {
+                        let dev_count = collection.GetCount().unwrap_or(0);
+                        for d in 0..dev_count {
+                            let Ok(device) = collection.Item(d) else {
+                                continue;
+                            };
+                            let Ok(manager) =
+                                device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+                            else {
+                                continue;
+                            };
+                            let Ok(sessions) = manager.GetSessionEnumerator() else {
+                                continue;
+                            };
+                            let count = sessions.GetCount().unwrap_or(0);
+                            for i in 0..count {
+                                let Ok(ctrl) = sessions.GetSession(i) else {
+                                    continue;
+                                };
+                                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                                    continue;
+                                };
+                                // Note: IsSystemSoundsSession returns S_OK (0) if system sounds,
+                                // and S_FALSE (1) for normal apps — both satisfy `.is_ok()`!
+                                if ctrl2.IsSystemSoundsSession() == S_OK {
+                                    continue;
+                                }
+                                let Ok(state) = ctrl.GetState() else {
+                                    continue;
+                                };
+                                if state == AudioSessionStateExpired {
+                                    continue;
+                                }
+                                let pid = ctrl2.GetProcessId().unwrap_or(0);
+                                if pid == 0 || pid == self_pid {
+                                    continue;
+                                }
+                                let Some(proc_name) = process_name_for_pid(pid)
+                                    .or_else(|| process_name_from_session_id(&ctrl2))
+                                else {
+                                    continue;
+                                };
+                                if is_ignored_background_process(&proc_name) {
+                                    continue;
+                                }
+                                let is_active = state == AudioSessionStateActive;
+                                let key = proc_name.to_ascii_lowercase();
+                                let display_name = prettify_app_name(&proc_name);
+
+                                by_key
+                                    .entry(key)
+                                    .and_modify(|existing| {
+                                        if is_active && !existing.is_active {
+                                            existing.pid = pid;
+                                            existing.is_active = true;
+                                        }
+                                    })
+                                    .or_insert(AudioAppSession {
+                                        pid,
+                                        process_name: proc_name,
+                                        display_name,
+                                        is_active,
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+            if should_uninit {
+                CoUninitialize();
+            }
+        }
+
+        let mut list: Vec<AudioAppSession> = by_key.into_values().collect();
+        list.sort_by(|a, b| {
+            b.is_active
+                .cmp(&a.is_active)
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        });
+        list
+    }
+
     unsafe fn run_capture_inner(
         device_id: &str,
         kind: CaptureKind,
@@ -373,49 +748,82 @@ mod imp {
         muted_flag: &AtomicBool,
         ready_tx: &mpsc::Sender<Result<(&'static str, u32, u16), String>>,
     ) -> Result<(), String> {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|e| format!("Failed to create MMDeviceEnumerator: {e}"))?;
+        let (audio_client, ffmpeg_format, sample_rate, channels, block_align) = match kind {
+            CaptureKind::ProcessLoopback { pid, exclude } => {
+                let client = activate_process_loopback_client(pid, exclude)?;
+                let sample_rate: u32 = 48_000;
+                let channels: u16 = 2;
+                let bits_per_sample: u16 = 32;
+                let block_align: u16 = channels * (bits_per_sample / 8);
+                let fmt = WAVEFORMATEX {
+                    wFormatTag: 0x0003, // WAVE_FORMAT_IEEE_FLOAT
+                    nChannels: channels,
+                    nSamplesPerSec: sample_rate,
+                    nAvgBytesPerSec: sample_rate * u32::from(block_align),
+                    nBlockAlign: block_align,
+                    wBitsPerSample: bits_per_sample,
+                    cbSize: 0,
+                };
+                client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        1_000_000,
+                        0,
+                        &fmt,
+                        None,
+                    )
+                    .map_err(|e| format!("Process loopback Initialize failed: {e}"))?;
+                (client, "f32le", sample_rate, channels, usize::from(block_align))
+            }
+            CaptureKind::Loopback { .. } | CaptureKind::Microphone => {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        .map_err(|e| format!("Failed to create MMDeviceEnumerator: {e}"))?;
 
-        let device = select_endpoint(&enumerator, kind, device_id)?;
-        let audio_client: IAudioClient = device
-            .Activate(CLSCTX_ALL, None)
-            .map_err(|e| format!("Failed to activate IAudioClient: {e}"))?;
+                let device = select_endpoint(&enumerator, kind, device_id)?;
+                let client: IAudioClient = device
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(|e| format!("Failed to activate IAudioClient: {e}"))?;
 
-        let mix_format_ptr = audio_client
-            .GetMixFormat()
-            .map_err(|e| format!("Failed to query WASAPI mix format: {e}"))?;
-        if mix_format_ptr.is_null() {
-            return Err("WASAPI GetMixFormat returned null".to_string());
-        }
+                let mix_format_ptr = client
+                    .GetMixFormat()
+                    .map_err(|e| format!("Failed to query WASAPI mix format: {e}"))?;
+                if mix_format_ptr.is_null() {
+                    return Err("WASAPI GetMixFormat returned null".to_string());
+                }
 
-        let format_probe = probe_mix_ffmpeg_format(mix_format_ptr);
-        let (ffmpeg_format, sample_rate, channels, block_align) = match format_probe {
-            Ok(parsed) => parsed,
-            Err(err) => {
+                let format_probe = probe_mix_ffmpeg_format(mix_format_ptr);
+                let (fmt_name, rate, ch, align) = match format_probe {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        CoTaskMemFree(Some(mix_format_ptr as *const c_void));
+                        return Err(err);
+                    }
+                };
+
+                let stream_flags = match kind {
+                    CaptureKind::Loopback { .. } => AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    CaptureKind::Microphone => 0,
+                    CaptureKind::ProcessLoopback { .. } => AUDCLNT_STREAMFLAGS_LOOPBACK,
+                };
+
+                // 100ms buffer duration in 100-nanosecond units
+                let hns_buffer_duration: i64 = 1_000_000;
+                let init_res = client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    stream_flags,
+                    hns_buffer_duration,
+                    0,
+                    mix_format_ptr,
+                    None,
+                );
+
                 CoTaskMemFree(Some(mix_format_ptr as *const c_void));
-                return Err(err);
+                init_res.map_err(|e| format!("WASAPI Initialize failed: {e}"))?;
+                (client, fmt_name, rate, ch, align)
             }
         };
-
-        let stream_flags = match kind {
-            CaptureKind::Loopback { .. } => AUDCLNT_STREAMFLAGS_LOOPBACK,
-            CaptureKind::Microphone => 0,
-        };
-
-        // 100ms buffer duration in 100-nanosecond units
-        let hns_buffer_duration: i64 = 1_000_000;
-        let init_res = audio_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            stream_flags,
-            hns_buffer_duration,
-            0,
-            mix_format_ptr,
-            None,
-        );
-
-        CoTaskMemFree(Some(mix_format_ptr as *const c_void));
-        init_res.map_err(|e| format!("WASAPI Initialize failed: {e}"))?;
 
         let capture_client: IAudioCaptureClient = audio_client
             .GetService()
@@ -576,6 +984,14 @@ mod imp {
             Err("WASAPI microphone capture is only supported on Windows".to_string())
         }
 
+        pub fn start_process_loopback(_pid: u32) -> Result<Self, String> {
+            Err("WASAPI process loopback is only supported on Windows".to_string())
+        }
+
+        pub fn start_process_loopback_exclude(_pid: u32) -> Result<Self, String> {
+            Err("WASAPI process loopback is only supported on Windows".to_string())
+        }
+
         pub fn resolve_endpoint_id(
             _is_capture: bool,
             _use_communications_role: bool,
@@ -584,9 +1000,13 @@ mod imp {
             None
         }
     }
+
+    pub fn list_audio_sessions() -> Vec<super::AudioAppSession> {
+        Vec::new()
+    }
 }
 
-pub use imp::WasapiLoopbackPipe;
+pub use imp::{list_audio_sessions, WasapiLoopbackPipe};
 
 #[cfg(test)]
 mod tests {

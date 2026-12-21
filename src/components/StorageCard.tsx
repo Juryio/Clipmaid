@@ -30,11 +30,11 @@ export function StorageCard({
       : null;
 
   return (
-    <section className="flex flex-col justify-between rounded-none border border-rule bg-paper-2 p-4">
+    <section className="flex flex-col justify-between rounded-2xl border border-rule bg-paper-2 p-4">
       {/* Header */}
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-none bg-paper-3 text-accent">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-paper-3 text-accent">
             <Folder className="h-4 w-4" aria-hidden="true" />
           </div>
           <div className="min-w-0">
@@ -50,7 +50,7 @@ export function StorageCard({
           </div>
         </div>
 
-        <span className="shrink-0 rounded-none bg-paper-3 px-2 py-0.5 text-xs font-medium text-ink-2 tabular-nums">
+        <span className="shrink-0 rounded-xl bg-paper-3 px-2 py-0.5 text-xs font-medium text-ink-2 tabular-nums">
           {usedPercent}% belegt
         </span>
       </div>
@@ -67,9 +67,9 @@ export function StorageCard({
           </span>
         </div>
 
-        <div className="h-[2px] w-full overflow-hidden bg-rule-2">
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-rule-2">
           <div
-            className="h-full w-full origin-left bg-accent transition-transform duration-300"
+            className="h-full w-full origin-left rounded-full bg-accent transition-transform duration-300"
             style={{ transform: `scaleX(${usedPercent / 100})` }}
           />
         </div>
@@ -101,7 +101,7 @@ export function StorageCard({
               setConfirmCleanup(false);
               onCleanup();
             }}
-            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-none bg-error px-2.5 text-xs font-medium text-accent-ink transition-colors hover:opacity-90"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl bg-error px-2.5 text-xs font-medium text-accent-ink transition-colors hover:opacity-90"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             Wirklich bereinigen?
@@ -110,7 +110,7 @@ export function StorageCard({
           <button
             type="button"
             onClick={() => setConfirmCleanup(false)}
-            className="inline-flex h-8 items-center justify-center rounded-none border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="inline-flex h-8 items-center justify-center rounded-xl border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             Abbrechen
           </button>
@@ -120,7 +120,7 @@ export function StorageCard({
           <button
             type="button"
             onClick={onOpenFolder}
-            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-none border border-rule-2 bg-paper px-3 text-xs font-medium text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 text-xs font-medium text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
           >
             <FolderOpen className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
             Ordner öffnen
@@ -129,7 +129,7 @@ export function StorageCard({
           <button
             type="button"
             onClick={() => setConfirmCleanup(true)}
-            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-none border border-rule-2 bg-paper px-3 text-xs font-medium text-ink-2 transition-colors hover:border-error hover:text-error"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 text-xs font-medium text-ink-2 transition-colors hover:border-error hover:text-error"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
             Bereinigen

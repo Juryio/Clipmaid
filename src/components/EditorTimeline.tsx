@@ -9,21 +9,82 @@ import { Minus, Plus } from "lucide-react";
 import { formatShortTime, formatTimecode } from "../utils/format";
 
 type DragTarget = "playhead" | "start" | "end" | "range" | null;
-export type AudioTrackRole = "game" | "chat" | "mic";
+export type AudioTrackRole = string;
 
-interface TrackRowConfig {
+export interface TimelineAudioTrack {
   role: AudioTrackRole;
   label: string;
   volume: number;
   muted: boolean;
   wave: number[];
+}
+
+interface TrackStyle {
   barClass: string;
   bgClass: string;
   textClass: string;
   accentClass: string;
-  onChangeVolume: (vol: number) => void;
-  onCommitVolume: (vol: number) => void;
-  onToggleMute: () => void;
+}
+
+const APP_TRACK_STYLES: TrackStyle[] = [
+  {
+    barClass: "bg-success",
+    bgClass: "bg-success-soft/25",
+    textClass: "text-success",
+    accentClass: "accent-success",
+  },
+  {
+    barClass: "bg-accent",
+    bgClass: "bg-accent-soft/30",
+    textClass: "text-accent",
+    accentClass: "accent-accent",
+  },
+  {
+    barClass: "bg-warning",
+    bgClass: "bg-warning-soft/25",
+    textClass: "text-warning",
+    accentClass: "accent-warning",
+  },
+  {
+    barClass: "bg-track-chat",
+    bgClass: "bg-track-chat-bg",
+    textClass: "text-track-chat",
+    accentClass: "accent-track-chat",
+  },
+  {
+    barClass: "bg-track-mic",
+    bgClass: "bg-track-mic-bg",
+    textClass: "text-track-mic",
+    accentClass: "accent-track-mic",
+  },
+];
+
+function getTrackStyle(role: string, idx: number): TrackStyle {
+  if (role === "game") {
+    return {
+      barClass: "bg-track-game",
+      bgClass: "bg-track-game-bg",
+      textClass: "text-track-game",
+      accentClass: "accent-track-game",
+    };
+  }
+  if (role === "chat") {
+    return {
+      barClass: "bg-track-chat",
+      bgClass: "bg-track-chat-bg",
+      textClass: "text-track-chat",
+      accentClass: "accent-track-chat",
+    };
+  }
+  if (role === "mic") {
+    return {
+      barClass: "bg-track-mic",
+      bgClass: "bg-track-mic-bg",
+      textClass: "text-track-mic",
+      accentClass: "accent-track-mic",
+    };
+  }
+  return APP_TRACK_STYLES[idx % APP_TRACK_STYLES.length];
 }
 
 interface EditorTimelineProps {
@@ -32,33 +93,17 @@ interface EditorTimelineProps {
   playhead: number;
   trimStart: number;
   trimEnd: number;
-  audioTracks: number;
-  audioTrackRoles: string[];
   filmstripUrl?: string;
   soloTrack: AudioTrackRole | null;
-  gameVolume: number;
-  gameMuted: boolean;
-  chatVolume: number;
-  chatMuted: boolean;
-  micVolume: number;
-  micMuted: boolean;
-  track1Wave: number[];
-  track2Wave: number[];
-  track3Wave: number[];
+  tracks: TimelineAudioTrack[];
   onSeek: (sec: number) => void;
   onChangeTrimStart: (sec: number) => void;
   onChangeTrimEnd: (sec: number) => void;
   onCommitTrim: (startSec: number, endSec: number) => void;
   onToggleSoloTrack: (role: AudioTrackRole) => void;
-  onChangeGameVolume: (vol: number) => void;
-  onCommitGameVolume: (vol: number) => void;
-  onToggleGameMute: () => void;
-  onChangeChatVolume: (vol: number) => void;
-  onCommitChatVolume: (vol: number) => void;
-  onToggleChatMute: () => void;
-  onChangeMicVolume: (vol: number) => void;
-  onCommitMicVolume: (vol: number) => void;
-  onToggleMicMute: () => void;
+  onChangeTrackVolume: (role: AudioTrackRole, vol: number) => void;
+  onCommitTrackVolume: (role: AudioTrackRole, vol: number) => void;
+  onToggleTrackMute: (role: AudioTrackRole) => void;
 }
 
 const MIN_TRIM_SEC = 0.2;
@@ -72,33 +117,17 @@ export function EditorTimeline({
   playhead,
   trimStart,
   trimEnd,
-  audioTracks,
-  audioTrackRoles,
   filmstripUrl,
   soloTrack,
-  gameVolume,
-  gameMuted,
-  chatVolume,
-  chatMuted,
-  micVolume,
-  micMuted,
-  track1Wave,
-  track2Wave,
-  track3Wave,
+  tracks,
   onSeek,
   onChangeTrimStart,
   onChangeTrimEnd,
   onCommitTrim,
   onToggleSoloTrack,
-  onChangeGameVolume,
-  onCommitGameVolume,
-  onToggleGameMute,
-  onChangeChatVolume,
-  onCommitChatVolume,
-  onToggleChatMute,
-  onChangeMicVolume,
-  onCommitMicVolume,
-  onToggleMicMute,
+  onChangeTrackVolume,
+  onCommitTrackVolume,
+  onToggleTrackMute,
 }: EditorTimelineProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -115,101 +144,14 @@ export function EditorTimeline({
   const [activeDrag, setActiveDrag] = useState<DragTarget>(null);
   const [hoverSec, setHoverSec] = useState<number | null>(null);
 
-  const visibleTracks = useMemo<TrackRowConfig[]>(() => {
-    const all: Record<AudioTrackRole, TrackRowConfig> = {
-      game: {
-        role: "game",
-        label: "Audiogerät",
-        volume: gameVolume,
-        muted: gameMuted,
-        wave: track1Wave,
-        barClass: "bg-track-game",
-        bgClass: "bg-track-game-bg",
-        textClass: "text-track-game",
-        accentClass: "accent-track-game",
-        onChangeVolume: onChangeGameVolume,
-        onCommitVolume: onCommitGameVolume,
-        onToggleMute: onToggleGameMute,
-      },
-      chat: {
-        role: "chat",
-        label: "Chatgerät",
-        volume: chatVolume,
-        muted: chatMuted,
-        wave: track2Wave,
-        barClass: "bg-track-chat",
-        bgClass: "bg-track-chat-bg",
-        textClass: "text-track-chat",
-        accentClass: "accent-track-chat",
-        onChangeVolume: onChangeChatVolume,
-        onCommitVolume: onCommitChatVolume,
-        onToggleMute: onToggleChatMute,
-      },
-      mic: {
-        role: "mic",
-        label: "Mikrofon",
-        volume: micVolume,
-        muted: micMuted,
-        wave: track3Wave,
-        barClass: "bg-track-mic",
-        bgClass: "bg-track-mic-bg",
-        textClass: "text-track-mic",
-        accentClass: "accent-track-mic",
-        onChangeVolume: onChangeMicVolume,
-        onCommitVolume: onCommitMicVolume,
-        onToggleMute: onToggleMicMute,
-      },
-    };
-
-    if (audioTrackRoles.length > 0) {
-      const ordered: TrackRowConfig[] = [];
-      for (const role of audioTrackRoles) {
-        if (role === "game" || role === "chat" || role === "mic") {
-          if (!ordered.some((t) => t.role === role)) {
-            ordered.push(all[role]);
-          }
-        }
-      }
-      if (ordered.length > 0) return ordered;
-    }
-
-    if (audioTracks >= 3) {
-      return [all.game, all.chat, all.mic];
-    }
-    if (audioTracks === 2) {
-      return [all.game, all.mic];
-    }
-    if (audioTracks === 1) {
-      return [all.game];
-    }
-
-    const fallback: TrackRowConfig[] = [];
-    if (track1Wave.length > 0) fallback.push(all.game);
-    if (track2Wave.length > 0) fallback.push(all.chat);
-    if (track3Wave.length > 0) fallback.push(all.mic);
-    return fallback;
-  }, [
-    audioTrackRoles,
-    audioTracks,
-    chatMuted,
-    chatVolume,
-    gameMuted,
-    gameVolume,
-    micMuted,
-    micVolume,
-    onChangeChatVolume,
-    onChangeGameVolume,
-    onChangeMicVolume,
-    onCommitChatVolume,
-    onCommitGameVolume,
-    onCommitMicVolume,
-    onToggleChatMute,
-    onToggleGameMute,
-    onToggleMicMute,
-    track1Wave,
-    track2Wave,
-    track3Wave,
-  ]);
+  const styledTracks = useMemo(
+    () =>
+      tracks.map((t, idx) => ({
+        ...t,
+        style: getTrackStyle(t.role, idx),
+      })),
+    [tracks],
+  );
 
   const rulerTicks = useMemo(() => {
     const effectiveSpan = safeDuration / zoom;
@@ -245,13 +187,19 @@ export function EditorTimeline({
 
   const applyDragMove = (target: DragTarget, sec: number) => {
     if (target === "start") {
-      const maxStart = Math.max(0, roundTenth(latestTrimRef.current.end - MIN_TRIM_SEC));
+      const maxStart = Math.max(
+        0,
+        roundTenth(latestTrimRef.current.end - MIN_TRIM_SEC),
+      );
       const next = Math.max(0, Math.min(sec, maxStart));
       latestTrimRef.current.start = next;
       onChangeTrimStart(next);
       onSeek(next);
     } else if (target === "end") {
-      const minEnd = Math.min(safeDuration, roundTenth(latestTrimRef.current.start + MIN_TRIM_SEC));
+      const minEnd = Math.min(
+        safeDuration,
+        roundTenth(latestTrimRef.current.start + MIN_TRIM_SEC),
+      );
       const next = Math.min(safeDuration, Math.max(sec, minEnd));
       latestTrimRef.current.end = next;
       onChangeTrimEnd(next);
@@ -328,7 +276,9 @@ export function EditorTimeline({
   };
 
   const stepZoom = (delta: number) => {
-    setZoom((prev) => Math.max(1, Math.min(8, Math.round((prev + delta) * 10) / 10)));
+    setZoom((prev) =>
+      Math.max(1, Math.min(8, Math.round((prev + delta) * 10) / 10)),
+    );
   };
 
   const startPct = (trimStart / safeDuration) * 100;
@@ -337,11 +287,11 @@ export function EditorTimeline({
   const hoverPct = hoverSec !== null ? (hoverSec / safeDuration) * 100 : null;
 
   return (
-    <div className="flex shrink-0 border-t border-rule bg-paper select-none">
+    <div className="flex max-h-[340px] shrink-0 overflow-y-auto border-t border-rule bg-paper select-none">
       {/* Left Track Headers & Mixers */}
-      <div className="flex w-[236px] shrink-0 flex-col border-r border-rule bg-paper-2">
+      <div className="flex w-[252px] shrink-0 flex-col border-r border-rule bg-paper-2">
         {/* Timecode & Zoom bar */}
-        <div className="flex h-8 items-center justify-between gap-1 border-b border-rule px-2.5 text-xs text-ink-2 tabular-nums">
+        <div className="flex h-8 shrink-0 items-center justify-between gap-1 border-b border-rule px-2.5 text-xs text-ink-2 tabular-nums">
           <span className="truncate">
             {formatTimecode(playhead)} / {formatTimecode(safeDuration)}
           </span>
@@ -352,7 +302,7 @@ export function EditorTimeline({
               onClick={() => stepZoom(-0.5)}
               title="Rauszoomen"
               aria-label="Timeline rauszoomen"
-              className="flex h-5 w-5 items-center justify-center rounded-none border border-rule bg-paper text-muted transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-5 w-5 items-center justify-center rounded-xl border border-rule bg-paper text-muted transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Minus className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -360,7 +310,7 @@ export function EditorTimeline({
               type="button"
               onClick={() => setZoom(1)}
               title="Zoom zurücksetzen (1×)"
-              className="flex h-5 items-center justify-center rounded-none border border-rule bg-paper px-1.5 text-[11px] text-ink-2 tabular-nums transition-colors hover:bg-paper-3 hover:text-ink"
+              className="flex h-5 items-center justify-center rounded-xl border border-rule bg-paper px-1.5 text-[11px] text-ink-2 tabular-nums transition-colors hover:bg-paper-3 hover:text-ink"
             >
               {zoom}×
             </button>
@@ -370,7 +320,7 @@ export function EditorTimeline({
               onClick={() => stepZoom(0.5)}
               title="Reinzoomen"
               aria-label="Timeline reinzoomen"
-              className="flex h-5 w-5 items-center justify-center rounded-none border border-rule bg-paper text-muted transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-5 w-5 items-center justify-center rounded-xl border border-rule bg-paper text-muted transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Plus className="h-3 w-3" aria-hidden="true" />
             </button>
@@ -378,43 +328,46 @@ export function EditorTimeline({
         </div>
 
         {/* Video Clip Header */}
-        <div className="flex h-14 items-center justify-between border-b border-rule px-3 text-xs">
+        <div className="flex h-14 shrink-0 items-center justify-between border-b border-rule px-3 text-xs">
           <span className="font-medium text-ink">Videospur</span>
           <span className="text-muted tabular-nums">
             {formatTimecode(trimEnd - trimStart)}
           </span>
         </div>
 
-        {/* Active Audio Track Mixers */}
-        {visibleTracks.length > 0 ? (
-          visibleTracks.map((track, idx) => {
-            const isLast = idx === visibleTracks.length - 1;
+        {/* Active Audio Track Mixers (Per-App + Standard Tracks) */}
+        {styledTracks.length > 0 ? (
+          styledTracks.map((track, idx) => {
+            const isLast = idx === styledTracks.length - 1;
             const isSolo = soloTrack === track.role;
             const dimmedBySolo = soloTrack !== null && !isSolo;
             const isEffectivelyMuted = track.muted || dimmedBySolo;
 
             return (
               <div
-                key={track.role}
-                className={`relative flex h-11 flex-col justify-center pr-2.5 pl-3.5 ${
+                key={`${track.role}-${idx}`}
+                className={`relative flex h-11 shrink-0 flex-col justify-center pr-2.5 pl-3.5 ${
                   !isLast ? "border-b border-rule" : ""
                 }`}
               >
                 <span
                   aria-hidden="true"
-                  className={`absolute top-0 bottom-0 left-0 w-[3px] ${track.barClass}`}
+                  className={`absolute top-0 bottom-0 left-0 w-[3px] ${track.style.barClass}`}
                 />
                 <div className="flex items-center justify-between gap-1 text-xs leading-tight">
-                  <span className={`truncate font-medium ${track.textClass}`}>
+                  <span
+                    title={track.label}
+                    className={`truncate font-medium ${track.style.textClass}`}
+                  >
                     {track.label}
                   </span>
-                  <div className="flex items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-1">
                     <span className="mr-1 text-[11px] text-muted tabular-nums">
                       {track.muted ? "Stumm" : `${track.volume}%`}
                     </span>
                     <button
                       type="button"
-                      onClick={track.onToggleMute}
+                      onClick={() => onToggleTrackMute(track.role)}
                       title={
                         track.muted
                           ? `${track.label} aktivieren`
@@ -422,7 +375,7 @@ export function EditorTimeline({
                       }
                       aria-label={`${track.label} Mute`}
                       aria-pressed={track.muted}
-                      className={`flex h-5 w-5 items-center justify-center rounded-none border text-[11px] font-medium transition-colors ${
+                      className={`flex h-5 w-5 items-center justify-center rounded-xl border text-[11px] font-medium transition-colors ${
                         track.muted
                           ? "border-error bg-error-soft text-error"
                           : "border-rule bg-paper text-muted hover:bg-paper-3 hover:text-ink"
@@ -440,7 +393,7 @@ export function EditorTimeline({
                       }
                       aria-label={`${track.label} Solo`}
                       aria-pressed={isSolo}
-                      className={`flex h-5 w-5 items-center justify-center rounded-none border text-[11px] font-medium transition-colors ${
+                      className={`flex h-5 w-5 items-center justify-center rounded-xl border text-[11px] font-medium transition-colors ${
                         isSolo
                           ? "border-accent bg-accent-soft text-accent"
                           : "border-rule bg-paper text-muted hover:bg-paper-3 hover:text-ink"
@@ -459,10 +412,16 @@ export function EditorTimeline({
                     aria-label={`Lautstärke ${track.label}`}
                     disabled={track.muted}
                     value={track.muted ? 0 : track.volume}
-                    onChange={(e) => track.onChangeVolume(Number(e.target.value))}
-                    onPointerUp={() => track.onCommitVolume(track.volume)}
-                    onKeyUp={() => track.onCommitVolume(track.volume)}
-                    className={`h-1 flex-1 ${track.accentClass} ${
+                    onChange={(e) =>
+                      onChangeTrackVolume(track.role, Number(e.target.value))
+                    }
+                    onPointerUp={() =>
+                      onCommitTrackVolume(track.role, track.volume)
+                    }
+                    onKeyUp={() =>
+                      onCommitTrackVolume(track.role, track.volume)
+                    }
+                    className={`h-1 flex-1 ${track.style.accentClass} ${
                       isEffectivelyMuted ? "opacity-45" : ""
                     } disabled:cursor-not-allowed disabled:opacity-50`}
                   />
@@ -471,7 +430,7 @@ export function EditorTimeline({
             );
           })
         ) : (
-          <div className="flex h-9 items-center px-3 text-xs text-muted">
+          <div className="flex h-9 shrink-0 items-center px-3 text-xs text-muted">
             Kein Audio
           </div>
         )}
@@ -515,7 +474,7 @@ export function EditorTimeline({
             {hoverSec !== null && hoverPct !== null && (
               <div
                 style={{ left: `${hoverPct}%` }}
-                className="pointer-events-none absolute top-1 z-20 -translate-x-1/2 border border-rule-2 bg-paper-3 px-1.5 py-0.5 text-[11px] text-ink tabular-nums"
+                className="pointer-events-none absolute top-1 z-20 -translate-x-1/2 rounded-lg border border-rule-2 bg-paper-3 px-1.5 py-0.5 text-[11px] text-ink tabular-nums"
               >
                 {formatTimecode(hoverSec)}
               </div>
@@ -566,16 +525,16 @@ export function EditorTimeline({
           </div>
 
           {/* Active Audio Waveform Lanes */}
-          {visibleTracks.length > 0 ? (
-            visibleTracks.map((track, idx) => {
-              const isLast = idx === visibleTracks.length - 1;
+          {styledTracks.length > 0 ? (
+            styledTracks.map((track, idx) => {
+              const isLast = idx === styledTracks.length - 1;
               const isEffectivelyMuted =
                 track.muted || (soloTrack !== null && soloTrack !== track.role);
               return (
                 <div
-                  key={track.role}
+                  key={`${track.role}-${idx}`}
                   className={`relative flex h-11 items-center gap-[2px] px-1 transition-opacity ${
-                    track.bgClass
+                    track.style.bgClass
                   } ${!isLast ? "border-b border-rule" : ""} ${
                     isEffectivelyMuted ? "opacity-35" : ""
                   }`}
@@ -584,13 +543,13 @@ export function EditorTimeline({
                     track.wave.map((peak, barIdx) => (
                       <span
                         key={barIdx}
-                        className={`flex-1 rounded-none ${track.barClass} opacity-85`}
+                        className={`flex-1 rounded-xl ${track.style.barClass} opacity-85`}
                         style={{ height: `${Math.max(10, peak * 0.78)}%` }}
                       />
                     ))
                   ) : (
                     <div
-                      className={`h-[2px] w-full rounded-none ${track.barClass} opacity-35`}
+                      className={`h-[2px] w-full rounded-xl ${track.style.barClass} opacity-35`}
                     />
                   )}
                 </div>
@@ -632,10 +591,10 @@ export function EditorTimeline({
           >
             <div
               aria-hidden="true"
-              className="mx-auto mt-2.5 h-7 w-0.5 rounded-none bg-accent-ink"
+              className="mx-auto mt-2.5 h-7 w-0.5 rounded-xl bg-accent-ink"
             />
             {activeDrag === "start" && (
-              <span className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 border border-accent bg-paper-3 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-ink tabular-nums">
+              <span className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 rounded-lg border border-accent bg-paper-3 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-ink tabular-nums">
                 {formatTimecode(trimStart)}
               </span>
             )}
@@ -652,10 +611,10 @@ export function EditorTimeline({
           >
             <div
               aria-hidden="true"
-              className="mx-auto mt-2.5 h-7 w-0.5 rounded-none bg-accent-ink"
+              className="mx-auto mt-2.5 h-7 w-0.5 rounded-xl bg-accent-ink"
             />
             {activeDrag === "end" && (
-              <span className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 border border-accent bg-paper-3 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-ink tabular-nums">
+              <span className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 rounded-lg border border-accent bg-paper-3 px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-ink tabular-nums">
                 {formatTimecode(trimEnd)}
               </span>
             )}

@@ -4,12 +4,27 @@ pub mod capture;
 pub mod commands;
 pub mod ffmpeg;
 pub mod hotkeys;
+pub mod notify;
 pub mod settings;
+pub mod sound;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(commands::AppState::default())
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                )
+            {
+                if let Some(overlay) = window.app_handle().get_webview_window("overlay") {
+                    let _ = overlay.destroy();
+                }
+                window.app_handle().exit(0);
+            }
+        })
         .setup(|app| {
             let state = app.state::<commands::AppState>();
             let current_settings = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
@@ -19,8 +34,10 @@ pub fn run() {
                 hk.start(app.handle().clone(), &current_settings);
             }
 
-            // Respect `auto_clip_enabled`: automatically arm the replay buffer on startup.
-            if current_settings.auto_clip_enabled && ffmpeg::is_available() {
+            // Automatically start the continuous replay buffer on launch so clipping is always ready.
+            if (current_settings.autostart_with_windows || current_settings.auto_clip_enabled)
+                && ffmpeg::is_available()
+            {
                 let capture_arc = std::sync::Arc::clone(&state.capture);
                 let settings_clone = current_settings.clone();
                 std::thread::spawn(move || {
@@ -30,15 +47,47 @@ pub fn run() {
                 });
             }
 
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_icon(tauri::include_image!("./icons/icon.png"));
+                let _ = win.center();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+
+            if let Ok(overlay) = tauri::WebviewWindowBuilder::new(
+                app,
+                "overlay",
+                tauri::WebviewUrl::App("index.html?overlay=1".into()),
+            )
+            .title("Clipmaid Overlay")
+            .inner_size(390.0, 96.0)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .visible(false)
+            .focusable(false)
+            .shadow(false)
+            .build()
+            {
+                let _ = overlay.set_ignore_cursor_events(true);
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::get_settings,
             commands::save_settings,
+            commands::set_hotkeys_paused,
             commands::get_storage_stats,
             commands::list_monitors,
             commands::list_audio_devices,
+            commands::list_audio_sessions,
+            commands::list_drives,
+            commands::pick_clips_folder,
+            commands::pick_custom_sound_file,
             commands::list_clips,
             commands::delete_clip,
             commands::update_clip_metadata,
@@ -55,6 +104,11 @@ pub fn run() {
             commands::toggle_mic_mute,
             commands::save_replay_clip,
             commands::get_capture_status,
+            commands::start_manual_recording,
+            commands::stop_manual_recording,
+            commands::get_manual_recording_status,
+            commands::take_screenshot,
+            commands::test_notification_overlay,
             commands::open_clips_folder,
             commands::reveal_file,
         ])
@@ -69,6 +123,9 @@ pub fn run() {
             }
             if let Ok(mut manager) = state.capture.lock() {
                 manager.stop();
+            };
+            if let Ok(mut recorder) = state.manual_recorder.lock() {
+                let _ = recorder.stop();
             };
         }
     });
