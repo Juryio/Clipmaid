@@ -1777,7 +1777,7 @@ fn allocate_export_output_path(
     preset: &str,
     _aspect_ratio: &str,
 ) -> Result<PathBuf, String> {
-    let exports_dir = output_dir.join("exports");
+    let exports_dir = output_dir.join("Exports");
     fs::create_dir_all(&exports_dir)
         .map_err(|e| format!("Failed to create exports directory: {e}"))?;
 

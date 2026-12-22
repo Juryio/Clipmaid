@@ -29,6 +29,9 @@ pub fn run() {
             let state = app.state::<commands::AppState>();
             let current_settings = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
             commands::allow_clips_folder_scope(app.handle(), &current_settings.clips_folder);
+            settings::ensure_clips_folder_structure(std::path::Path::new(
+                &current_settings.clips_folder,
+            ));
 
             if let Ok(base_cache) = app.path().app_cache_dir() {
                 let editor_cache_dir = base_cache.join("clipmaid_editor");
@@ -102,6 +105,8 @@ pub fn run() {
             commands::pick_custom_sound_file,
             commands::list_clips,
             commands::delete_clip,
+            commands::list_screenshots,
+            commands::delete_screenshot,
             commands::update_clip_metadata,
             commands::cleanup_old_clips,
             commands::get_clip_waveform,
