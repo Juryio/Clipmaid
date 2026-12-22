@@ -1059,6 +1059,7 @@ export default function App() {
   };
 
   const handleSaveSettings = async (next: ClipmaidSettings) => {
+    const prevFolder = settings.clips_folder;
     try {
       const saved = await persistSettings(next);
       setSettings(saved);
@@ -1069,7 +1070,19 @@ export default function App() {
         setIsRecording(status.is_recording);
       }
       await refreshLibrary();
-      pushToast("Einstellungen gespeichert.", "success");
+      if (
+        prevFolder &&
+        saved.clips_folder &&
+        prevFolder.replace(/\\/g, "/").toLowerCase() !==
+          saved.clips_folder.replace(/\\/g, "/").toLowerCase()
+      ) {
+        pushToast(
+          `Speicherort geändert & Dateien nach "${saved.clips_folder}" verschoben.`,
+          "success",
+        );
+      } else {
+        pushToast("Einstellungen gespeichert.", "success");
+      }
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
     }

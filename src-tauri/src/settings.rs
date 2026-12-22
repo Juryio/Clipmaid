@@ -589,6 +589,23 @@ pub fn ensure_clips_folder_structure(clips_dir: &Path) {
     }
 }
 
+/// Ensures any selected storage path always ends in a dedicated `Clipmaid` folder.
+/// E.g., `"E:\\"` -> `"E:/Clipmaid"`, `"D:/Games"` -> `"D:/Games/Clipmaid"`,
+/// `"E:/Clipmaid"` -> `"E:/Clipmaid"`.
+pub fn normalize_clipmaid_folder(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let cleaned = trimmed.trim_end_matches('/');
+    if cleaned.is_empty() {
+        return default_clips_folder();
+    }
+    let last_segment = cleaned.rsplit('/').next().unwrap_or("");
+    if last_segment.eq_ignore_ascii_case("Clipmaid") {
+        cleaned.to_string()
+    } else {
+        format!("{cleaned}/Clipmaid")
+    }
+}
+
 /// Normalizes a clip file path into a consistent map key across slashes and platforms.
 pub fn normalize_metadata_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
@@ -1009,5 +1026,18 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_clipmaid_folder_to_always_end_in_clipmaid() {
+        assert_eq!(normalize_clipmaid_folder(r"E:\"), "E:/Clipmaid");
+        assert_eq!(normalize_clipmaid_folder("E:/"), "E:/Clipmaid");
+        assert_eq!(normalize_clipmaid_folder("E:"), "E:/Clipmaid");
+        assert_eq!(normalize_clipmaid_folder("D:/Games"), "D:/Games/Clipmaid");
+        assert_eq!(normalize_clipmaid_folder("E:/Clipmaid"), "E:/Clipmaid");
+        assert_eq!(
+            normalize_clipmaid_folder("C:/Users/jamie/Videos/Clipmaid/"),
+            "C:/Users/jamie/Videos/Clipmaid"
+        );
     }
 }
