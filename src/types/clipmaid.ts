@@ -299,9 +299,30 @@ export interface ManualRecordingStatus {
 export interface ScreenshotResult {
   file_path: string;
   file_name: string;
+  game?: string;
   width: number;
   height: number;
   copied_to_clipboard: boolean;
+}
+
+export interface ScreenshotRecord {
+  id: string;
+  file_name: string;
+  file_path: string;
+  game: string;
+  size_bytes: number;
+  modified_epoch_secs: number;
+}
+
+export interface ScreenshotItem {
+  id: string;
+  fileName: string;
+  filePath: string;
+  game: string;
+  sizeBytes: number;
+  sizeKb: number;
+  createdAtMs: number;
+  imageUrl: string | undefined;
 }
 
 export interface ClipBadge {

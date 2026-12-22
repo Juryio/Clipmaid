@@ -22,6 +22,7 @@ import {
   captureFrameSnapshot,
   cleanupOldClips,
   deleteClipFile,
+  deleteScreenshotFile,
   exportTimelineProject,
   fetchAppInfo,
   fetchAudioDevices,
@@ -31,6 +32,7 @@ import {
   fetchDrives,
   fetchManualRecordingStatus,
   fetchMonitors,
+  fetchScreenshots,
   fetchSettings,
   fetchStorageStats,
   onGlobalHotkey,
@@ -66,6 +68,8 @@ import type {
   ExportResult,
   MonitorInfo,
   NavTab,
+  ScreenshotItem,
+  ScreenshotRecord,
   StorageStats,
   TimelineExportPayload,
   ToastMessage,
@@ -134,6 +138,19 @@ function clipRecordToItem(record: ClipRecord): ClipItem {
   };
 }
 
+function screenshotRecordToItem(record: ScreenshotRecord): ScreenshotItem {
+  return {
+    id: record.id,
+    fileName: record.file_name,
+    filePath: record.file_path,
+    game: record.game,
+    sizeBytes: record.size_bytes,
+    sizeKb: Math.max(1, Math.round(record.size_bytes / 1024)),
+    createdAtMs: record.modified_epoch_secs * 1000,
+    imageUrl: toAssetUrl(record.file_path),
+  };
+}
+
 function formatErrorMessage(err: unknown): string {
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
@@ -155,6 +172,7 @@ export default function App() {
   const [audioSessions, setAudioSessions] = useState<AudioAppSession[]>([]);
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [clips, setClips] = useState<ClipItem[]>([]);
+  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
   const [isLoadingClips, setIsLoadingClips] = useState(true);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [previewClipId, setPreviewClipId] = useState<string | null>(null);
@@ -235,11 +253,13 @@ export default function App() {
 
   const refreshLibrary = useCallback(async () => {
     try {
-      const [records, stats] = await Promise.all([
+      const [records, shotRecords, stats] = await Promise.all([
         fetchClips(),
+        fetchScreenshots(),
         fetchStorageStats(),
       ]);
       const items = records.map(clipRecordToItem);
+      setScreenshots(shotRecords.map(screenshotRecordToItem));
       setClips((prev) => {
         const localUrls = prev.filter((c) => !c.filePath && c.videoUrl);
         const merged = [...items, ...localUrls];
@@ -462,6 +482,9 @@ export default function App() {
     setIsTakingScreenshot(true);
     try {
       const res = await take4kScreenshot();
+      void fetchScreenshots().then((rows) =>
+        setScreenshots(rows.map(screenshotRecordToItem)),
+      );
       pushToast(
         res.copied_to_clipboard
           ? `4K Screenshot in Zwischenablage kopiert (${res.file_name})`
@@ -475,6 +498,19 @@ export default function App() {
       setIsTakingScreenshot(false);
     }
   }, [pushToast]);
+
+  const handleDeleteScreenshot = useCallback(
+    async (shot: ScreenshotItem) => {
+      try {
+        await deleteScreenshotFile(shot.filePath);
+        setScreenshots((prev) => prev.filter((s) => s.id !== shot.id));
+        pushToast(`Screenshot gelöscht: ${shot.fileName}`, "info");
+      } catch (err) {
+        pushToast(formatErrorMessage(err), "warning");
+      }
+    },
+    [pushToast],
+  );
 
   const handleToggleMicMute = useCallback(async () => {
     try {
@@ -1205,6 +1241,7 @@ export default function App() {
           {activeTab === "library" && (
             <LibraryView
               clips={clips}
+              screenshots={screenshots}
               isLoading={isLoadingClips}
               selectedClipId={selectedClip?.id ?? null}
               onSelectClip={(c) => {
@@ -1217,6 +1254,10 @@ export default function App() {
               onDelete={(id) => void handleDeleteClip(id)}
               onRevealFile={(c) =>
                 c.filePath ? void handleRevealFilePath(c.filePath) : undefined
+              }
+              onDeleteScreenshot={(s) => void handleDeleteScreenshot(s)}
+              onRevealScreenshot={(s) =>
+                s.filePath ? void handleRevealFilePath(s.filePath) : undefined
               }
               onTriggerImport={() => fileInputRef.current?.click()}
             />

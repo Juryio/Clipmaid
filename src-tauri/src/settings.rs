@@ -273,6 +273,55 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// Marks a directory as hidden on Windows using `FILE_ATTRIBUTE_HIDDEN`.
+pub fn hide_dir_on_windows(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
+            FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+        };
+        use windows_core::PCWSTR;
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let attrs = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN.0) == 0 {
+                let _ = SetFileAttributesW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_HIDDEN.0),
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+    }
+}
+
+/// Creates the standard user-facing subfolders and hides internal cache dirs on Windows.
+pub fn ensure_clips_folder_structure(clips_dir: &Path) {
+    if clips_dir.as_os_str().is_empty() {
+        return;
+    }
+    for sub in ["Clips", "Aufnahmen", "Exports", "Screenshots"] {
+        let _ = fs::create_dir_all(clips_dir.join(sub));
+    }
+    for hidden in [".clipmaid_buffer", ".clipmaid_thumbs"] {
+        let p = clips_dir.join(hidden);
+        if p.exists() {
+            hide_dir_on_windows(&p);
+        }
+    }
+}
+
 /// Normalizes a clip file path into a consistent map key across slashes and platforms.
 pub fn normalize_metadata_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
@@ -646,6 +695,48 @@ mod tests {
         // Traversal characters are stripped cleanly, empty ID errors
         assert!(save_editor_project_json_in(&dir, "../../..", json).is_err());
         assert!(save_editor_project_json_in(&dir, "proj_1", "not-json").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_clips_folder_structure_creates_subfolders_and_hides_internal_dirs() {
+        let dir = unique_test_dir("folder_structure");
+        let buf = dir.join(".clipmaid_buffer");
+        let thumbs = dir.join(".clipmaid_thumbs");
+        fs::create_dir_all(&buf).expect("create buffer dir");
+        fs::create_dir_all(&thumbs).expect("create thumbs dir");
+
+        ensure_clips_folder_structure(&dir);
+
+        for sub in ["Clips", "Aufnahmen", "Exports", "Screenshots"] {
+            assert!(dir.join(sub).is_dir(), "expected {sub} directory to exist");
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Storage::FileSystem::{
+                GetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, INVALID_FILE_ATTRIBUTES,
+            };
+            use windows_core::PCWSTR;
+
+            for p in [&buf, &thumbs] {
+                let wide: Vec<u16> = p
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+                assert_ne!(attrs, INVALID_FILE_ATTRIBUTES);
+                assert_ne!(
+                    attrs & FILE_ATTRIBUTE_HIDDEN.0,
+                    0,
+                    "expected {} to have FILE_ATTRIBUTE_HIDDEN",
+                    p.display()
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

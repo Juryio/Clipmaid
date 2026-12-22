@@ -17,6 +17,7 @@ import type {
   ImportedMediaInfo,
   ManualRecordingStatus,
   MonitorInfo,
+  ScreenshotRecord,
   ScreenshotResult,
   StorageStats,
   TimelineExportPayload,
@@ -425,6 +426,20 @@ export async function take4kScreenshot(): Promise<ScreenshotResult> {
     );
   }
   return await invoke<ScreenshotResult>("take_screenshot");
+}
+
+export async function fetchScreenshots(): Promise<ScreenshotRecord[]> {
+  if (!isTauri()) return [];
+  try {
+    return await invoke<ScreenshotRecord[]>("list_screenshots");
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteScreenshotFile(filePath: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>("delete_screenshot", { filePath });
 }
 
 export async function testNotificationOverlay(): Promise<void> {

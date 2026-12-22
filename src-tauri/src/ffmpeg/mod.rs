@@ -691,6 +691,7 @@ pub fn generate_thumbnail(
 
     fs::create_dir_all(thumb_dir)
         .map_err(|e| format!("Failed to create thumbnail directory: {e}"))?;
+    crate::settings::hide_dir_on_windows(thumb_dir);
 
     let thumb_path = cached_thumbnail_path(video_path, thumb_dir);
     if let Ok(meta) = fs::metadata(&thumb_path) {
@@ -761,6 +762,7 @@ pub fn generate_filmstrip(
 
     fs::create_dir_all(thumb_dir)
         .map_err(|e| format!("Failed to create thumbnail directory: {e}"))?;
+    crate::settings::hide_dir_on_windows(thumb_dir);
 
     let count = frames.clamp(4, 16);
     let strip_path = cached_asset_path(video_path, thumb_dir, &format!("_strip_{count}.jpg"));
@@ -885,9 +887,29 @@ pub fn capture_frame_snapshot(
         return Err("FFmpeg is not available".to_string());
     }
 
-    let snapshots_dir = output_dir.join("snapshots");
+    let snapshots_dir = {
+        let mut target = output_dir.join("Screenshots");
+        if let Some(parent) = video_path.parent() {
+            if let Some(grandparent) = parent.parent() {
+                let is_game_dir = grandparent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n.eq_ignore_ascii_case("Clips") || n.eq_ignore_ascii_case("Aufnahmen")
+                    });
+                if is_game_dir {
+                    if let Some(game) = parent.file_name().and_then(|n| n.to_str()) {
+                        if !game.is_empty() && !game.starts_with('.') {
+                            target = target.join(game);
+                        }
+                    }
+                }
+            }
+        }
+        target
+    };
     fs::create_dir_all(&snapshots_dir)
-        .map_err(|e| format!("Failed to create snapshots directory: {e}"))?;
+        .map_err(|e| format!("Failed to create screenshots directory: {e}"))?;
 
     let stem = video_path
         .file_stem()
@@ -1820,6 +1842,49 @@ pub(crate) fn next_numbered_clip_path(dir: &Path, quality_label: Option<&str>) -
     output_path
 }
 
+/// Computes the next sequential `<prefix>_001.<ext>` path inside `dir` without overwriting.
+pub(crate) fn next_named_media_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    let clean_prefix = if prefix.trim().is_empty() {
+        "Desktop"
+    } else {
+        prefix.trim()
+    };
+    let clean_ext = ext.trim_start_matches('.');
+    let needle = format!("{clean_prefix}_").to_ascii_lowercase();
+    let mut max_num = 0u32;
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(clean_ext))
+            {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let lower = stem.to_ascii_lowercase();
+                if lower.starts_with(&needle) {
+                    let rest = &stem[needle.len()..];
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(n) = digits.parse::<u32>() {
+                        max_num = max_num.max(n);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut num = max_num + 1;
+    let mut output_path = dir.join(format!("{clean_prefix}_{num:03}.{clean_ext}"));
+    while output_path.exists() {
+        num += 1;
+        output_path = dir.join(format!("{clean_prefix}_{num:03}.{clean_ext}"));
+    }
+    output_path
+}
+
 /// Computes the next sequential export path in `exports_dir` with quality label:
 /// `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<Quality>).mp4`.
 pub(crate) fn next_export_clip_path(exports_dir: &Path, preset: &str) -> PathBuf {
@@ -1861,7 +1926,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         return Err("FFmpeg is not installed or not available on PATH".to_string());
     }
 
-    let exports_dir = params.output_dir.join("exports");
+    let exports_dir = params.output_dir.join("Exports");
     fs::create_dir_all(&exports_dir)
         .map_err(|e| format!("Failed to create exports directory: {e}"))?;
 

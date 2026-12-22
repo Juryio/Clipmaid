@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -95,9 +95,224 @@ pub struct ManualRecordingStatus {
 pub struct ScreenshotResult {
     pub file_path: String,
     pub file_name: String,
+    pub game: String,
     pub width: u32,
     pub height: u32,
     pub copied_to_clipboard: bool,
+}
+
+const GAME_MEMORY_GRACE_SECS: u64 = 30;
+static LAST_DETECTED_GAME: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+
+fn remember_detected_game(name: &str) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Desktop") {
+        return;
+    }
+    let store = LAST_DETECTED_GAME.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = store.lock() {
+        *guard = Some((trimmed.to_string(), Instant::now()));
+    }
+}
+
+fn recall_recent_game() -> Option<String> {
+    let store = LAST_DETECTED_GAME.get_or_init(|| Mutex::new(None));
+    let guard = store.lock().ok()?;
+    let (name, at) = guard.as_ref()?;
+    if at.elapsed() <= Duration::from_secs(GAME_MEMORY_GRACE_SECS) {
+        Some(name.clone())
+    } else {
+        None
+    }
+}
+
+fn is_ignored_non_game_process(process_name: &str) -> bool {
+    let lower = process_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "" | "explorer"
+            | "clipmaid"
+            | "chrome"
+            | "msedge"
+            | "firefox"
+            | "opera"
+            | "brave"
+            | "vivaldi"
+            | "discord"
+            | "spotify"
+            | "code"
+            | "devenv"
+            | "windowsterminal"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "notepad"
+            | "notepad++"
+            | "taskmgr"
+            | "obs64"
+            | "steam"
+            | "steamwebhelper"
+            | "epicgameslauncher"
+            | "battlenet"
+            | "eadesktop"
+            | "ubisoftconnect"
+            | "searchhost"
+            | "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "applicationframehost"
+            | "systemsettings"
+            | "lockapp"
+            | "dwm"
+    )
+}
+
+fn is_version_token(token: &str) -> bool {
+    let trimmed = token.strip_prefix('v').or_else(|| token.strip_prefix('V')).unwrap_or(token);
+    if trimmed.is_empty() || !trimmed.contains('.') {
+        return false;
+    }
+    trimmed.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+fn split_camel_or_digits(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 8);
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            let boundary_upper = c.is_uppercase()
+                && (prev.is_lowercase()
+                    || (prev.is_uppercase() && next.is_some_and(|n| n.is_lowercase())));
+            let boundary_digit = c.is_ascii_digit() && prev.is_alphabetic();
+            let boundary_after_digit = c.is_alphabetic() && prev.is_ascii_digit();
+            if boundary_upper || boundary_digit || boundary_after_digit {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Cleans a raw window title or executable stem into a safe, human-readable game folder/file name.
+pub fn normalize_game_name(raw_title: &str, process_name: &str) -> String {
+    let mut candidate = raw_title.trim().to_string();
+    if candidate.is_empty() {
+        candidate = process_name.trim().to_string();
+    }
+
+    // Remove trademark/noise symbols
+    candidate = candidate
+        .chars()
+        .filter(|c| !matches!(c, '™' | '®' | '©'))
+        .collect();
+
+    // Strip common trailing edition/mode/API suffixes
+    for suffix in [
+        " - Multiplayer",
+        " - Singleplayer",
+        " (64-bit)",
+        " (32-bit)",
+        " (DX12)",
+        " (DX11)",
+        " (Vulkan)",
+        " - DX12",
+        " - DX11",
+        " - Vulkan",
+    ] {
+        if candidate.len() > suffix.len()
+            && candidate[candidate.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            candidate.truncate(candidate.len() - suffix.len());
+        }
+    }
+
+    // Strip trailing version tokens like " 1.21.4" or " v1.2.3"
+    let mut words: Vec<&str> = candidate.split_whitespace().collect();
+    while words.len() > 1 && is_version_token(words[words.len() - 1]) {
+        words.pop();
+    }
+    candidate = words.join(" ");
+
+    // Handle dotted acronyms such as "R.E.P.O." -> "REPO"
+    let dot_parts: Vec<&str> = candidate.split('.').filter(|s| !s.is_empty()).collect();
+    if dot_parts.len() >= 3 && dot_parts.iter().all(|p| p.len() == 1 && p.chars().all(|c| c.is_ascii_alphanumeric())) {
+        candidate = dot_parts.concat().to_ascii_uppercase();
+    }
+
+    // Handle compact executable-style names like "FarmingSimulator2025Game" or "FarmingSimulator25"
+    if !candidate.contains(' ') {
+        let trimmed = candidate
+            .strip_suffix("Game")
+            .or_else(|| candidate.strip_suffix("game"))
+            .unwrap_or(&candidate);
+        let spaced = split_camel_or_digits(trimmed);
+        if spaced.contains(' ') {
+            candidate = spaced.replace("2025", "25");
+        }
+    }
+
+    // Strip Windows-illegal filename characters
+    let sanitized: String = candidate
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
+            c if c.is_control() => ' ',
+            _ => c,
+        })
+        .collect();
+
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut final_name = collapsed.trim_matches(|c: char| c == ' ' || c == '.').to_string();
+    if final_name.chars().count() > 48 {
+        final_name = final_name
+            .chars()
+            .take(48)
+            .collect::<String>()
+            .trim_end_matches(|c: char| c == ' ' || c == '.')
+            .to_string();
+    }
+
+    if final_name.is_empty()
+        || final_name.eq_ignore_ascii_case("Desktop")
+        || final_name.eq_ignore_ascii_case("Desktop Screen")
+        || final_name.eq_ignore_ascii_case("Vollbildanwendung")
+    {
+        "Desktop".to_string()
+    } else {
+        final_name
+    }
+}
+
+/// Resolves the active game name using live foreground detection (fullscreen & windowed),
+/// a 30-second Alt+Tab grace memory, and an optional fallback from the replay buffer state.
+/// Returns `(game_name, is_game)`.
+pub fn resolve_current_game(fallback_active_game: Option<&str>) -> (String, bool) {
+    #[cfg(target_os = "windows")]
+    if let Some(app) = detect_foreground_app(true) {
+        if !app.title.eq_ignore_ascii_case("Desktop") {
+            remember_detected_game(&app.title);
+            return (app.title, true);
+        }
+    }
+
+    if let Some(recent) = recall_recent_game() {
+        return (recent, true);
+    }
+
+    if let Some(fallback) = fallback_active_game {
+        let normalized = normalize_game_name(fallback, "");
+        if !normalized.eq_ignore_ascii_case("Desktop") {
+            remember_detected_game(&normalized);
+            return (normalized, true);
+        }
+    }
+
+    ("Desktop".to_string(), false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,7 +513,12 @@ impl ReplayBufferManager {
         self.build_status_snapshot()
     }
 
-    pub fn save_clip(&mut self, clips_folder: &Path, duration_sec: u32) -> Result<PathBuf, String> {
+    pub fn save_clip(
+        &mut self,
+        clips_folder: &Path,
+        duration_sec: u32,
+        game_name: &str,
+    ) -> Result<PathBuf, String> {
         if !self.is_child_alive() {
             if self.is_armed && !self.desktop_capture_enabled {
                 return Err(
@@ -330,7 +550,9 @@ impl ReplayBufferManager {
             );
         }
 
-        fs::create_dir_all(clips_folder)
+        let safe_game = normalize_game_name(game_name, "");
+        let clips_out_dir = clips_folder.join("Clips").join(&safe_game);
+        fs::create_dir_all(&clips_out_dir)
             .map_err(|e| format!("Clipping-Ordner konnte nicht erstellt werden: {e}"))?;
 
         let epoch = now_epoch_secs();
@@ -347,7 +569,7 @@ impl ReplayBufferManager {
         fs::write(&manifest_path, manifest_content.as_bytes())
             .map_err(|e| format!("Concat-Manifest konnte nicht geschrieben werden: {e}"))?;
 
-        let out_path = ffmpeg::next_numbered_clip_path(clips_folder, None);
+        let out_path = ffmpeg::next_named_media_path(&clips_out_dir, &safe_game, "mp4");
 
         let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
         ffmpeg::configure_no_window(&mut cmd);
@@ -403,19 +625,27 @@ impl ReplayBufferManager {
             let alive = self.is_child_alive();
             let region_changed = self.active_region.as_ref() != Some(&region);
 
+            let detected_game = detect_foreground_app(true).map(|a| a.title);
+            if let Some(ref g) = detected_game {
+                if !g.eq_ignore_ascii_case("Desktop") {
+                    remember_detected_game(g);
+                }
+            }
+            let active_label = detected_game.unwrap_or_else(|| "Desktop".to_string());
             if !alive || region_changed {
                 if alive {
                     self.cleanup_process_and_buffer();
                 }
-                self.spawn_for_region(&settings, region, Some("Desktop".to_string()))?;
+                self.spawn_for_region(&settings, region, Some(active_label))?;
             } else {
-                self.active_game = Some("Desktop".to_string());
+                self.active_game = Some(active_label);
             }
             return Ok(());
         }
 
         // Fullscreen-only mode
         if let Some(app) = detect_foreground_fullscreen() {
+            remember_detected_game(&app.title);
             self.fullscreen_lost_since = None;
             let monitors = list_monitors(None);
             let output_idx = monitors
@@ -479,6 +709,7 @@ impl ReplayBufferManager {
         let buffer_root = clips_dir.join(".clipmaid_buffer");
         fs::create_dir_all(&buffer_root)
             .map_err(|e| format!("Buffer-Ordner konnte nicht erstellt werden: {e}"))?;
+        crate::settings::hide_dir_on_windows(&buffer_root);
         cleanup_stale_buffer_root(&buffer_root);
 
         self.session_seq = self.session_seq.saturating_add(1);
@@ -621,6 +852,8 @@ pub struct ManualRecorder {
     started_at_epoch_secs: Option<u64>,
     active_encoder: String,
     active_audio_roles: Vec<String>,
+    active_game: Option<String>,
+    is_game: bool,
 }
 
 impl Default for ManualRecorder {
@@ -646,6 +879,8 @@ impl ManualRecorder {
             started_at_epoch_secs: None,
             active_encoder: String::new(),
             active_audio_roles: Vec::new(),
+            active_game: None,
+            is_game: false,
         }
     }
 
@@ -674,6 +909,8 @@ impl ManualRecorder {
         self.started_at_epoch_secs = None;
         self.active_encoder.clear();
         self.active_audio_roles.clear();
+        self.active_game = None;
+        self.is_game = false;
     }
 
     fn force_cleanup(&mut self) {
@@ -730,15 +967,18 @@ impl ManualRecorder {
 
         #[cfg(target_os = "windows")]
         {
+            let (game_name, is_game) = resolve_current_game(None);
             let clips_dir = PathBuf::from(&settings.clips_folder);
-            fs::create_dir_all(&clips_dir)
-                .map_err(|e| format!("Clipping-Ordner konnte nicht erstellt werden: {e}"))?;
+            let recordings_dir = clips_dir.join("Aufnahmen").join(&game_name);
+            fs::create_dir_all(&recordings_dir)
+                .map_err(|e| format!("Aufnahme-Ordner konnte nicht erstellt werden: {e}"))?;
 
             let epoch = now_epoch_secs();
-            let out_path = ffmpeg::next_numbered_clip_path(&clips_dir, None);
+            let out_path = ffmpeg::next_named_media_path(&recordings_dir, &game_name, "mp4");
 
             let buffer_root = clips_dir.join(".clipmaid_buffer");
             let _ = fs::create_dir_all(&buffer_root);
+            crate::settings::hide_dir_on_windows(&buffer_root);
             let log_path = buffer_root.join(format!("ffmpeg_manual_{epoch}.log"));
 
             let region = resolve_selected_monitor_region(&settings.selected_monitor_id);
@@ -764,11 +1004,13 @@ impl ManualRecorder {
             self.started_at_epoch_secs = Some(epoch);
             self.active_encoder = codec_used;
             self.active_audio_roles = roles;
+            self.active_game = Some(game_name);
+            self.is_game = is_game;
             Ok(self.status())
         }
     }
 
-    pub fn stop(&mut self) -> Result<(PathBuf, Vec<String>), String> {
+    pub fn stop(&mut self) -> Result<(PathBuf, Vec<String>, String, bool), String> {
         let Some(mut child) = self.child.take() else {
             self.clear_state();
             return Err("Es läuft aktuell keine manuelle Aufnahme.".to_string());
@@ -776,6 +1018,12 @@ impl ManualRecorder {
 
         let out_path = self.output_path.take();
         let roles = std::mem::take(&mut self.active_audio_roles);
+        let game_name = self
+            .active_game
+            .take()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let is_game = self.is_game;
+        self.is_game = false;
         self.started_at_epoch_secs = None;
         self.active_encoder.clear();
 
@@ -802,7 +1050,7 @@ impl ManualRecorder {
         let path = out_path
             .filter(|p| p.is_file())
             .ok_or_else(|| "Die Aufnahmedatei konnte nicht gespeichert werden.".to_string())?;
-        Ok((path, roles))
+        Ok((path, roles, game_name, is_game))
     }
 }
 
@@ -1765,6 +2013,14 @@ fn enumerate_wasapi_devices(is_capture: bool) -> Vec<AudioDeviceInfo> {
 /// Detects whether the current Windows foreground window is a fullscreen application/game.
 #[cfg(target_os = "windows")]
 pub fn detect_foreground_fullscreen() -> Option<FullscreenAppInfo> {
+    detect_foreground_app(false)
+}
+
+/// Detects the current Windows foreground application/game.
+/// When `allow_windowed` is true, windowed/borderless games are included while common non-game
+/// apps (browsers, shells, editors, launchers) are ignored.
+#[cfg(target_os = "windows")]
+pub fn detect_foreground_app(allow_windowed: bool) -> Option<FullscreenAppInfo> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, RECT};
     use windows::Win32::Graphics::Gdi::{
@@ -1821,7 +2077,7 @@ pub fn detect_foreground_fullscreen() -> Option<FullscreenAppInfo> {
             && win_rect.right >= mon.right - 2
             && win_rect.bottom >= mon.bottom - 2;
 
-        if !is_fullscreen {
+        if !is_fullscreen && !allow_windowed {
             return None;
         }
 
@@ -1851,13 +2107,11 @@ pub fn detect_foreground_fullscreen() -> Option<FullscreenAppInfo> {
             let _ = CloseHandle(handle);
         }
 
-        if title.is_empty() {
-            title = if process_name.is_empty() {
-                "Vollbildanwendung".to_string()
-            } else {
-                process_name.clone()
-            };
+        if allow_windowed && is_ignored_non_game_process(&process_name) {
+            return None;
         }
+
+        title = normalize_game_name(&title, &process_name);
         if process_name.is_empty() {
             process_name = title.clone();
         }
@@ -1945,18 +2199,13 @@ pub fn capture_4k_screenshot(settings: &ClipmaidSettings) -> Result<ScreenshotRe
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+        let (game_name, _) = resolve_current_game(None);
         let clips_dir = PathBuf::from(&settings.clips_folder);
-        let shots_dir = clips_dir.join("Screenshots");
+        let shots_dir = clips_dir.join("Screenshots").join(&game_name);
         fs::create_dir_all(&shots_dir)
             .map_err(|e| format!("Screenshot-Ordner konnte nicht erstellt werden: {e}"))?;
 
-        let epoch = now_epoch_secs();
-        let mut out_path = shots_dir.join(format!("Clipmaid_4K_{epoch}.png"));
-        let mut idx = 1u32;
-        while out_path.exists() {
-            out_path = shots_dir.join(format!("Clipmaid_4K_{epoch}_{idx}.png"));
-            idx += 1;
-        }
+        let out_path = ffmpeg::next_named_media_path(&shots_dir, &game_name, "png");
 
         let region = resolve_selected_monitor_region(&settings.selected_monitor_id);
         let draw_mouse = if settings.capture_cursor { "1" } else { "0" };
@@ -2094,6 +2343,7 @@ pub fn capture_4k_screenshot(settings: &ClipmaidSettings) -> Result<ScreenshotRe
         Ok(ScreenshotResult {
             file_path: out_path.to_string_lossy().to_string(),
             file_name,
+            game: game_name,
             width: 3840,
             height: 2160,
             copied_to_clipboard,
@@ -2283,5 +2533,30 @@ mod tests {
         assert_eq!(args.len(), 8);
         assert_eq!(&args[..2], ["-f", "f32le"]);
         assert_eq!(args[7], r"\\.\pipe\game");
+    }
+
+    #[test]
+    fn normalizes_game_names_cleanly() {
+        assert_eq!(
+            normalize_game_name("Farming Simulator 25™ (64-bit)", "FarmingSimulator2025Game"),
+            "Farming Simulator 25"
+        );
+        assert_eq!(
+            normalize_game_name("", "FarmingSimulator2025Game"),
+            "Farming Simulator 25"
+        );
+        assert_eq!(normalize_game_name("R.E.P.O.", "REPO"), "REPO");
+        assert_eq!(
+            normalize_game_name("Minecraft 1.21.4 - Multiplayer", "javaw"),
+            "Minecraft"
+        );
+        assert_eq!(
+            normalize_game_name("Game: Bad/Name*Test?", "test"),
+            "Game Bad Name Test"
+        );
+        assert_eq!(normalize_game_name("", ""), "Desktop");
+        assert!(is_ignored_non_game_process("explorer.exe"));
+        assert!(is_ignored_non_game_process("chrome"));
+        assert!(!is_ignored_non_game_process("REPO"));
     }
 }

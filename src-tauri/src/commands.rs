@@ -229,26 +229,130 @@ fn format_resolution_label(width: u32, height: u32) -> String {
 
 fn collect_video_files(clips_dir: &Path) -> Vec<(PathBuf, bool)> {
     let mut files = Vec::new();
+    let mut seen = HashSet::new();
     if !clips_dir.exists() {
         return files;
     }
 
-    if let Ok(entries) = fs::read_dir(clips_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && is_supported_video_file(&path) {
-                files.push((path, false));
+    let mut scan_dir = |dir: &Path, is_exported: bool| {
+        if !dir.is_dir() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && is_supported_video_file(&path) {
+                    let key = settings::normalize_metadata_key(&path);
+                    if seen.insert(key) {
+                        files.push((path, is_exported));
+                    }
+                }
+            }
+        }
+    };
+
+    // Legacy root clips
+    scan_dir(clips_dir, false);
+
+    // Structured Clips/ and Aufnahmen/ plus 1-level <Game>/ subfolders
+    for parent_name in ["Clips", "Aufnahmen"] {
+        let parent = clips_dir.join(parent_name);
+        if !parent.is_dir() {
+            continue;
+        }
+        scan_dir(&parent, false);
+        if let Ok(entries) = fs::read_dir(&parent) {
+            for entry in entries.flatten() {
+                let sub = entry.path();
+                if sub.is_dir() {
+                    let name = sub
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if !name.is_empty() && !name.starts_with('.') {
+                        scan_dir(&sub, false);
+                    }
+                }
             }
         }
     }
 
-    let exports_dir = clips_dir.join("exports");
-    if exports_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&exports_dir) {
+    // Exports (plus lowercase fallback for case-sensitive filesystems)
+    scan_dir(&clips_dir.join("Exports"), true);
+    scan_dir(&clips_dir.join("exports"), true);
+
+    files
+}
+
+fn infer_game_from_path(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let grandparent = parent.parent()?;
+    let gp_name = grandparent.file_name().and_then(|n| n.to_str())?;
+    if !gp_name.eq_ignore_ascii_case("Clips") && !gp_name.eq_ignore_ascii_case("Aufnahmen") {
+        return None;
+    }
+    let game = parent.file_name().and_then(|n| n.to_str())?;
+    if game.is_empty() || game.starts_with('.') {
+        None
+    } else {
+        Some(game.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenshotRecord {
+    pub id: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub game: String,
+    pub size_bytes: u64,
+    pub modified_epoch_secs: u64,
+}
+
+fn is_supported_image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
+}
+
+fn collect_screenshot_files(clips_dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let shots_root = clips_dir.join("Screenshots");
+    if !shots_root.is_dir() {
+        return files;
+    }
+
+    let mut scan_dir = |dir: &Path, game: &str| {
+        if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() && is_supported_video_file(&path) {
-                    files.push((path, true));
+                if path.is_file() && is_supported_image_file(&path) {
+                    let key = settings::normalize_metadata_key(&path);
+                    if seen.insert(key) {
+                        files.push((path, game.to_string()));
+                    }
+                }
+            }
+        }
+    };
+
+    // Legacy screenshots directly inside Screenshots/
+    scan_dir(&shots_root, "Desktop");
+
+    // 1-level Screenshots/<Game>/ subfolders
+    if let Ok(entries) = fs::read_dir(&shots_root) {
+        for entry in entries.flatten() {
+            let sub = entry.path();
+            if sub.is_dir() {
+                let name = sub.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.is_empty() && !name.starts_with('.') {
+                    scan_dir(&sub, name);
                 }
             }
         }
@@ -555,7 +659,7 @@ fn build_clip_record(
             if is_export {
                 "Exportierter Clip".to_string()
             } else {
-                "Lokaler Clip".to_string()
+                infer_game_from_path(path).unwrap_or_else(|| "Lokaler Clip".to_string())
             }
         }),
         category: user_meta
@@ -691,6 +795,7 @@ pub async fn save_settings(
         *guard = new_settings.clone();
     }
     allow_clips_folder_scope(&app_handle, &new_settings.clips_folder);
+    settings::ensure_clips_folder_structure(Path::new(&new_settings.clips_folder));
     if let Ok(mut hk) = state.hotkeys.lock() {
         hk.start(app_handle, &new_settings);
     }
@@ -1056,6 +1161,69 @@ pub fn delete_clip(file_path: String, state: State<'_, AppState>) -> Result<(), 
         }
     }
 
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_screenshots(state: State<'_, AppState>) -> Result<Vec<ScreenshotRecord>, String> {
+    let folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let clips_dir = PathBuf::from(&folder);
+        if !clips_dir.exists() {
+            return Vec::new();
+        }
+        let mut items: Vec<ScreenshotRecord> = collect_screenshot_files(&clips_dir)
+            .into_iter()
+            .filter_map(|(path, game)| {
+                let meta = fs::metadata(&path).ok()?;
+                let modified_epoch_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let file_name = path.file_name()?.to_string_lossy().to_string();
+                let file_path = path.to_string_lossy().to_string();
+                let id = settings::normalize_metadata_key(&path);
+                Some(ScreenshotRecord {
+                    id,
+                    file_name,
+                    file_path,
+                    game,
+                    size_bytes: meta.len(),
+                    modified_epoch_secs,
+                })
+            })
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.modified_epoch_secs));
+        items
+    })
+    .await
+    .map_err(|e| format!("Failed to list screenshots: {e}"))
+}
+
+#[tauri::command]
+pub fn delete_screenshot(file_path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let target = PathBuf::from(&file_path);
+    if !is_path_within_folder(&target, Path::new(&clips_folder)) {
+        return Err("Zugriff verweigert: Screenshot liegt außerhalb des Clips-Ordners.".to_string());
+    }
+    if target.is_file() {
+        fs::remove_file(&target)
+            .map_err(|e| format!("Screenshot konnte nicht gelöscht werden: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1665,19 +1833,16 @@ pub async fn save_replay_clip(
 
     let record = tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
-        let (saved_path, active_game, is_desktop, audio_roles) = {
+        let (saved_path, game_label, is_game, audio_roles) = {
             let mut manager = capture_arc
                 .lock()
                 .map_err(|_| "Failed to acquire capture lock".to_string())?;
             let status_before = manager.status();
             let audio_roles = manager.active_audio_roles();
-            let path = manager.save_clip(&clips_dir, clip_duration)?;
-            (
-                path,
-                status_before.active_game,
-                status_before.capture_mode == "desktop",
-                audio_roles,
-            )
+            let (game_name, is_game) =
+                capture::resolve_current_game(status_before.active_game.as_deref());
+            let path = manager.save_clip(&clips_dir, clip_duration, &game_name)?;
+            (path, game_name, is_game, audio_roles)
         };
 
         let hotkey_badge = current_settings
@@ -1696,14 +1861,7 @@ pub async fn save_replay_clip(
             })
             .unwrap_or_else(|| format!("{clip_duration}s"));
 
-        let game_label = active_game.unwrap_or_else(|| {
-            if is_desktop {
-                "Desktop Screen".to_string()
-            } else {
-                "Vollbildanwendung".to_string()
-            }
-        });
-        let category = if is_desktop { "desktop" } else { "gaming" };
+        let category = if is_game { "gaming" } else { "desktop" };
 
         finalize_recorded_file(
             &saved_path,
@@ -1789,18 +1947,19 @@ pub async fn stop_manual_recording(
 
     let record = tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
-        let (saved_path, audio_roles) = {
+        let (saved_path, audio_roles, game_label, is_game) = {
             let mut recorder = recorder_arc
                 .lock()
                 .map_err(|_| "Failed to acquire recorder lock".to_string())?;
             recorder.stop()?
         };
 
+        let category = if is_game { "gaming" } else { "desktop" };
         finalize_recorded_file(
             &saved_path,
             &clips_dir,
-            "Aufnahme".to_string(),
-            "desktop",
+            game_label,
+            category,
             "Aufnahme".to_string(),
             audio_roles,
             &meta_arc,
@@ -1924,6 +2083,7 @@ pub fn open_clips_folder(state: State<'_, AppState>) -> Result<String, String> {
         fs::create_dir_all(&path)
             .map_err(|e| format!("Failed to create clips folder '{folder}': {e}"))?;
     }
+    settings::ensure_clips_folder_structure(&path);
 
     #[cfg(target_os = "windows")]
     {
@@ -2291,6 +2451,126 @@ mod tests {
         assert!(!is_path_within_folder(&traversal, &clips_dir));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_video_files_scans_structured_subfolders_without_duplicates() {
+        let pid = std::process::id();
+        let clips_dir = std::env::temp_dir().join(format!("clipmaid_folders_test_{pid}"));
+        let _ = fs::remove_dir_all(&clips_dir);
+
+        for sub in [
+            "Clips/Farming Simulator 25",
+            "Aufnahmen/REPO",
+            "Exports",
+            ".clipmaid_buffer",
+            ".clipmaid_thumbs",
+            "Screenshots/Farming Simulator 25",
+            "Screenshots/REPO",
+        ] {
+            fs::create_dir_all(clips_dir.join(sub)).expect("create subfolder");
+        }
+
+        fs::write(clips_dir.join("legacy.mp4"), b"1").expect("write legacy");
+        fs::write(clips_dir.join("Clips").join("replay.mp4"), b"2").expect("write replay");
+        fs::write(
+            clips_dir
+                .join("Clips")
+                .join("Farming Simulator 25")
+                .join("Farming Simulator 25_001.mp4"),
+            b"2b",
+        )
+        .expect("write fs25 clip");
+        fs::write(
+            clips_dir
+                .join("Aufnahmen")
+                .join("REPO")
+                .join("REPO_001.mp4"),
+            b"3",
+        )
+        .expect("write manual");
+        fs::write(clips_dir.join("Exports").join("edited.mp4"), b"4").expect("write export");
+        fs::write(clips_dir.join(".clipmaid_buffer").join("seg.mp4"), b"5").expect("write buf");
+        fs::write(clips_dir.join(".clipmaid_thumbs").join("thumb.mp4"), b"6")
+            .expect("write thumb");
+
+        let mut found: Vec<(String, bool)> = collect_video_files(&clips_dir)
+            .into_iter()
+            .map(|(p, exported)| {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (name, exported)
+            })
+            .collect();
+        found.sort();
+
+        assert_eq!(
+            found,
+            vec![
+                ("Farming Simulator 25_001.mp4".to_string(), false),
+                ("REPO_001.mp4".to_string(), false),
+                ("edited.mp4".to_string(), true),
+                ("legacy.mp4".to_string(), false),
+                ("replay.mp4".to_string(), false),
+            ]
+        );
+
+        assert_eq!(
+            infer_game_from_path(
+                &clips_dir
+                    .join("Clips")
+                    .join("Farming Simulator 25")
+                    .join("Farming Simulator 25_001.mp4")
+            ),
+            Some("Farming Simulator 25".to_string())
+        );
+
+        fs::write(clips_dir.join("Screenshots").join("legacy.png"), b"p1").expect("write s1");
+        fs::write(
+            clips_dir
+                .join("Screenshots")
+                .join("Farming Simulator 25")
+                .join("Farming Simulator 25_001.png"),
+            b"p2",
+        )
+        .expect("write s2");
+        fs::write(
+            clips_dir
+                .join("Screenshots")
+                .join("REPO")
+                .join("REPO_001.png"),
+            b"p3",
+        )
+        .expect("write s3");
+        let mut shots: Vec<(String, String)> = collect_screenshot_files(&clips_dir)
+            .into_iter()
+            .map(|(p, game)| {
+                (
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    game,
+                )
+            })
+            .collect();
+        shots.sort();
+        assert_eq!(
+            shots,
+            vec![
+                (
+                    "Farming Simulator 25_001.png".to_string(),
+                    "Farming Simulator 25".to_string()
+                ),
+                ("REPO_001.png".to_string(), "REPO".to_string()),
+                ("legacy.png".to_string(), "Desktop".to_string()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&clips_dir);
     }
 
     #[test]
