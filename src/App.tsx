@@ -35,6 +35,7 @@ import {
   fetchScreenshots,
   fetchSettings,
   fetchStorageStats,
+  onAutoClipSaved,
   onGlobalHotkey,
   openClipsFolderInExplorer,
   persistSettings,
@@ -250,6 +251,30 @@ export default function App() {
     },
     [],
   );
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void onAutoClipSaved((record) => {
+      if (disposed) return;
+      const item = clipRecordToItem(record);
+      setClips((prev) => [item, ...prev.filter((c) => c.id !== item.id)]);
+      void fetchStorageStats().then((stats) => {
+        if (stats) {
+          setStorageStats(stats);
+          setUsedGb(Number((stats.used_bytes / 1_073_741_824).toFixed(1)));
+        }
+      });
+      pushToast(`Auto-Clip gespeichert: ${item.game} · ${item.title}`, "success");
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [pushToast]);
 
   const refreshLibrary = useCallback(async () => {
     try {
@@ -1034,6 +1059,7 @@ export default function App() {
   };
 
   const handleSaveSettings = async (next: ClipmaidSettings) => {
+    const prevFolder = settings.clips_folder;
     try {
       const saved = await persistSettings(next);
       setSettings(saved);
@@ -1044,7 +1070,19 @@ export default function App() {
         setIsRecording(status.is_recording);
       }
       await refreshLibrary();
-      pushToast("Einstellungen gespeichert.", "success");
+      if (
+        prevFolder &&
+        saved.clips_folder &&
+        prevFolder.replace(/\\/g, "/").toLowerCase() !==
+          saved.clips_folder.replace(/\\/g, "/").toLowerCase()
+      ) {
+        pushToast(
+          `Speicherort geändert & Dateien nach "${saved.clips_folder}" verschoben.`,
+          "success",
+        );
+      } else {
+        pushToast("Einstellungen gespeichert.", "success");
+      }
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
     }

@@ -33,6 +33,7 @@ import {
   X,
 } from "lucide-react";
 import { setHotkeysPaused, toAssetUrl } from "../services/tauriBridge";
+import { AutoClipSettingsSection } from "./AutoClipSettingsSection";
 import { formatBytesCompact } from "../utils/format";
 import type {
   AppInfo,
@@ -1666,6 +1667,16 @@ export function SettingsView({
           </div>
         </section>
 
+        {/* Auto-Clip (Live-APIs, Vision OCR BETA, Voice-Hype BETA) */}
+        <AutoClipSettingsSection
+          config={draft.auto_clip_config}
+          onChange={(next) => {
+            const updated = { ...draft, auto_clip_config: next };
+            setDraft(updated);
+            onSave(updated);
+          }}
+        />
+
         {/* System Diagnostics */}
         <section className="rounded-2xl border border-rule bg-paper-2 p-5 xl:col-span-2">
           <h2 className="mb-3 min-w-0 break-words text-sm font-semibold text-ink">
@@ -1681,7 +1692,7 @@ export function SettingsView({
                 {appInfo?.capture_backend ?? "Lädt…"}
               </p>
               <div className="mt-1 flex flex-wrap items-center gap-3 text-xs tabular-nums text-muted">
-                <span>v{appInfo?.version ?? "0.1.0"}</span>
+                <span>v{appInfo?.version ?? "0.2.0"}</span>
                 <span className="border-l border-rule pl-3">
                   {appInfo?.platform ?? "windows"}
                 </span>

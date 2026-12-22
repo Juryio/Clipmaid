@@ -595,6 +595,31 @@ export async function loadEditorProject(
   }
 }
 
+export async function installGsiConfig(gameId: string): Promise<string> {
+  if (!isTauri()) {
+    throw new Error(
+      "GSI-Installation ist nur in der Windows Desktop-App verfügbar.",
+    );
+  }
+  return await invoke<string>("install_gsi_config", { gameId });
+}
+
+export async function testAutoClip(): Promise<string> {
+  if (!isTauri()) {
+    return "Test nur in der Desktop-App verfügbar.";
+  }
+  return await invoke<string>("test_auto_clip");
+}
+
+export async function onAutoClipSaved(
+  callback: (record: ClipRecord) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  return await listen<ClipRecord>("auto-clip-saved", (event) => {
+    callback(event.payload);
+  });
+}
+
 export async function onExportProgress(
   handler: (payload: ExportProgressPayload) => void,
 ): Promise<() => void> {

@@ -67,6 +67,34 @@ export interface AppInfo {
   available_encoders: string[];
 }
 
+export interface AutoClipTriggerOption {
+  id: string;
+  label: string;
+  enabled: boolean;
+}
+
+export interface AutoClipGameRule {
+  id: string;
+  name: string;
+  integration: string;
+  is_beta: boolean;
+  enabled: boolean;
+  clip_duration_sec: number;
+  cooldown_secs: number;
+  triggers: AutoClipTriggerOption[];
+}
+
+export interface AutoClipConfig {
+  enabled: boolean;
+  post_event_delay_secs: number;
+  default_cooldown_secs: number;
+  gsi_port: number;
+  voice_hype_enabled: boolean;
+  voice_hype_threshold: number;
+  voice_hype_duration_sec: number;
+  games: AutoClipGameRule[];
+}
+
 export interface ClipHotkeyPreset {
   id: string;
   label: string;
@@ -107,6 +135,7 @@ export interface ClipmaidSettings {
   ui_radius: string;
   ui_border_style: string;
   ui_density: string;
+  auto_clip_config?: AutoClipConfig;
 }
 
 export interface MonitorInfo {

@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::autoclip::AutoClipManager;
 use crate::capture::{
     self, AudioAppSession, AudioDevicesSnapshot, CaptureStatus, DriveInfo, ManualRecorder,
     ManualRecordingStatus, MonitorInfo, ReplayBufferManager, ScreenshotResult,
@@ -46,6 +47,7 @@ pub struct AppState {
     pub capture: Arc<Mutex<ReplayBufferManager>>,
     pub manual_recorder: Arc<Mutex<ManualRecorder>>,
     pub hotkeys: Arc<Mutex<HotkeysManager>>,
+    pub autoclip: Arc<Mutex<AutoClipManager>>,
     pub cache_dir: Arc<Mutex<PathBuf>>,
     pub allowed_media_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -59,6 +61,7 @@ impl Default for AppState {
             capture: Arc::new(Mutex::new(ReplayBufferManager::new())),
             manual_recorder: Arc::new(Mutex::new(ManualRecorder::new())),
             hotkeys: Arc::new(Mutex::new(HotkeysManager::new())),
+            autoclip: Arc::new(Mutex::new(AutoClipManager::new())),
             cache_dir: Arc::new(Mutex::new(
                 std::env::temp_dir().join("clipmaid_editor"),
             )),
@@ -779,12 +782,270 @@ fn apply_windows_autostart(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn move_file_safe(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Zielordner '{}' konnte nicht erstellt werden: {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let mut target = dst.to_path_buf();
+    if target.exists() {
+        let stem = dst
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let ext = dst.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let mut idx = 1u32;
+        loop {
+            let name = if ext.is_empty() {
+                format!("{stem}_{idx}")
+            } else {
+                format!("{stem}_{idx}.{ext}")
+            };
+            let candidate = parent.join(name);
+            if !candidate.exists() {
+                target = candidate;
+                break;
+            }
+            idx += 1;
+        }
+    }
+
+    if fs::rename(src, &target).is_ok() {
+        return Ok(());
+    }
+
+    // Cross-drive fallback: copy, verify size, then remove source
+    let src_len = fs::metadata(src)
+        .map_err(|e| format!("Quelldatei '{}' nicht lesbar: {e}", src.display()))?
+        .len();
+    fs::copy(src, &target).map_err(|e| {
+        format!(
+            "Datei '{}' konnte nicht nach '{}' kopiert werden: {e}",
+            src.display(),
+            target.display()
+        )
+    })?;
+    let dst_len = fs::metadata(&target)
+        .map_err(|e| format!("Zieldatei '{}' nicht lesbar: {e}", target.display()))?
+        .len();
+    if dst_len != src_len {
+        let _ = fs::remove_file(&target);
+        return Err(format!(
+            "Kopierprüfung fehlgeschlagen für '{}' (Größe stimmt nicht überein).",
+            src.display()
+        ));
+    }
+    fs::remove_file(src).map_err(|e| {
+        format!(
+            "Quelldatei '{}' konnte nach dem Kopieren nicht entfernt werden: {e}",
+            src.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn move_dir_contents(src_dir: &Path, dst_dir: &Path, skip_dir: &Path) -> Result<usize, String> {
+    if !src_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut moved = 0usize;
+    let skip_key = settings::normalize_metadata_key(skip_dir);
+    let entries = fs::read_dir(src_dir)
+        .map_err(|e| format!("Ordner '{}' konnte nicht gelesen werden: {e}", src_dir.display()))?;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if settings::normalize_metadata_key(&path) == skip_key {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let target = dst_dir.join(name);
+        if path.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| {
+                format!(
+                    "Zielordner '{}' konnte nicht erstellt werden: {e}",
+                    target.display()
+                )
+            })?;
+            moved += move_dir_contents(&path, &target, skip_dir)?;
+            let _ = fs::remove_dir(&path);
+        } else if path.is_file() {
+            move_file_safe(&path, &target)?;
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+fn migrate_clips_folder(old_dir: &Path, new_dir: &Path) -> Result<usize, String> {
+    if !old_dir.is_dir() {
+        return Ok(0);
+    }
+    let old_key = settings::normalize_metadata_key(old_dir);
+    let new_key = settings::normalize_metadata_key(new_dir);
+    if old_key == new_key {
+        return Ok(0);
+    }
+
+    fs::create_dir_all(new_dir).map_err(|e| {
+        format!(
+            "Neuer Clipmaid-Ordner '{}' konnte nicht erstellt werden: {e}",
+            new_dir.display()
+        )
+    })?;
+
+    let mut moved = 0usize;
+
+    // 1. Move all Clipmaid-managed subfolders
+    for sub in [
+        "Clips",
+        "Aufnahmen",
+        "Exports",
+        "exports",
+        "Screenshots",
+        ".clipmaid_thumbs",
+    ] {
+        let src_sub = old_dir.join(sub);
+        if src_sub.is_dir() {
+            let dst_sub = new_dir.join(sub);
+            fs::create_dir_all(&dst_sub).map_err(|e| {
+                format!(
+                    "Zielordner '{}' konnte nicht erstellt werden: {e}",
+                    dst_sub.display()
+                )
+            })?;
+            moved += move_dir_contents(&src_sub, &dst_sub, new_dir)?;
+            let _ = fs::remove_dir(&src_sub);
+        }
+    }
+
+    // 2. Move any loose legacy video files directly inside old_dir root
+    if let Ok(entries) = fs::read_dir(old_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_supported_video_file(&path) {
+                if let Some(name) = path.file_name() {
+                    move_file_safe(&path, &new_dir.join(name))?;
+                    moved += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Remove temporary buffer directory (fresh buffer will live in new_dir)
+    let old_buffer = old_dir.join(".clipmaid_buffer");
+    if old_buffer.is_dir() {
+        let _ = fs::remove_dir_all(&old_buffer);
+    }
+
+    // 4. Remove old_dir only if completely empty (never touch unrelated user files)
+    let _ = fs::remove_dir(old_dir);
+
+    Ok(moved)
+}
+
+fn rewrite_store_path_prefixes(
+    old_dir: &Path,
+    new_dir: &Path,
+    meta: &mut MetadataStore,
+    probe_cache: &mut ProbeCacheStore,
+) {
+    let old_prefix = settings::normalize_metadata_key(old_dir)
+        .trim_end_matches('/')
+        .to_string();
+    let new_prefix = settings::normalize_metadata_key(new_dir)
+        .trim_end_matches('/')
+        .to_string();
+    if old_prefix.is_empty() || old_prefix == new_prefix {
+        return;
+    }
+    let old_with_slash = format!("{old_prefix}/");
+
+    let old_meta = std::mem::take(meta);
+    for (k, v) in old_meta {
+        if let Some(rest) = k.strip_prefix(&old_with_slash) {
+            meta.insert(format!("{new_prefix}/{rest}"), v);
+        } else {
+            meta.insert(k, v);
+        }
+    }
+
+    let old_cache = std::mem::take(probe_cache);
+    for (k, v) in old_cache {
+        if let Some(rest) = k.strip_prefix(&old_with_slash) {
+            probe_cache.insert(format!("{new_prefix}/{rest}"), v);
+        } else {
+            probe_cache.insert(k, v);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn save_settings(
-    new_settings: ClipmaidSettings,
+    mut new_settings: ClipmaidSettings,
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ClipmaidSettings, String> {
+    new_settings.clips_folder = settings::normalize_clipmaid_folder(&new_settings.clips_folder);
+    let old_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let folder_changed = !old_folder.trim().is_empty()
+        && settings::normalize_metadata_key(Path::new(&old_folder))
+            != settings::normalize_metadata_key(Path::new(&new_settings.clips_folder))
+        && Path::new(&old_folder).is_dir();
+
+    let mut was_armed = false;
+    if folder_changed {
+        let capture_arc = Arc::clone(&state.capture);
+        was_armed = tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(mut manager) = capture_arc.lock() {
+                let armed = manager.status().is_armed;
+                if armed {
+                    manager.stop();
+                }
+                armed
+            } else {
+                false
+            }
+        })
+        .await
+        .unwrap_or(false);
+
+        let old_path = PathBuf::from(&old_folder);
+        let new_path = PathBuf::from(&new_settings.clips_folder);
+        let old_for_move = old_path.clone();
+        let new_for_move = new_path.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            migrate_clips_folder(&old_for_move, &new_for_move)
+        })
+        .await
+        .map_err(|e| format!("Fehler beim Verschieben des Ordners: {e}"))??;
+
+        let mut meta_guard = state
+            .metadata
+            .lock()
+            .map_err(|_| "Failed to acquire metadata lock".to_string())?;
+        let mut cache_guard = state
+            .probe_cache
+            .lock()
+            .map_err(|_| "Failed to acquire probe cache lock".to_string())?;
+        rewrite_store_path_prefixes(&old_path, &new_path, &mut meta_guard, &mut cache_guard);
+        let _ = settings::save_metadata(&meta_guard);
+        let _ = settings::save_probe_cache(&cache_guard);
+    }
+
     settings::save_settings(&new_settings)?;
     let _ = apply_windows_autostart(new_settings.autostart_with_windows);
     {
@@ -804,7 +1065,11 @@ pub async fn save_settings(
     let settings_for_capture = new_settings.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Ok(mut manager) = capture_arc.lock() {
-            let _ = manager.apply_settings(&settings_for_capture);
+            if was_armed {
+                let _ = manager.start(&settings_for_capture);
+            } else {
+                let _ = manager.apply_settings(&settings_for_capture);
+            }
         }
     })
     .await
@@ -941,28 +1206,86 @@ pub async fn pick_clips_folder(state: State<'_, AppState>) -> Result<Option<Stri
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         {
-            let safe_initial = initial.replace('/', "\\").replace('\'', "''");
-            let script = format!(
-                "Add-Type -AssemblyName System.Windows.Forms; \
-                 $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
-                 $dlg.Description = 'Speicherort für Clipmaid-Clips auswählen'; \
-                 $dlg.UseDescriptionForTitle = $true; \
-                 if (Test-Path '{safe_initial}') {{ $dlg.SelectedPath = '{safe_initial}' }}; \
-                 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-                   [Console]::Out.Write($dlg.SelectedPath) \
-                 }}"
-            );
-            let mut cmd = Command::new("powershell");
-            ffmpeg::configure_no_window(&mut cmd);
-            let out = cmd
-                .args(["-NoProfile", "-STA", "-Command", &script])
-                .output()
-                .map_err(|e| format!("Ordner-Dialog konnte nicht geöffnet werden: {e}"))?;
-            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if chosen.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(chosen.replace('\\', "/")))
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::{w, PCWSTR};
+            use windows::Win32::Foundation::{ERROR_CANCELLED, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            };
+            use windows::Win32::UI::Shell::{
+                FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+                FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+            };
+
+            unsafe {
+                let hr_init = CoInitializeEx(
+                    None,
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                );
+                let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
+                if hr_init != S_OK && hr_init != S_FALSE && hr_init != RPC_E_CHANGED_MODE {
+                    return Err(format!("COM-Initialisierung fehlgeschlagen: {hr_init:?}"));
+                }
+
+                let result: Result<Option<String>, String> = (|| {
+                    let dialog: IFileOpenDialog =
+                        CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                            .map_err(|e| format!("Ordner-Dialog konnte nicht erstellt werden: {e}"))?;
+
+                    let opts = dialog
+                        .GetOptions()
+                        .map_err(|e| format!("Dialog-Optionen konnten nicht gelesen werden: {e}"))?;
+                    dialog
+                        .SetOptions(
+                            opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+                        )
+                        .map_err(|e| format!("Dialog-Optionen konnten nicht gesetzt werden: {e}"))?;
+                    dialog
+                        .SetTitle(w!("Speicherort für Clipmaid auswählen"))
+                        .map_err(|e| format!("Dialog-Titel konnte nicht gesetzt werden: {e}"))?;
+
+                    let initial_win = initial.replace('/', "\\");
+                    if !initial_win.is_empty() && Path::new(&initial_win).is_dir() {
+                        let wide: Vec<u16> = std::ffi::OsStr::new(&initial_win)
+                            .encode_wide()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        if let Ok(item) =
+                            SHCreateItemFromParsingName::<_, _, IShellItem>(
+                                PCWSTR(wide.as_ptr()),
+                                None,
+                            )
+                        {
+                            let _ = dialog.SetFolder(&item);
+                        }
+                    }
+
+                    match dialog.Show(None) {
+                        Ok(()) => {
+                            let item = dialog
+                                .GetResult()
+                                .map_err(|e| format!("Auswahl konnte nicht gelesen werden: {e}"))?;
+                            let raw_ptr = item
+                                .GetDisplayName(SIGDN_FILESYSPATH)
+                                .map_err(|e| format!("Ordnerpfad nicht lesbar: {e}"))?;
+                            let path_str = raw_ptr.to_string().unwrap_or_default();
+                            CoTaskMemFree(Some(raw_ptr.0 as *const std::ffi::c_void));
+                            if path_str.trim().is_empty() {
+                                Ok(None)
+                            } else {
+                                Ok(Some(settings::normalize_clipmaid_folder(&path_str)))
+                            }
+                        }
+                        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
+                        Err(e) => Err(format!("Ordner-Dialog Fehler: {e}")),
+                    }
+                })();
+
+                if should_uninit {
+                    CoUninitialize();
+                }
+                result
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -1747,7 +2070,7 @@ pub async fn toggle_mic_mute(state: State<'_, AppState>) -> Result<CaptureStatus
     .map_err(|e| format!("Failed to toggle microphone mute: {e}"))?
 }
 
-fn finalize_recorded_file(
+pub(crate) fn finalize_recorded_file(
     saved_path: &Path,
     clips_dir: &Path,
     game_label: String,
@@ -2032,6 +2355,46 @@ pub async fn take_screenshot(
     );
 
     Ok(result)
+}
+
+#[tauri::command]
+pub fn install_gsi_config(
+    game_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let port = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .auto_clip_config
+        .gsi_port;
+    crate::autoclip::install_gsi_config(&game_id, port)
+}
+
+#[tauri::command]
+pub fn test_auto_clip(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    if current_settings.sound_enabled {
+        sound::play_sound_with_custom(
+            SoundKind::Clip,
+            Some(&current_settings.custom_clip_sound_path),
+        );
+    }
+    notify::show_overlay(
+        &app_handle,
+        &current_settings,
+        "Auto-Clip ausgelöst!",
+        "Test · Counter-Strike 2 · Triple Kill",
+        "clip",
+    );
+    Ok("Auto-Clip Test-Benachrichtigung angezeigt.".to_string())
 }
 
 #[tauri::command]
@@ -2571,6 +2934,74 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&clips_dir);
+    }
+
+    #[test]
+    fn migrate_clips_folder_moves_all_media_and_rewrites_metadata() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("clipmaid_migrate_test_{pid}"));
+        let old_dir = root.join("old").join("Clipmaid");
+        let new_dir = root.join("new").join("Clipmaid");
+        let _ = fs::remove_dir_all(&root);
+
+        fs::create_dir_all(old_dir.join("Clips").join("REPO")).expect("create Clips/REPO");
+        fs::create_dir_all(old_dir.join("Screenshots").join("REPO"))
+            .expect("create Screenshots/REPO");
+        fs::create_dir_all(old_dir.join("Exports")).expect("create Exports");
+        fs::create_dir_all(old_dir.join(".clipmaid_buffer")).expect("create buffer");
+
+        let old_clip = old_dir.join("Clips").join("REPO").join("REPO_001.mp4");
+        let old_shot = old_dir.join("Screenshots").join("REPO").join("REPO_001.png");
+        let old_exp = old_dir.join("Exports").join("exp.mp4");
+        let old_legacy = old_dir.join("legacy.mp4");
+        fs::write(&old_clip, b"clip-data").expect("write clip");
+        fs::write(&old_shot, b"shot-data").expect("write shot");
+        fs::write(&old_exp, b"exp-data").expect("write exp");
+        fs::write(&old_legacy, b"legacy-data").expect("write legacy");
+        fs::write(old_dir.join(".clipmaid_buffer").join("seg.ts"), b"tmp").expect("write buf");
+
+        let moved = migrate_clips_folder(&old_dir, &new_dir).expect("migrate should succeed");
+        assert_eq!(moved, 4);
+        assert!(new_dir
+            .join("Clips")
+            .join("REPO")
+            .join("REPO_001.mp4")
+            .is_file());
+        assert!(new_dir
+            .join("Screenshots")
+            .join("REPO")
+            .join("REPO_001.png")
+            .is_file());
+        assert!(new_dir.join("Exports").join("exp.mp4").is_file());
+        assert!(new_dir.join("legacy.mp4").is_file());
+        assert!(!old_dir.exists(), "empty source dir should be removed");
+
+        let mut meta = MetadataStore::new();
+        let mut cache = ProbeCacheStore::new();
+        let old_key = settings::normalize_metadata_key(&old_clip);
+        let new_key =
+            settings::normalize_metadata_key(&new_dir.join("Clips").join("REPO").join("REPO_001.mp4"));
+        meta.insert(old_key.clone(), ClipUserMetadata::default());
+        cache.insert(
+            old_key,
+            ProbeCacheEntry {
+                size_bytes: 9,
+                modified_epoch_secs: 1,
+                probe: ffmpeg::VideoProbe {
+                    duration_sec: 1.0,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    audio_tracks: 1,
+                    video_codec: "h264".to_string(),
+                },
+            },
+        );
+        rewrite_store_path_prefixes(&old_dir, &new_dir, &mut meta, &mut cache);
+        assert!(meta.contains_key(&new_key));
+        assert!(cache.contains_key(&new_key));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
