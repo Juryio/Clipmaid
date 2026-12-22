@@ -1,4 +1,15 @@
-import type { ClipmaidSettings, StreakDay } from "../types/clipmaid";
+import type { AutoClipConfig, ClipmaidSettings, StreakDay } from "../types/clipmaid";
+
+export const DEFAULT_AUTO_CLIP_CONFIG: AutoClipConfig = {
+  enabled: false,
+  post_event_delay_secs: 3,
+  default_cooldown_secs: 20,
+  gsi_port: 42891,
+  voice_hype_enabled: false,
+  voice_hype_threshold: 78,
+  voice_hype_duration_sec: 30,
+  games: [],
+};
 
 export const DEFAULT_SETTINGS: ClipmaidSettings = {
   clips_folder: "",
@@ -42,6 +53,7 @@ export const DEFAULT_SETTINGS: ClipmaidSettings = {
   ui_radius: "rounded",
   ui_border_style: "crisp",
   ui_density: "comfortable",
+  auto_clip_config: DEFAULT_AUTO_CLIP_CONFIG,
 };
 
 const WEEKDAY_LABELS = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"] as const;

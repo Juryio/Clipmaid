@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::autoclip::AutoClipManager;
 use crate::capture::{
     self, AudioAppSession, AudioDevicesSnapshot, CaptureStatus, DriveInfo, ManualRecorder,
     ManualRecordingStatus, MonitorInfo, ReplayBufferManager, ScreenshotResult,
@@ -46,6 +47,7 @@ pub struct AppState {
     pub capture: Arc<Mutex<ReplayBufferManager>>,
     pub manual_recorder: Arc<Mutex<ManualRecorder>>,
     pub hotkeys: Arc<Mutex<HotkeysManager>>,
+    pub autoclip: Arc<Mutex<AutoClipManager>>,
     pub cache_dir: Arc<Mutex<PathBuf>>,
     pub allowed_media_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -59,6 +61,7 @@ impl Default for AppState {
             capture: Arc::new(Mutex::new(ReplayBufferManager::new())),
             manual_recorder: Arc::new(Mutex::new(ManualRecorder::new())),
             hotkeys: Arc::new(Mutex::new(HotkeysManager::new())),
+            autoclip: Arc::new(Mutex::new(AutoClipManager::new())),
             cache_dir: Arc::new(Mutex::new(
                 std::env::temp_dir().join("clipmaid_editor"),
             )),
@@ -1747,7 +1750,7 @@ pub async fn toggle_mic_mute(state: State<'_, AppState>) -> Result<CaptureStatus
     .map_err(|e| format!("Failed to toggle microphone mute: {e}"))?
 }
 
-fn finalize_recorded_file(
+pub(crate) fn finalize_recorded_file(
     saved_path: &Path,
     clips_dir: &Path,
     game_label: String,
@@ -2032,6 +2035,46 @@ pub async fn take_screenshot(
     );
 
     Ok(result)
+}
+
+#[tauri::command]
+pub fn install_gsi_config(
+    game_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let port = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .auto_clip_config
+        .gsi_port;
+    crate::autoclip::install_gsi_config(&game_id, port)
+}
+
+#[tauri::command]
+pub fn test_auto_clip(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let current_settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clone();
+    if current_settings.sound_enabled {
+        sound::play_sound_with_custom(
+            SoundKind::Clip,
+            Some(&current_settings.custom_clip_sound_path),
+        );
+    }
+    notify::show_overlay(
+        &app_handle,
+        &current_settings,
+        "Auto-Clip ausgelöst!",
+        "Test · Counter-Strike 2 · Triple Kill",
+        "clip",
+    );
+    Ok("Auto-Clip Test-Benachrichtigung angezeigt.".to_string())
 }
 
 #[tauri::command]

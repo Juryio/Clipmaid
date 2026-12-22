@@ -1,6 +1,6 @@
 [package]
 name = "clipmaid"
-version = "0.1.0"
+version = "0.2.0"
 description = "Desktop game clipping tool for Windows"
 authors = ["Clipmaid Contributors"]
 edition = "2021"
@@ -21,7 +21,12 @@ serde_json = "1"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
+    "Foundation",
+    "Globalization",
     "Graphics_Capture",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",

@@ -59,7 +59,36 @@ mod imp {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+    /// Live audio peak amplitude scaled `0..=1000` (updated by active WASAPI capture threads).
+    static LIVE_AUDIO_PEAK: AtomicU32 = AtomicU32::new(0);
+
+    /// Returns the most recently observed live audio peak amplitude in `0..=1000`.
+    pub fn current_live_audio_peak() -> u32 {
+        LIVE_AUDIO_PEAK.load(Ordering::Relaxed)
+    }
+
+    fn update_live_audio_peak(slice: &[u8], ffmpeg_format: &str) {
+        let mut peak: f32 = 0.0;
+        if ffmpeg_format == "f32le" {
+            for chunk in slice.chunks_exact(4).step_by(4) {
+                let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).abs();
+                if sample.is_finite() && sample > peak {
+                    peak = sample;
+                }
+            }
+        } else {
+            for chunk in slice.chunks_exact(2).step_by(4) {
+                let sample = (i16::from_le_bytes([chunk[0], chunk[1]]) as f32).abs() / 32768.0;
+                if sample > peak {
+                    peak = sample;
+                }
+            }
+        }
+        let scaled = (peak.clamp(0.0, 1.0) * 1000.0) as u32;
+        LIVE_AUDIO_PEAK.store(scaled, Ordering::Relaxed);
+    }
     use std::sync::mpsc;
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
@@ -896,12 +925,14 @@ mod imp {
                 let write_ok = if byte_len == 0 {
                     true
                 } else if is_silent {
+                    LIVE_AUDIO_PEAK.store(0, Ordering::Relaxed);
                     if silence_buf.len() < byte_len {
                         silence_buf.resize(byte_len, 0);
                     }
                     write_all_pipe(pipe_handle, &silence_buf[..byte_len])
                 } else {
                     let slice = std::slice::from_raw_parts(data_ptr, byte_len);
+                    update_live_audio_peak(slice, ffmpeg_format);
                     write_all_pipe(pipe_handle, slice)
                 };
 
@@ -1004,9 +1035,13 @@ mod imp {
     pub fn list_audio_sessions() -> Vec<super::AudioAppSession> {
         Vec::new()
     }
+
+    pub fn current_live_audio_peak() -> u32 {
+        0
+    }
 }
 
-pub use imp::{list_audio_sessions, WasapiLoopbackPipe};
+pub use imp::{current_live_audio_peak, list_audio_sessions, WasapiLoopbackPipe};
 
 #[cfg(test)]
 mod tests {

@@ -92,6 +92,270 @@ fn default_clip_hotkeys() -> Vec<ClipHotkeyPreset> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoClipTriggerOption {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoClipGameRule {
+    pub id: String,
+    pub name: String,
+    /// `"live_api"`, `"log_file"`, or `"vision_beta"`
+    pub integration: String,
+    #[serde(default)]
+    pub is_beta: bool,
+    pub enabled: bool,
+    pub clip_duration_sec: u32,
+    pub cooldown_secs: u32,
+    pub triggers: Vec<AutoClipTriggerOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AutoClipConfig {
+    pub enabled: bool,
+    pub post_event_delay_secs: u32,
+    pub default_cooldown_secs: u32,
+    pub gsi_port: u16,
+    pub voice_hype_enabled: bool,
+    pub voice_hype_threshold: u8,
+    pub voice_hype_duration_sec: u32,
+    pub games: Vec<AutoClipGameRule>,
+}
+
+fn trigger(id: &str, label: &str, enabled: bool) -> AutoClipTriggerOption {
+    AutoClipTriggerOption {
+        id: id.to_string(),
+        label: label.to_string(),
+        enabled,
+    }
+}
+
+pub fn default_auto_clip_games() -> Vec<AutoClipGameRule> {
+    vec![
+        // Official local Live APIs & logs
+        AutoClipGameRule {
+            id: "cs2".to_string(),
+            name: "Counter-Strike 2".to_string(),
+            integration: "live_api".to_string(),
+            is_beta: false,
+            enabled: true,
+            clip_duration_sec: 30,
+            cooldown_secs: 20,
+            triggers: vec![
+                trigger("double_kill", "Double Kill", true),
+                trigger("triple_kill", "Triple Kill", true),
+                trigger("quadra_kill", "Quadra Kill", true),
+                trigger("ace", "Ace (5K)", true),
+                trigger("headshot", "Headshot", false),
+                trigger("bomb", "Bombe gelegt/entschärft", false),
+                trigger("death", "Eigener Tod", false),
+            ],
+        },
+        AutoClipGameRule {
+            id: "lol".to_string(),
+            name: "League of Legends".to_string(),
+            integration: "live_api".to_string(),
+            is_beta: false,
+            enabled: true,
+            clip_duration_sec: 30,
+            cooldown_secs: 20,
+            triggers: vec![
+                trigger("double_kill", "Double Kill", true),
+                trigger("triple_kill", "Triple Kill", true),
+                trigger("quadra_kill", "Quadra Kill", true),
+                trigger("penta_kill", "Penta Kill", true),
+                trigger("first_blood", "First Blood", true),
+                trigger("objective", "Dragon / Baron", false),
+                trigger("death", "Eigener Tod", false),
+            ],
+        },
+        AutoClipGameRule {
+            id: "dota2".to_string(),
+            name: "Dota 2".to_string(),
+            integration: "live_api".to_string(),
+            is_beta: false,
+            enabled: true,
+            clip_duration_sec: 30,
+            cooldown_secs: 20,
+            triggers: vec![
+                trigger("double_kill", "Double Kill", true),
+                trigger("triple_kill", "Triple Kill", true),
+                trigger("ultra_kill", "Ultra Kill", true),
+                trigger("rampage", "Rampage", true),
+                trigger("roshan", "Roshan / Aegis", false),
+                trigger("death", "Eigener Tod", false),
+            ],
+        },
+        AutoClipGameRule {
+            id: "warthunder".to_string(),
+            name: "War Thunder".to_string(),
+            integration: "live_api".to_string(),
+            is_beta: false,
+            enabled: true,
+            clip_duration_sec: 30,
+            cooldown_secs: 20,
+            triggers: vec![
+                trigger("kill", "Abschuss", false),
+                trigger("multi_kill", "Multi-Kill", true),
+                trigger("critical", "Kritischer Treffer", false),
+                trigger("death", "Zerstört", false),
+            ],
+        },
+        AutoClipGameRule {
+            id: "minecraft".to_string(),
+            name: "Minecraft (Java)".to_string(),
+            integration: "log_file".to_string(),
+            is_beta: false,
+            enabled: true,
+            clip_duration_sec: 30,
+            cooldown_secs: 20,
+            triggers: vec![
+                trigger("advancement", "Advancement", false),
+                trigger("boss_kill", "Boss besiegt", true),
+                trigger("death", "Tod", true),
+            ],
+        },
+        // Vision / OCR (BETA) for games without free local Live APIs
+        AutoClipGameRule {
+            id: "valorant".to_string(),
+            name: "Valorant".to_string(),
+            integration: "vision_beta".to_string(),
+            is_beta: true,
+            enabled: false,
+            clip_duration_sec: 30,
+            cooldown_secs: 25,
+            triggers: vec![
+                trigger("kill", "Kill / Eliminierung", false),
+                trigger("multi_kill", "Multi-Kill / Ace", true),
+                trigger("clutch", "Clutch / Flawless", true),
+                trigger("victory", "Runden-/Matchsieg", false),
+            ],
+        },
+        AutoClipGameRule {
+            id: "fortnite".to_string(),
+            name: "Fortnite".to_string(),
+            integration: "vision_beta".to_string(),
+            is_beta: true,
+            enabled: false,
+            clip_duration_sec: 30,
+            cooldown_secs: 25,
+            triggers: vec![
+                trigger("kill", "Eliminierung", false),
+                trigger("multi_kill", "Multi-Kill", true),
+                trigger("victory", "Victory Royale", true),
+            ],
+        },
+        AutoClipGameRule {
+            id: "cod".to_string(),
+            name: "Call of Duty / Warzone".to_string(),
+            integration: "vision_beta".to_string(),
+            is_beta: true,
+            enabled: false,
+            clip_duration_sec: 30,
+            cooldown_secs: 25,
+            triggers: vec![
+                trigger("kill", "Kill", false),
+                trigger("multi_kill", "Double / Triple / Fury Kill", true),
+                trigger("victory", "Sieg / Warzone Win", true),
+            ],
+        },
+        AutoClipGameRule {
+            id: "apex".to_string(),
+            name: "Apex Legends".to_string(),
+            integration: "vision_beta".to_string(),
+            is_beta: true,
+            enabled: false,
+            clip_duration_sec: 30,
+            cooldown_secs: 25,
+            triggers: vec![
+                trigger("kill", "Knockdown / Kill", false),
+                trigger("multi_kill", "Squad Eliminated", true),
+                trigger("victory", "Champion", true),
+            ],
+        },
+        AutoClipGameRule {
+            id: "overwatch2".to_string(),
+            name: "Overwatch 2".to_string(),
+            integration: "vision_beta".to_string(),
+            is_beta: true,
+            enabled: false,
+            clip_duration_sec: 30,
+            cooldown_secs: 25,
+            triggers: vec![
+                trigger("multi_kill", "Double / Triple / Team Kill", true),
+                trigger("victory", "Victory / Sieg", false),
+            ],
+        },
+        AutoClipGameRule {
+            id: "r6".to_string(),
+            name: "Rainbow Six Siege".to_string(),
+            integration: "vision_beta".to_string(),
+            is_beta: true,
+            enabled: false,
+            clip_duration_sec: 30,
+            cooldown_secs: 25,
+            triggers: vec![
+                trigger("kill", "Kill", false),
+                trigger("multi_kill", "Multi-Kill / Ace", true),
+                trigger("victory", "Runden-/Matchsieg", false),
+            ],
+        },
+        AutoClipGameRule {
+            id: "pubg".to_string(),
+            name: "PUBG: Battlegrounds".to_string(),
+            integration: "vision_beta".to_string(),
+            is_beta: true,
+            enabled: false,
+            clip_duration_sec: 30,
+            cooldown_secs: 25,
+            triggers: vec![
+                trigger("kill", "Kill", false),
+                trigger("multi_kill", "Multi-Kill", true),
+                trigger("victory", "Chicken Dinner", true),
+            ],
+        },
+    ]
+}
+
+impl Default for AutoClipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            post_event_delay_secs: 3,
+            default_cooldown_secs: 20,
+            gsi_port: 42891,
+            voice_hype_enabled: false,
+            voice_hype_threshold: 78,
+            voice_hype_duration_sec: 30,
+            games: default_auto_clip_games(),
+        }
+    }
+}
+
+pub fn merge_default_auto_clip_games(config: &mut AutoClipConfig) {
+    let defaults = default_auto_clip_games();
+    for def in defaults {
+        if let Some(existing) = config.games.iter_mut().find(|g| g.id == def.id) {
+            existing.is_beta = def.is_beta;
+            existing.integration = def.integration;
+            for def_t in def.triggers {
+                if !existing.triggers.iter().any(|t| t.id == def_t.id) {
+                    existing.triggers.push(def_t);
+                }
+            }
+        } else {
+            config.games.push(def);
+        }
+    }
+    if config.gsi_port == 0 {
+        config.gsi_port = 42891;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ClipmaidSettings {
     pub clips_folder: String,
@@ -146,6 +410,8 @@ pub struct ClipmaidSettings {
     pub ui_border_style: String,
     #[serde(default = "default_ui_density")]
     pub ui_density: String,
+    #[serde(default)]
+    pub auto_clip_config: AutoClipConfig,
 }
 
 impl Default for ClipmaidSettings {
@@ -183,6 +449,7 @@ impl Default for ClipmaidSettings {
             ui_radius: default_ui_radius(),
             ui_border_style: default_ui_border_style(),
             ui_density: default_ui_density(),
+            auto_clip_config: AutoClipConfig::default(),
         }
     }
 }
@@ -426,7 +693,9 @@ pub fn load_settings_from(dir: &Path) -> ClipmaidSettings {
     let Ok(raw) = fs::read_to_string(&path) else {
         return ClipmaidSettings::default();
     };
-    serde_json::from_str::<ClipmaidSettings>(&raw).unwrap_or_default()
+    let mut loaded = serde_json::from_str::<ClipmaidSettings>(&raw).unwrap_or_default();
+    merge_default_auto_clip_games(&mut loaded.auto_clip_config);
+    loaded
 }
 
 pub fn save_settings_to(dir: &Path, settings: &ClipmaidSettings) -> Result<(), String> {
@@ -615,6 +884,7 @@ mod tests {
             ui_radius: "pill".to_string(),
             ui_border_style: "soft".to_string(),
             ui_density: "compact".to_string(),
+            auto_clip_config: AutoClipConfig::default(),
         };
 
         save_settings_to(&dir, &custom).expect("save_settings_to should succeed");

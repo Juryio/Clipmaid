@@ -1,5 +1,6 @@
 use tauri::Manager;
 
+pub mod autoclip;
 pub mod capture;
 pub mod commands;
 pub mod ffmpeg;
@@ -47,6 +48,16 @@ pub fn run() {
 
             if let Ok(mut hk) = state.hotkeys.lock() {
                 hk.start(app.handle().clone(), &current_settings);
+            }
+
+            if let Ok(mut ac) = state.autoclip.lock() {
+                ac.start(
+                    app.handle().clone(),
+                    std::sync::Arc::clone(&state.settings),
+                    std::sync::Arc::clone(&state.capture),
+                    std::sync::Arc::clone(&state.metadata),
+                    std::sync::Arc::clone(&state.probe_cache),
+                );
             }
 
             // Automatically start the continuous replay buffer on launch so clipping is always ready.
@@ -125,6 +136,8 @@ pub fn run() {
             commands::stop_manual_recording,
             commands::get_manual_recording_status,
             commands::take_screenshot,
+            commands::install_gsi_config,
+            commands::test_auto_clip,
             commands::test_notification_overlay,
             commands::open_clips_folder,
             commands::reveal_file,
@@ -146,6 +159,9 @@ pub fn run() {
             let state = app_handle.state::<commands::AppState>();
             if let Ok(mut hk) = state.hotkeys.lock() {
                 hk.stop();
+            }
+            if let Ok(mut ac) = state.autoclip.lock() {
+                ac.stop();
             }
             if let Ok(mut manager) = state.capture.lock() {
                 manager.stop();
