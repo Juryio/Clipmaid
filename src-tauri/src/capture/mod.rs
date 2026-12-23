@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -359,6 +359,17 @@ impl Drop for ReplayBufferManager {
     }
 }
 
+static CONCAT_MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub struct PreparedClipSave {
+    pub manifest_path: PathBuf,
+    pub out_path: PathBuf,
+    pub epoch: u64,
+    pub game_name: String,
+    pub is_game: bool,
+    pub audio_roles: Vec<String>,
+}
+
 impl ReplayBufferManager {
     pub fn new() -> Self {
         Self {
@@ -513,12 +524,12 @@ impl ReplayBufferManager {
         self.build_status_snapshot()
     }
 
-    pub fn save_clip(
+    pub fn prepare_clip_save(
         &mut self,
         clips_folder: &Path,
         duration_sec: u32,
-        game_name: &str,
-    ) -> Result<PathBuf, String> {
+        game_name_override: Option<&str>,
+    ) -> Result<PreparedClipSave, String> {
         if !self.is_child_alive() {
             if self.is_armed && !self.desktop_capture_enabled {
                 return Err(
@@ -550,13 +561,20 @@ impl ReplayBufferManager {
             );
         }
 
-        let safe_game = normalize_game_name(game_name, "");
+        let audio_roles = self.active_audio_roles();
+        let (game_name, is_game) = match game_name_override {
+            Some(name) => (name.to_string(), !name.eq_ignore_ascii_case("Desktop")),
+            None => resolve_current_game(self.active_game.as_deref()),
+        };
+
+        let safe_game = normalize_game_name(&game_name, "");
         let clips_out_dir = clips_folder.join("Clips").join(&safe_game);
         fs::create_dir_all(&clips_out_dir)
             .map_err(|e| format!("Clipping-Ordner konnte nicht erstellt werden: {e}"))?;
 
         let epoch = now_epoch_secs();
-        let manifest_path = buffer_dir.join(format!("concat_{epoch}.txt"));
+        let seq = CONCAT_MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let manifest_path = buffer_dir.join(format!("concat_{epoch}_{seq}.txt"));
         let mut manifest_content = String::new();
         for seg in &selected {
             let escaped = seg
@@ -571,10 +589,21 @@ impl ReplayBufferManager {
 
         let out_path = ffmpeg::next_named_media_path(&clips_out_dir, &safe_game, "mp4");
 
+        Ok(PreparedClipSave {
+            manifest_path,
+            out_path,
+            epoch,
+            game_name,
+            is_game,
+            audio_roles,
+        })
+    }
+
+    pub fn execute_prepared_clip_save(prepared: &PreparedClipSave) -> Result<PathBuf, String> {
         let mut cmd = Command::new(ffmpeg::resolve_binary("ffmpeg"));
         ffmpeg::configure_no_window(&mut cmd);
         cmd.args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
-            .arg(&manifest_path)
+            .arg(&prepared.manifest_path)
             .args([
                 "-map",
                 "0:v?",
@@ -593,23 +622,37 @@ impl ReplayBufferManager {
                 "-movflags",
                 "+faststart",
             ]);
-        let output = cmd.arg(&out_path).stdin(Stdio::null()).output();
+        let output = cmd.arg(&prepared.out_path).stdin(Stdio::null()).output();
 
-        let _ = fs::remove_file(&manifest_path);
+        let _ = fs::remove_file(&prepared.manifest_path);
 
         let output = output.map_err(|e| format!("FFmpeg concat fehlgeschlagen: {e}"))?;
         if !output.status.success() {
             let err_text = String::from_utf8_lossy(&output.stderr);
-            let _ = fs::remove_file(&out_path);
+            let _ = fs::remove_file(&prepared.out_path);
             return Err(format!(
                 "Clip-Speicherung fehlgeschlagen: {}",
                 err_text.trim()
             ));
         }
 
+        Ok(prepared.out_path.clone())
+    }
+
+    pub fn record_saved_clip(&mut self, epoch: u64) {
         self.session_clips_count = self.session_clips_count.saturating_add(1);
         self.last_clip_epoch_secs = Some(epoch);
+    }
 
+    pub fn save_clip(
+        &mut self,
+        clips_folder: &Path,
+        duration_sec: u32,
+        game_name: &str,
+    ) -> Result<PathBuf, String> {
+        let prepared = self.prepare_clip_save(clips_folder, duration_sec, Some(game_name))?;
+        let out_path = Self::execute_prepared_clip_save(&prepared)?;
+        self.record_saved_clip(prepared.epoch);
         Ok(out_path)
     }
 

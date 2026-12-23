@@ -1750,6 +1750,29 @@ pub fn export_preset_quality_label(preset: &str) -> &'static str {
     }
 }
 
+/// Formats a Windows-safe clip filename with a custom extension:
+/// - raw: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS.<ext>`
+/// - exported: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<Quality>).<ext>`
+pub fn format_numbered_clip_filename_with_ext(
+    clip_num: u32,
+    timestamp: &str,
+    quality_label: Option<&str>,
+    ext: &str,
+) -> String {
+    let trimmed_ext = ext.trim().trim_start_matches('.');
+    let clean_ext = if trimmed_ext.is_empty() {
+        "mp4"
+    } else {
+        trimmed_ext
+    };
+    match quality_label {
+        Some(q) if !q.trim().is_empty() => {
+            format!("Clip Nr {clip_num} - {timestamp} ({q}).{clean_ext}")
+        }
+        _ => format!("Clip Nr {clip_num} - {timestamp}.{clean_ext}"),
+    }
+}
+
 /// Formats a Windows-safe clip filename:
 /// - raw: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS.mp4`
 /// - exported: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<Quality>).mp4`
@@ -1758,10 +1781,7 @@ pub fn format_numbered_clip_filename(
     timestamp: &str,
     quality_label: Option<&str>,
 ) -> String {
-    match quality_label {
-        Some(q) if !q.trim().is_empty() => format!("Clip Nr {clip_num} - {timestamp} ({q}).mp4"),
-        _ => format!("Clip Nr {clip_num} - {timestamp}.mp4"),
-    }
+    format_numbered_clip_filename_with_ext(clip_num, timestamp, quality_label, "mp4")
 }
 
 /// Formats a Windows-safe exported clip filename: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS.mp4`.
@@ -1803,24 +1823,27 @@ pub(crate) fn local_timestamp_for_filename() -> String {
     }
 }
 
-/// Computes the next sequential clip path in `dir`:
-/// - `quality_label = None`: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS.mp4`
-/// - `quality_label = Some(q)`: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<q>).mp4`
-pub(crate) fn next_numbered_clip_path(dir: &Path, quality_label: Option<&str>) -> PathBuf {
+/// Computes the next sequential clip path in `dir` with the requested extension.
+pub(crate) fn next_numbered_clip_path_with_ext(
+    dir: &Path,
+    quality_label: Option<&str>,
+    ext: &str,
+) -> PathBuf {
     let mut max_num = 0u32;
-    let mut mp4_count = 0u32;
+    let mut media_count = 0u32;
 
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-            {
+            if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "mp4" | "mkv" | "webm" | "mov" | "mp3" | "wav" | "m4a" | "flac" | "ogg"
+                )
+            }) {
                 continue;
             }
-            mp4_count += 1;
+            media_count += 1;
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 if let Some(rest) = stem.strip_prefix("Clip Nr ") {
                     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1833,13 +1856,23 @@ pub(crate) fn next_numbered_clip_path(dir: &Path, quality_label: Option<&str>) -
     }
 
     let timestamp = local_timestamp_for_filename();
-    let mut num = max_num.max(mp4_count) + 1;
-    let mut output_path = dir.join(format_numbered_clip_filename(num, &timestamp, quality_label));
+    let mut num = max_num.max(media_count) + 1;
+    let mut output_path =
+        dir.join(format_numbered_clip_filename_with_ext(num, &timestamp, quality_label, ext));
     while output_path.exists() {
         num += 1;
-        output_path = dir.join(format_numbered_clip_filename(num, &timestamp, quality_label));
+        output_path =
+            dir.join(format_numbered_clip_filename_with_ext(num, &timestamp, quality_label, ext));
     }
     output_path
+}
+
+/// Computes the next sequential clip path in `dir`:
+/// - `quality_label = None`: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS.mp4`
+/// - `quality_label = Some(q)`: `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<q>).mp4`
+#[cfg(test)]
+pub(crate) fn next_numbered_clip_path(dir: &Path, quality_label: Option<&str>) -> PathBuf {
+    next_numbered_clip_path_with_ext(dir, quality_label, "mp4")
 }
 
 /// Computes the next sequential `<prefix>_001.<ext>` path inside `dir` without overwriting.
@@ -1885,10 +1918,19 @@ pub(crate) fn next_named_media_path(dir: &Path, prefix: &str, ext: &str) -> Path
     output_path
 }
 
+/// Computes the next sequential export path in `exports_dir` with quality label and extension.
+pub(crate) fn next_export_clip_path_with_ext(
+    exports_dir: &Path,
+    preset: &str,
+    ext: &str,
+) -> PathBuf {
+    next_numbered_clip_path_with_ext(exports_dir, Some(export_preset_quality_label(preset)), ext)
+}
+
 /// Computes the next sequential export path in `exports_dir` with quality label:
 /// `Clip Nr <N> - YYYY-MM-DD HH-MM-SS (<Quality>).mp4`.
 pub(crate) fn next_export_clip_path(exports_dir: &Path, preset: &str) -> PathBuf {
-    next_numbered_clip_path(exports_dir, Some(export_preset_quality_label(preset)))
+    next_export_clip_path_with_ext(exports_dir, preset, "mp4")
 }
 
 /// Trims and exports a clip using lossless stream copy (when no studio edits are active)
@@ -2414,6 +2456,12 @@ mod tests {
         let n6 = p6.file_name().unwrap().to_str().unwrap();
         assert!(n6.starts_with("Clip Nr 6 - "));
         assert!(n6.ends_with(" (Discord 25MB).mp4"));
+
+        fs::write(dir.join("Clip Nr 6 - 2026-12-21 10-00-01.mkv"), b"test").expect("write clip 6");
+        let p7 = next_export_clip_path_with_ext(&dir, "high_quality", "mp3");
+        let n7 = p7.file_name().unwrap().to_str().unwrap();
+        assert!(n7.starts_with("Clip Nr 7 - "));
+        assert!(n7.ends_with(" (Hohe Qualitaet).mp3"));
 
         let _ = fs::remove_dir_all(&dir);
     }

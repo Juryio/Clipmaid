@@ -590,10 +590,22 @@ export interface ExportTimelineTransition {
   duration_sec: number;
 }
 
+export type ExportVideoFormat = "mp4" | "mkv" | "webm" | "mov" | "none";
+export type ExportAudioFormat =
+  | "aac"
+  | "mp3"
+  | "opus"
+  | "flac"
+  | "wav"
+  | "m4a"
+  | "ogg";
+
 export interface TimelineExportPayload {
   project_name: string;
   output_dir_hint?: string;
   preset: "lossless" | "high_quality" | "discord_10mb" | "discord_25mb";
+  video_format?: ExportVideoFormat;
+  audio_format?: ExportAudioFormat;
   in_point_sec?: number;
   out_point_sec?: number;
   canvas: {

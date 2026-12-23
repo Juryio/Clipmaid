@@ -111,10 +111,22 @@ export type StudioExportPreset =
   | "discord_10mb"
   | "discord_25mb";
 
+export type ExportVideoFormat = "mp4" | "mkv" | "webm" | "mov" | "none";
+export type ExportAudioFormat =
+  | "aac"
+  | "mp3"
+  | "opus"
+  | "flac"
+  | "wav"
+  | "m4a"
+  | "ogg";
+
 export interface TimelineExportPayload {
   project_name: string;
   output_dir_hint?: string;
   preset: StudioExportPreset;
+  video_format?: ExportVideoFormat;
+  audio_format?: ExportAudioFormat;
   in_point_sec?: number;
   out_point_sec?: number;
   canvas: {
@@ -138,6 +150,8 @@ export type TextRasterizerCallback = (
 
 export interface BuildExportPayloadOptions {
   preset: StudioExportPreset;
+  videoFormat?: ExportVideoFormat;
+  audioFormat?: ExportAudioFormat;
   outputDirHint?: string;
   inPointSec?: number | null;
   outPointSec?: number | null;
@@ -619,6 +633,9 @@ export async function buildTimelineExportPayload(
         }
 
         case "text": {
+          if (options.videoFormat === "none") {
+            continue;
+          }
           if (!options.rasterizeTextClip) {
             throw new Error(
               `Text clip "${clip.id}" requires a rasterizeTextClip callback for export.`,
@@ -714,6 +731,8 @@ export async function buildTimelineExportPayload(
     project_name: project.name,
     output_dir_hint: options.outputDirHint,
     preset: options.preset,
+    video_format: options.videoFormat,
+    audio_format: options.audioFormat,
     in_point_sec:
       options.inPointSec !== undefined && options.inPointSec !== null
         ? rangeStart
