@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <title>Clipmaid — Save Clip</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+        font-size: 12px;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 12px 16px;
+        background: #2d2d2d;
+        color: #d8d8d8;
+      }
+      .sdpi-item {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 10px;
+      }
+      label {
+        width: 96px;
+        flex-shrink: 0;
+        color: #b5b5b5;
+      }
+      select,
+      input {
+        flex: 1;
+        min-width: 0;
+        height: 26px;
+        padding: 0 8px;
+        border: 1px solid #454545;
+        border-radius: 4px;
+        background: #1f1f1f;
+        color: #f0f0f0;
+        font-size: 12px;
+      }
+      select:focus,
+      input:focus {
+        outline: none;
+        border-color: #38bdf8;
+      }
+      .hint {
+        margin-top: 6px;
+        font-size: 11px;
+        color: #9a9a9a;
+        line-height: 1.4;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="sdpi-item">
+      <label for="durationSec">Clip-Länge</label>
+      <select id="durationSec">
+        <option value="0">Standard (Clipmaid)</option>
+        <option value="15">15 Sekunden</option>
+        <option value="30">30 Sekunden</option>
+        <option value="60">60 Sekunden</option>
+        <option value="120">2 Minuten</option>
+        <option value="300">5 Minuten</option>
+      </select>
+    </div>
+
+    <div class="sdpi-item">
+      <label for="port">API-Port</label>
+      <input
+        id="port"
+        type="number"
+        min="1024"
+        max="65535"
+        step="1"
+        placeholder="47621"
+      />
+    </div>
+
+    <div class="hint">
+      Verbindet sich lokal mit Clipmaid (<code>127.0.0.1</code>). Den Port nur
+      ändern, wenn er abweichend konfiguriert wurde.
+    </div>
+
+    <script>
+      let websocket = null;
+      let actionUuid = "";
+      let currentSettings = { durationSec: 0, port: 47621 };
+
+      const durationEl = document.getElementById("durationSec");
+      const portEl = document.getElementById("port");
+
+      function applySettingsToUi(settings) {
+        const duration = Number(settings?.durationSec ?? 0);
+        durationEl.value = [0, 15, 30, 60, 120, 300].includes(duration)
+          ? String(duration)
+          : "0";
+        const port = Number(settings?.port ?? 47621);
+        portEl.value =
+          Number.isInteger(port) && port >= 1024 && port <= 65535
+            ? String(port)
+            : "47621";
+      }
+
+      function saveSettings() {
+        const rawPort = Number(portEl.value);
+        const port =
+          Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+            ? rawPort
+            : 47621;
+        currentSettings = {
+          durationSec: Number(durationEl.value) || 0,
+          port,
+        };
+        if (websocket && websocket.readyState === WebSocket.OPEN) {
+          websocket.send(
+            JSON.stringify({
+              event: "setSettings",
+              context: actionUuid,
+              payload: currentSettings,
+            }),
+          );
+        }
+      }
+
+      durationEl.addEventListener("change", saveSettings);
+      portEl.addEventListener("change", saveSettings);
+
+      window.connectElgatoStreamDeckSocket = function (
+        inPort,
+        inPropertyInspectorUUID,
+        inRegisterEvent,
+        _inInfo,
+        inActionInfo,
+      ) {
+        actionUuid = inPropertyInspectorUUID;
+        try {
+          const actionInfo = JSON.parse(inActionInfo || "{}");
+          currentSettings = actionInfo?.payload?.settings || currentSettings;
+          applySettingsToUi(currentSettings);
+        } catch {
+          applySettingsToUi(currentSettings);
+        }
+
+        websocket = new WebSocket(`ws://127.0.0.1:${inPort}`);
+        websocket.onopen = function () {
+          websocket.send(
+            JSON.stringify({
+              event: inRegisterEvent,
+              uuid: inPropertyInspectorUUID,
+            }),
+          );
+        };
+        websocket.onmessage = function (evt) {
+          try {
+            const msg = JSON.parse(evt.data);
+            if (msg.event === "didReceiveSettings") {
+              currentSettings = msg?.payload?.settings || {};
+              applySettingsToUi(currentSettings);
+            }
+          } catch {
+            // ignore malformed messages
+          }
+        };
+      };
+    </script>
+  </body>
+</html>

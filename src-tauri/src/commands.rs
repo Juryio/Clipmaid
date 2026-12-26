@@ -48,6 +48,7 @@ pub struct AppState {
     pub manual_recorder: Arc<Mutex<ManualRecorder>>,
     pub hotkeys: Arc<Mutex<HotkeysManager>>,
     pub autoclip: Arc<Mutex<AutoClipManager>>,
+    pub streamdeck: Arc<Mutex<crate::streamdeck::StreamDeckServer>>,
     pub cache_dir: Arc<Mutex<PathBuf>>,
     pub allowed_media_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -62,6 +63,7 @@ impl Default for AppState {
             manual_recorder: Arc::new(Mutex::new(ManualRecorder::new())),
             hotkeys: Arc::new(Mutex::new(HotkeysManager::new())),
             autoclip: Arc::new(Mutex::new(AutoClipManager::new())),
+            streamdeck: Arc::new(Mutex::new(crate::streamdeck::StreamDeckServer::new())),
             cache_dir: Arc::new(Mutex::new(
                 std::env::temp_dir().join("clipmaid_editor"),
             )),

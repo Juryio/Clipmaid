@@ -1,0 +1,122 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.clipmaid.streamdeck",
+  "Name": "Clipmaid",
+  "Version": "1.0.0.0",
+  "Author": "Clipmaid",
+  "Description": "Control Clipmaid from your Elgato Stream Deck: save instant replay clips, toggle recording, arm replay buffer, mute mic, and capture 4K screenshots.",
+  "Category": "Clipmaid",
+  "CategoryIcon": "imgs/plugin/category-icon",
+  "Icon": "imgs/plugin/marketplace",
+  "CodePath": "bin/plugin.js",
+  "SDKVersion": 3,
+  "Software": {
+    "MinimumVersion": "7.1"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Nodejs": {
+    "Version": "24",
+    "Debug": "enabled"
+  },
+  "Actions": [
+    {
+      "UUID": "com.clipmaid.streamdeck.save-clip",
+      "Name": "Save Clip",
+      "Tooltip": "Save an instant replay clip in Clipmaid",
+      "Icon": "imgs/actions/save-clip/icon",
+      "PropertyInspectorPath": "ui/save-clip.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Image": "imgs/actions/save-clip/key",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.clipmaid.streamdeck.toggle-recording",
+      "Name": "Toggle Recording",
+      "Tooltip": "Start or stop manual screen recording in Clipmaid",
+      "Icon": "imgs/actions/toggle-recording/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Name": "Idle",
+          "Image": "imgs/actions/toggle-recording/key-off",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Name": "Recording",
+          "Image": "imgs/actions/toggle-recording/key-on",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.clipmaid.streamdeck.toggle-replay",
+      "Name": "Toggle Replay Buffer",
+      "Tooltip": "Arm or disarm the Clipmaid replay buffer",
+      "Icon": "imgs/actions/toggle-replay/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Name": "Off",
+          "Image": "imgs/actions/toggle-replay/key-off",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Name": "Armed",
+          "Image": "imgs/actions/toggle-replay/key-on",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.clipmaid.streamdeck.toggle-mic",
+      "Name": "Toggle Mic Mute",
+      "Tooltip": "Mute or unmute your microphone in Clipmaid",
+      "Icon": "imgs/actions/toggle-mic/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Name": "Mic Live",
+          "Image": "imgs/actions/toggle-mic/key-live",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Name": "Mic Muted",
+          "Image": "imgs/actions/toggle-mic/key-muted",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.clipmaid.streamdeck.screenshot",
+      "Name": "Take Screenshot",
+      "Tooltip": "Capture a 4K screenshot in Clipmaid",
+      "Icon": "imgs/actions/screenshot/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Image": "imgs/actions/screenshot/key",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    }
+  ]
+}
