@@ -36,6 +36,10 @@ fn default_screenshot_hotkey() -> String {
     "F9".to_string()
 }
 
+fn default_bookmark_hotkey() -> String {
+    "Alt+B".to_string()
+}
+
 fn default_ui_theme() -> String {
     "arctic".to_string()
 }
@@ -394,6 +398,8 @@ pub struct ClipmaidSettings {
     pub recording_hotkey: String,
     #[serde(default = "default_screenshot_hotkey")]
     pub screenshot_hotkey: String,
+    #[serde(default = "default_bookmark_hotkey")]
+    pub bookmark_hotkey: String,
     #[serde(default = "default_ui_theme")]
     pub ui_theme: String,
     #[serde(default = "default_ui_font")]
@@ -441,6 +447,7 @@ impl Default for ClipmaidSettings {
             clip_hotkeys: default_clip_hotkeys(),
             recording_hotkey: default_recording_hotkey(),
             screenshot_hotkey: default_screenshot_hotkey(),
+            bookmark_hotkey: default_bookmark_hotkey(),
             ui_theme: default_ui_theme(),
             ui_font: default_ui_font(),
             overlay_position: default_overlay_position(),
@@ -477,6 +484,8 @@ pub struct ClipUserMetadata {
     pub track_volumes: HashMap<String, u32>,
     #[serde(default)]
     pub track_mutes: HashMap<String, bool>,
+    #[serde(default)]
+    pub bookmarks: Vec<f64>,
 }
 
 pub type MetadataStore = HashMap<String, ClipUserMetadata>;
@@ -893,6 +902,7 @@ mod tests {
             }],
             recording_hotkey: "Ctrl+R".to_string(),
             screenshot_hotkey: "F10".to_string(),
+            bookmark_hotkey: "Alt+B".to_string(),
             ui_theme: "cyber".to_string(),
             ui_font: "esports".to_string(),
             overlay_position: "top-left".to_string(),
@@ -936,6 +946,7 @@ mod tests {
                 audio_track_roles: vec!["game".to_string(), "mic".to_string()],
                 track_volumes: HashMap::new(),
                 track_mutes: HashMap::new(),
+                bookmarks: Vec::new(),
             },
         );
 

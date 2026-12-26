@@ -22,6 +22,7 @@ import type {
   StorageStats,
   TimelineExportPayload,
   TrimExportRequest,
+  UpdateCheckResult,
   UpdateClipMetadataRequest,
   WaveformLodData,
 } from "../types/clipmaid";
@@ -468,6 +469,43 @@ export async function revealFileInExplorer(filePath: string): Promise<boolean> {
   if (!isTauri()) return false;
   try {
     await invoke<void>("reveal_file", { filePath });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function copyFileToClipboard(filePath: string): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    return await invoke<boolean>("copy_file_to_clipboard", { filePath });
+  } catch {
+    return false;
+  }
+}
+
+export async function triggerAddBookmark(): Promise<number | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<number>("add_bookmark");
+  } catch {
+    return null;
+  }
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<UpdateCheckResult>("check_for_updates");
+  } catch {
+    return null;
+  }
+}
+
+export async function openReleaseUrl(url: string): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    await invoke<void>("open_release_url", { url });
     return true;
   } catch {
     return false;

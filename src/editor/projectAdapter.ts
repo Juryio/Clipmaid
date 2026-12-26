@@ -192,6 +192,21 @@ export function clipItemToInitialProject(
     },
   });
 
+  const bookmarks = (clip.bookmarks ?? []).filter(
+    (sec) => Number.isFinite(sec) && sec >= trimStart && sec <= trimEnd,
+  );
+  if (bookmarks.length > 0) {
+    project = {
+      ...project,
+      markers: bookmarks.map((sec, idx) => ({
+        id: `bm_${idx}`,
+        timeSec: snapToFrame(sec - trimStart, fps),
+        label: "Highlight",
+        color: "cyan" as const,
+      })),
+    };
+  }
+
   return project;
 }
 
@@ -246,6 +261,15 @@ export function projectToMetadataPatch(
     if (mutes["game"] !== undefined) patch.game_muted = mutes["game"];
     if (mutes["chat"] !== undefined) patch.chat_muted = mutes["chat"];
     if (mutes["mic"] !== undefined) patch.mic_muted = mutes["mic"];
+  }
+
+  if (project.markers && project.markers.length > 0) {
+    const offset = primaryVideo?.sourceIn ?? 0;
+    patch.bookmarks = project.markers
+      .map((m) => Number((m.timeSec + offset).toFixed(3)))
+      .filter((sec) => Number.isFinite(sec) && sec >= 0);
+  } else {
+    patch.bookmarks = [];
   }
 
   return patch;

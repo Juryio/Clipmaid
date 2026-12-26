@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   Camera,
   Copy,
+  Download,
   Minus,
   PanelRight,
   Search,
@@ -16,7 +17,7 @@ import {
   toggleMaximizeAppWindow,
 } from "../services/tauriBridge";
 import { formatSessionClock } from "../utils/format";
-import type { CaptureStatus } from "../types/clipmaid";
+import type { CaptureStatus, UpdateCheckResult } from "../types/clipmaid";
 
 interface TopBarProps {
   captureStatus: CaptureStatus | null;
@@ -33,6 +34,8 @@ interface TopBarProps {
   onSearchChange: (value: string) => void;
   showRightPanel: boolean;
   onToggleRightPanel: () => void;
+  updateInfo?: UpdateCheckResult | null;
+  onOpenUpdate?: (url: string) => void;
 }
 
 export function TopBar({
@@ -50,6 +53,8 @@ export function TopBar({
   onSearchChange,
   showRightPanel,
   onToggleRightPanel,
+  updateInfo,
+  onOpenUpdate,
 }: TopBarProps) {
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -172,6 +177,18 @@ export function TopBar({
           />
         </div>
 
+        {updateInfo?.update_available && onOpenUpdate && (
+          <button
+            type="button"
+            onClick={() => onOpenUpdate(updateInfo.release_url)}
+            title={`Neue Version v${updateInfo.latest_version} auf GitHub herunterladen`}
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-accent bg-accent-soft px-2.5 text-xs font-medium text-accent transition-colors hover:bg-paper-3"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Update v{updateInfo.latest_version}</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleRightPanel}
@@ -220,8 +237,8 @@ export function TopBar({
           <button
             type="button"
             onClick={() => void closeAppWindow()}
-            title="Schließen"
-            aria-label="Clipmaid schließen"
+            title="In den System-Tray minimieren"
+            aria-label="In den System-Tray minimieren"
             className="flex h-8 w-8 items-center justify-center rounded-xl text-muted transition-colors hover:bg-error hover:text-accent-ink"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />

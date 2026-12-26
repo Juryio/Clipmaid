@@ -49,6 +49,7 @@ pub struct AppState {
     pub hotkeys: Arc<Mutex<HotkeysManager>>,
     pub autoclip: Arc<Mutex<AutoClipManager>>,
     pub streamdeck: Arc<Mutex<crate::streamdeck::StreamDeckServer>>,
+    pub pending_bookmarks: Arc<Mutex<Vec<u64>>>,
     pub cache_dir: Arc<Mutex<PathBuf>>,
     pub allowed_media_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -64,6 +65,7 @@ impl Default for AppState {
             hotkeys: Arc::new(Mutex::new(HotkeysManager::new())),
             autoclip: Arc::new(Mutex::new(AutoClipManager::new())),
             streamdeck: Arc::new(Mutex::new(crate::streamdeck::StreamDeckServer::new())),
+            pending_bookmarks: Arc::new(Mutex::new(Vec::new())),
             cache_dir: Arc::new(Mutex::new(
                 std::env::temp_dir().join("clipmaid_editor"),
             )),
@@ -115,6 +117,7 @@ pub struct ClipRecord {
     pub audio_track_roles: Vec<String>,
     pub track_volumes: HashMap<String, u32>,
     pub track_mutes: HashMap<String, bool>,
+    pub bookmarks: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -135,6 +138,8 @@ pub struct UpdateClipMetadataRequest {
     pub mic_muted: Option<bool>,
     pub track_volumes: Option<HashMap<String, u32>>,
     pub track_mutes: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub bookmarks: Option<Vec<f64>>,
 }
 
 fn default_volume_pct() -> u32 {
@@ -702,6 +707,9 @@ fn build_clip_record(
             .unwrap_or_default(),
         track_mutes: user_meta
             .map(|m| m.track_mutes.clone())
+            .unwrap_or_default(),
+        bookmarks: user_meta
+            .map(|m| m.bookmarks.clone())
             .unwrap_or_default(),
     };
 
@@ -1694,6 +1702,14 @@ pub fn update_clip_metadata(
         }
         entry.track_mutes = mutes;
     }
+    if let Some(bookmarks) = request.bookmarks {
+        let mut cleaned: Vec<f64> = bookmarks
+            .into_iter()
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .collect();
+        cleaned.sort_by(|a, b| a.total_cmp(b));
+        entry.bookmarks = cleaned;
+    }
 
     let updated = entry.clone();
     settings::save_metadata(&meta_guard)?;
@@ -2072,6 +2088,32 @@ pub async fn toggle_mic_mute(state: State<'_, AppState>) -> Result<CaptureStatus
     .map_err(|e| format!("Failed to toggle microphone mute: {e}"))?
 }
 
+pub fn extract_relative_bookmarks(
+    timestamps: &[u64],
+    clip_start_epoch: u64,
+    clip_duration_sec: f64,
+) -> Vec<f64> {
+    if clip_duration_sec <= 0.0 || !clip_duration_sec.is_finite() {
+        return Vec::new();
+    }
+    let clip_end_epoch = clip_start_epoch.saturating_add(clip_duration_sec.ceil() as u64);
+    let mut rel: Vec<f64> = timestamps
+        .iter()
+        .copied()
+        .filter(|&ts| ts >= clip_start_epoch && ts <= clip_end_epoch)
+        .map(|ts| (ts - clip_start_epoch) as f64)
+        .collect();
+    rel.sort_by(|a, b| a.total_cmp(b));
+
+    let mut deduped: Vec<f64> = Vec::with_capacity(rel.len());
+    for t in rel {
+        if deduped.last().is_none_or(|prev| (t - *prev).abs() > 0.5) {
+            deduped.push(t);
+        }
+    }
+    deduped
+}
+
 pub(crate) fn finalize_recorded_file(
     saved_path: &Path,
     clips_dir: &Path,
@@ -2079,6 +2121,7 @@ pub(crate) fn finalize_recorded_file(
     category: &str,
     badge: String,
     audio_roles: Vec<String>,
+    bookmarks: Vec<f64>,
     meta_arc: &Arc<Mutex<MetadataStore>>,
     probe_cache_arc: &Arc<Mutex<ProbeCacheStore>>,
 ) -> Result<ClipRecord, String> {
@@ -2098,6 +2141,7 @@ pub(crate) fn finalize_recorded_file(
                 trim_end_sec: None,
                 badges: vec![badge],
                 audio_track_roles: audio_roles,
+                bookmarks,
                 ..Default::default()
             },
         );
@@ -2199,6 +2243,16 @@ pub async fn save_replay_clip(
     } else {
         "desktop"
     };
+    let end_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let start_epoch = end_epoch.saturating_sub(u64::from(clip_duration));
+    let clip_bookmarks = state
+        .pending_bookmarks
+        .lock()
+        .map(|guard| extract_relative_bookmarks(&guard, start_epoch, f64::from(clip_duration)))
+        .unwrap_or_default();
 
     let record = tauri::async_runtime::spawn_blocking(move || {
         let saved_path = capture::ReplayBufferManager::execute_prepared_clip_save(&prepared)?;
@@ -2213,6 +2267,7 @@ pub async fn save_replay_clip(
             category,
             hotkey_badge,
             prepared.audio_roles,
+            clip_bookmarks,
             &meta_arc,
             &probe_cache_arc,
         )
@@ -2274,14 +2329,30 @@ pub async fn stop_manual_recording(
     let probe_cache_arc = Arc::clone(&state.probe_cache);
     let settings_for_notify = current_settings.clone();
 
+    let pending_bookmarks_arc = Arc::clone(&state.pending_bookmarks);
     let record = tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
-        let (saved_path, audio_roles, game_label, is_game) = {
+        let (started_at_opt, saved_path, audio_roles, game_label, is_game) = {
             let mut recorder = recorder_arc
                 .lock()
                 .map_err(|_| "Failed to acquire recorder lock".to_string())?;
-            recorder.stop()?
+            let started_at_opt = recorder.status().started_at_epoch_secs;
+            let (saved_path, audio_roles, game_label, is_game) = recorder.stop()?;
+            (started_at_opt, saved_path, audio_roles, game_label, is_game)
         };
+        let end_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let clip_bookmarks = started_at_opt
+            .and_then(|start| {
+                let dur = end_epoch.saturating_sub(start) as f64;
+                pending_bookmarks_arc
+                    .lock()
+                    .ok()
+                    .map(|guard| extract_relative_bookmarks(&guard, start, dur))
+            })
+            .unwrap_or_default();
 
         let category = if is_game { "gaming" } else { "desktop" };
         finalize_recorded_file(
@@ -2291,6 +2362,7 @@ pub async fn stop_manual_recording(
             category,
             "Aufnahme".to_string(),
             audio_roles,
+            clip_bookmarks,
             &meta_arc,
             &probe_cache_arc,
         )
@@ -2361,6 +2433,211 @@ pub async fn take_screenshot(
     );
 
     Ok(result)
+}
+
+#[tauri::command]
+pub fn add_bookmark(app_handle: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    {
+        let mut guard = state
+            .pending_bookmarks
+            .lock()
+            .map_err(|_| "Failed to acquire bookmarks lock".to_string())?;
+        guard.push(now);
+        guard.retain(|ts| now.saturating_sub(*ts) <= 1200);
+    }
+
+    let current_settings = state
+        .settings
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if current_settings.sound_enabled {
+        sound::play_sound(SoundKind::Screenshot);
+    }
+    notify::show_overlay(
+        &app_handle,
+        &current_settings,
+        "Lesezeichen gesetzt!",
+        "Highlight markiert · wird im Clip gespeichert",
+        "clip",
+    );
+    Ok(now)
+}
+
+#[tauri::command]
+pub async fn copy_file_to_clipboard(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let validated = validate_state_media_path(&file_path, &state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $list = New-Object System.Collections.Specialized.StringCollection; [void]$list.Add($env:CLIPMAID_CLIP_FILE); [System.Windows.Forms.Clipboard]::SetFileDropList($list)";
+            let status = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script])
+                .env("CLIPMAID_CLIP_FILE", &validated)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            Ok(status.is_ok_and(|s| s.success()))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = validated;
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to copy file to clipboard: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+}
+
+const GITHUB_REPO_PREFIX: &str = "https://github.com/Juryio/Clipmaid/";
+const GITHUB_RELEASES_FALLBACK: &str = "https://github.com/Juryio/Clipmaid/releases";
+const GITHUB_LATEST_RELEASE_API: &str = "https://api.github.com/repos/Juryio/Clipmaid/releases/latest";
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_triplet(current), parse_semver_triplet(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+pub fn parse_github_release_json(body: &str, current_version: &str) -> Result<UpdateCheckResult, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    let raw_tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing tag_name in release response".to_string())?;
+    let latest_version = raw_tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let raw_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let release_url = if raw_url.starts_with(GITHUB_REPO_PREFIX)
+        && !raw_url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        raw_url.to_string()
+    } else {
+        GITHUB_RELEASES_FALLBACK.to_string()
+    };
+    let release_notes: String = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(600)
+        .collect();
+
+    Ok(UpdateCheckResult {
+        current_version: current_version.to_string(),
+        update_available: is_newer_version(current_version, &latest_version),
+        latest_version,
+        release_url,
+        release_notes,
+    })
+}
+
+fn no_update_fallback(current_version: &str) -> UpdateCheckResult {
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version: current_version.to_string(),
+        update_available: false,
+        release_url: GITHUB_RELEASES_FALLBACK.to_string(),
+        release_notes: String::new(),
+    }
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let curl_bin = if cfg!(target_os = "windows") {
+            "curl.exe"
+        } else {
+            "curl"
+        };
+        let mut cmd = std::process::Command::new(curl_bin);
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "6",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Clipmaid",
+            GITHUB_LATEST_RELEASE_API,
+        ]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(output) = cmd.output() else {
+            return no_update_fallback(&current);
+        };
+        if !output.status.success() {
+            return no_update_fallback(&current);
+        }
+        let body = String::from_utf8_lossy(&output.stdout);
+        parse_github_release_json(&body, &current).unwrap_or_else(|_| no_update_fallback(&current))
+    })
+    .await
+    .map_err(|e| format!("Update check task failed: {e}"))
+}
+
+#[tauri::command]
+pub fn open_release_url(url: String) -> Result<(), String> {
+    if !url.starts_with(GITHUB_REPO_PREFIX)
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Ungültige Release-URL.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("explorer")
+            .arg(&url)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Link konnte nicht geöffnet werden: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = url;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3179,5 +3456,43 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_and_deduplicates_relative_bookmarks() {
+        let raw = vec![90, 100, 112, 112, 159, 160, 161, 200];
+        let out = extract_relative_bookmarks(&raw, 100, 60.0);
+        assert_eq!(out, vec![0.0, 12.0, 59.0, 60.0]);
+        assert!(extract_relative_bookmarks(&raw, 100, 0.0).is_empty());
+    }
+
+    #[test]
+    fn compares_semver_and_parses_github_release_json() {
+        assert!(is_newer_version("0.2.0", "v0.2.1"));
+        assert!(is_newer_version("0.2.0", "0.3.0-beta.1"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.3.0", "0.2.9"));
+        assert!(!is_newer_version("0.2.0", "invalid"));
+
+        let newer = parse_github_release_json(
+            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/Juryio/Clipmaid/releases/tag/v0.3.0","body":"New release"}"#,
+            "0.2.0",
+        )
+        .expect("valid release JSON");
+        assert!(newer.update_available);
+        assert_eq!(newer.latest_version, "0.3.0");
+        assert_eq!(
+            newer.release_url,
+            "https://github.com/Juryio/Clipmaid/releases/tag/v0.3.0"
+        );
+
+        let evil = parse_github_release_json(
+            r#"{"tag_name":"v0.3.0","html_url":"https://evil.example/payload","body":"x"}"#,
+            "0.2.0",
+        )
+        .expect("evil URL should fall back safely");
+        assert_eq!(evil.release_url, GITHUB_RELEASES_FALLBACK);
+
+        assert!(parse_github_release_json("{}", "0.2.0").is_err());
     }
 }

@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Stream Deck Plugin
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Download FFmpeg & FFprobe sidecars
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-essentials.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          $binDir = "src-tauri/binaries"
+
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+          $ffmpeg = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+
+          if (-not $ffmpeg -or -not $ffprobe) {
+            throw "Failed to locate ffmpeg.exe or ffprobe.exe in downloaded archive."
+          }
+
+          Copy-Item -Path $ffmpeg.FullName -Destination (Join-Path $binDir "ffmpeg.exe") -Force
+          Copy-Item -Path $ffprobe.FullName -Destination (Join-Path $binDir "ffprobe.exe") -Force
+
+          if (-not (Test-Path "$binDir/ffmpeg.exe") -or -not (Test-Path "$binDir/ffprobe.exe")) {
+            throw "FFmpeg sidecars missing after copy."
+          }
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify frontend (typecheck, lint, test)
+        run: |
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Clipmaid Windows NSIS installer
+        run: |
+          pnpm tauri build --bundles nsis
+          $installers = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue
+          if (-not $installers) {
+            throw "No NSIS setup executable was generated."
+          }
+          $installers | Format-Table Name, Length
+
+      - name: Build, validate & pack Stream Deck plugin
+        working-directory: streamdeck-plugin
+        run: |
+          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm run test
+          pnpm run validate
+          pnpm run pack
+          if (-not (Test-Path "dist/com.clipmaid.streamdeck.streamDeckPlugin")) {
+            throw "Stream Deck plugin package missing after pack."
+          }
+
+      - name: Upload Clipmaid installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipmaid-windows-nsis
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+      - name: Upload Stream Deck plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipmaid-streamdeck-plugin
+          path: streamdeck-plugin/dist/com.clipmaid.streamdeck.streamDeckPlugin
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            streamdeck-plugin/dist/com.clipmaid.streamdeck.streamDeckPlugin

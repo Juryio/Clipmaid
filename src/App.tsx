@@ -20,7 +20,9 @@ import { TopBar } from "./components/TopBar";
 import { isTauri } from "@tauri-apps/api/core";
 import {
   captureFrameSnapshot,
+  checkForUpdates,
   cleanupOldClips,
+  copyFileToClipboard,
   deleteClipFile,
   deleteScreenshotFile,
   exportTimelineProject,
@@ -38,6 +40,7 @@ import {
   onAutoClipSaved,
   onGlobalHotkey,
   openClipsFolderInExplorer,
+  openReleaseUrl,
   persistSettings,
   pickClipsFolder,
   pickCustomSoundFile,
@@ -52,6 +55,7 @@ import {
   testNotificationOverlay,
   toAssetUrl,
   toggleMicMute,
+  triggerAddBookmark,
   trimAndExportClip,
   updateClipMetadata,
 } from "./services/tauriBridge";
@@ -75,6 +79,7 @@ import type {
   TimelineExportPayload,
   ToastMessage,
   TrimExportRequest,
+  UpdateCheckResult,
   UpdateClipMetadataRequest,
 } from "./types/clipmaid";
 import {
@@ -136,6 +141,7 @@ function clipRecordToItem(record: ClipRecord): ClipItem {
     micMuted: record.mic_muted ?? false,
     trackVolumes: record.track_volumes ?? {},
     trackMutes: record.track_mutes ?? {},
+    bookmarks: record.bookmarks ?? [],
   };
 }
 
@@ -161,6 +167,7 @@ function formatErrorMessage(err: unknown): string {
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [settings, setSettings] = useState<ClipmaidSettings>(DEFAULT_SETTINGS);
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
@@ -338,6 +345,9 @@ export default function App() {
   // Load Tauri backend info, settings, monitors, audio devices, drives, capture status, and clips on mount
   useEffect(() => {
     void fetchAppInfo().then(setAppInfo);
+    void checkForUpdates().then((info) => {
+      if (info?.update_available) setUpdateInfo(info);
+    });
     void fetchSettings().then(setSettings);
     void refreshMonitors(true);
     void refreshAudio();
@@ -552,12 +562,20 @@ export default function App() {
     }
   }, [pushToast]);
 
+  const handleAddBookmark = useCallback(async () => {
+    const ts = await triggerAddBookmark();
+    if (ts !== null) {
+      pushToast("Lesezeichen gesetzt · wird im Clip markiert", "success");
+    }
+  }, [pushToast]);
+
   const hotkeyHandlersRef = useRef({
     saveClip: handleSaveReplayClip,
     toggleReplayBuffer: handleToggleArmed,
     toggleMicMute: handleToggleMicMute,
     toggleManualRecording: handleToggleManualRecording,
     takeScreenshot: handleTakeScreenshot,
+    addBookmark: handleAddBookmark,
   });
 
   useEffect(() => {
@@ -567,6 +585,7 @@ export default function App() {
       toggleMicMute: handleToggleMicMute,
       toggleManualRecording: handleToggleManualRecording,
       takeScreenshot: handleTakeScreenshot,
+      addBookmark: handleAddBookmark,
     };
   }, [
     handleSaveReplayClip,
@@ -574,6 +593,7 @@ export default function App() {
     handleToggleManualRecording,
     handleToggleMicMute,
     handleTakeScreenshot,
+    handleAddBookmark,
   ]);
 
   // Native Windows global hotkeys (work even while fullscreen games have focus)
@@ -598,6 +618,8 @@ export default function App() {
         void hotkeyHandlersRef.current.toggleManualRecording();
       } else if (action === "take_screenshot") {
         void hotkeyHandlersRef.current.takeScreenshot();
+      } else if (action === "add_bookmark") {
+        void hotkeyHandlersRef.current.addBookmark();
       }
     }).then((fn) => {
       if (active) {
@@ -727,7 +749,17 @@ export default function App() {
     }
   };
 
-  const handleShareClip = (clip: ClipItem) => {
+  const handleShareClip = async (clip: ClipItem) => {
+    if (clip.filePath) {
+      const copied = await copyFileToClipboard(clip.filePath);
+      if (copied) {
+        pushToast(
+          `Clip in Zwischenablage kopiert (Strg+V in Discord): "${clip.title}"`,
+          "success",
+        );
+        return;
+      }
+    }
     const shareText = clip.filePath ?? clip.title;
     if (navigator.clipboard) {
       void navigator.clipboard.writeText(shareText).catch(() => {});
@@ -862,11 +894,15 @@ export default function App() {
       try {
         const result = await exportTimelineProject(timelinePayload);
         const replaced = await maybeDeleteOriginal(result.output_path);
+        const copied = await copyFileToClipboard(result.output_path);
         await refreshLibrary();
+        const exportMsg = replaced
+          ? `Export abgeschlossen (Original ersetzt): ${result.file_name}`
+          : copied
+            ? `Export fertig & in Zwischenablage (Strg+V in Discord): ${result.file_name}`
+            : `Export abgeschlossen: ${result.file_name}`;
         pushToast(
-          replaced
-            ? `Export abgeschlossen (Original ersetzt): ${result.file_name}`
-            : `Export abgeschlossen: ${result.file_name}`,
+          exportMsg,
           "success",
           {
             label: "Im Ordner anzeigen",
@@ -916,11 +952,15 @@ export default function App() {
         flip_h: params.flipH,
       });
       const replaced = await maybeDeleteOriginal(result.output_path);
+      const copied = await copyFileToClipboard(result.output_path);
       await refreshLibrary();
+      const exportMsg = replaced
+        ? `Export abgeschlossen (Original ersetzt): ${result.file_name}`
+        : copied
+          ? `Export fertig & in Zwischenablage (Strg+V in Discord): ${result.file_name}`
+          : `Export abgeschlossen: ${result.file_name}`;
       pushToast(
-        replaced
-          ? `Export abgeschlossen (Original ersetzt): ${result.file_name}`
-          : `Export abgeschlossen: ${result.file_name}`,
+        exportMsg,
         "success",
         {
           label: "Im Ordner anzeigen",
@@ -1119,6 +1159,8 @@ export default function App() {
           onSearchChange={setSearchQuery}
           showRightPanel={showRightPanel}
           onToggleRightPanel={() => setShowRightPanel((v) => !v)}
+          updateInfo={updateInfo}
+          onOpenUpdate={(url) => void openReleaseUrl(url)}
         />
 
         <div className="flex min-h-0 flex-1 overflow-hidden">

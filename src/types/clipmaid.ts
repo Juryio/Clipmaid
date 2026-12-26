@@ -67,6 +67,14 @@ export interface AppInfo {
   available_encoders: string[];
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+}
+
 export interface AutoClipTriggerOption {
   id: string;
   label: string;
@@ -127,6 +135,7 @@ export interface ClipmaidSettings {
   clip_hotkeys: ClipHotkeyPreset[];
   recording_hotkey: string;
   screenshot_hotkey: string;
+  bookmark_hotkey: string;
   ui_theme: string;
   ui_font: string;
   overlay_position: string;
@@ -217,6 +226,7 @@ export interface ClipRecord {
   audio_track_roles: string[];
   track_volumes: Record<string, number>;
   track_mutes: Record<string, boolean>;
+  bookmarks?: number[];
 }
 
 export interface UpdateClipMetadataRequest {
@@ -236,6 +246,7 @@ export interface UpdateClipMetadataRequest {
   mic_muted?: boolean;
   track_volumes?: Record<string, number>;
   track_mutes?: Record<string, boolean>;
+  bookmarks?: number[];
 }
 
 export interface ExportSegmentPayload {
@@ -389,6 +400,7 @@ export interface ClipItem {
   micMuted: boolean;
   trackVolumes: Record<string, number>;
   trackMutes: Record<string, boolean>;
+  bookmarks?: number[];
 }
 
 export interface StreakDay {

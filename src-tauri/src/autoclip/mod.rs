@@ -520,6 +520,7 @@ impl TriggerContext {
                 "gaming",
                 badge,
                 audio_roles,
+                Vec::new(),
                 &meta_arc,
                 &probe_cache_arc,
             ) {

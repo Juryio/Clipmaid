@@ -1,4 +1,6 @@
-use tauri::Manager;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager};
 
 pub mod autoclip;
 pub mod capture;
@@ -15,16 +17,17 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(commands::AppState::default())
         .on_window_event(|window, event| {
-            if window.label() == "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-                )
-            {
-                if let Some(overlay) = window.app_handle().get_webview_window("overlay") {
-                    let _ = overlay.destroy();
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    // Minimize to system tray instead of exiting so background clipping keeps running.
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if matches!(event, tauri::WindowEvent::Destroyed) {
+                    if let Some(overlay) = window.app_handle().get_webview_window("overlay") {
+                        let _ = overlay.destroy();
+                    }
+                    window.app_handle().exit(0);
                 }
-                window.app_handle().exit(0);
             }
         })
         .setup(|app| {
@@ -90,6 +93,77 @@ pub fn run() {
                 let _ = win.set_focus();
             }
 
+            let show_item = MenuItem::with_id(app, "tray_show", "Clipmaid öffnen", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let clip_item = MenuItem::with_id(app, "tray_clip", "Clip speichern", true, None::<&str>)?;
+            let replay_item = MenuItem::with_id(app, "tray_replay", "Replay-Buffer An/Aus", true, None::<&str>)?;
+            let rec_item = MenuItem::with_id(app, "tray_rec", "Aufnahme Start/Stopp", true, None::<&str>)?;
+            let shot_item = MenuItem::with_id(app, "tray_shot", "4K Screenshot", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "Clipmaid beenden", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &show_item,
+                    &sep1,
+                    &clip_item,
+                    &replay_item,
+                    &rec_item,
+                    &shot_item,
+                    &sep2,
+                    &quit_item,
+                ],
+            )?;
+
+            let _tray = TrayIconBuilder::new()
+                .icon(tauri::include_image!("./icons/icon.png"))
+                .tooltip("Clipmaid — läuft im Hintergrund")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                    "tray_show" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "tray_clip" => {
+                        let _ = app_handle.emit("clipmaid://hotkey", "save_clip");
+                    }
+                    "tray_replay" => {
+                        let _ = app_handle.emit("clipmaid://hotkey", "toggle_desktop_capture");
+                    }
+                    "tray_rec" => {
+                        let _ = app_handle.emit("clipmaid://hotkey", "toggle_manual_recording");
+                    }
+                    "tray_shot" => {
+                        let _ = app_handle.emit("clipmaid://hotkey", "take_screenshot");
+                    }
+                    "tray_quit" => {
+                        if let Some(overlay) = app_handle.get_webview_window("overlay") {
+                            let _ = overlay.destroy();
+                        }
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                })
+                .build(app)?;
+
             if let Ok(overlay) = tauri::WebviewWindowBuilder::new(
                 app,
                 "overlay",
@@ -146,6 +220,10 @@ pub fn run() {
             commands::stop_manual_recording,
             commands::get_manual_recording_status,
             commands::take_screenshot,
+            commands::add_bookmark,
+            commands::copy_file_to_clipboard,
+            commands::check_for_updates,
+            commands::open_release_url,
             commands::install_gsi_config,
             commands::test_auto_clip,
             commands::test_notification_overlay,

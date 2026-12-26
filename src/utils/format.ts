@@ -45,6 +45,7 @@ export const DEFAULT_SETTINGS: ClipmaidSettings = {
   ],
   recording_hotkey: "Alt+R",
   screenshot_hotkey: "F9",
+  bookmark_hotkey: "Alt+B",
   ui_theme: "arctic",
   ui_font: "modern",
   overlay_position: "top-right",

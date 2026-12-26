@@ -453,7 +453,8 @@ export function SettingsView({
       | "mic_mute_hotkey"
       | "desktop_capture_hotkey"
       | "recording_hotkey"
-      | "screenshot_hotkey",
+      | "screenshot_hotkey"
+      | "bookmark_hotkey",
     combo: string,
   ) => {
     const updated = { ...draft, [field]: combo };
@@ -1318,6 +1319,19 @@ export function SettingsView({
                 handleHotkeyUpdate("screenshot_hotkey", combo)
               }
               onClear={() => handleHotkeyUpdate("screenshot_hotkey", "")}
+            />
+
+            <HotkeyRecorder
+              label="Highlight-Lesezeichen"
+              description="Setzt während Aufnahme oder Replay eine Highlight-Marke für den Editor"
+              value={draft.bookmark_hotkey}
+              isRecording={recordingField === "bookmark_hotkey"}
+              onStartRecording={() => setRecordingField("bookmark_hotkey")}
+              onStopRecording={() => setRecordingField(null)}
+              onCapture={(combo) =>
+                handleHotkeyUpdate("bookmark_hotkey", combo)
+              }
+              onClear={() => handleHotkeyUpdate("bookmark_hotkey", "")}
             />
 
             <HotkeyRecorder

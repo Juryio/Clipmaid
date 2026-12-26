@@ -8,6 +8,7 @@ pub enum HotkeyAction {
     ToggleMicMute,
     ToggleManualRecording,
     TakeScreenshot,
+    AddBookmark,
 }
 
 impl HotkeyAction {
@@ -19,6 +20,7 @@ impl HotkeyAction {
             HotkeyAction::ToggleMicMute => "toggle_mic_mute".to_string(),
             HotkeyAction::ToggleManualRecording => "toggle_manual_recording".to_string(),
             HotkeyAction::TakeScreenshot => "take_screenshot".to_string(),
+            HotkeyAction::AddBookmark => "add_bookmark".to_string(),
         }
     }
 }
@@ -280,6 +282,11 @@ mod imp {
         for hk in parse_hotkey_list(&settings.screenshot_hotkey) {
             if seen.insert((hk.modifiers, hk.vk)) {
                 out.push((hk, HotkeyAction::TakeScreenshot));
+            }
+        }
+        for hk in parse_hotkey_list(&settings.bookmark_hotkey) {
+            if seen.insert((hk.modifiers, hk.vk)) {
+                out.push((hk, HotkeyAction::AddBookmark));
             }
         }
         out
