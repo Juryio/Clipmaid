@@ -22,6 +22,9 @@ const PREWARM_AHEAD_SEC = 2.0;
 const DRIFT_DEADBAND_SEC = 0.08;
 const DRIFT_HARD_SEEK_SEC = 0.75;
 const FAST_SEEK_THROTTLE_MS = 35;
+const SEEK_TIMEOUT_MS = 1500;
+const MIN_PLAYBACK_RATE = 0.0625;
+const MAX_PLAYBACK_RATE = 16;
 
 export interface PlaybackEngineCallbacks {
   onTimeUpdate?: (timeSec: number) => void;
@@ -33,6 +36,7 @@ interface SeekGateState {
   isSeeking: boolean;
   pendingSeekTime: number | null;
   lastFastSeekMs: number;
+  timeoutId: ReturnType<typeof setTimeout> | null;
 }
 
 interface PooledMediaSlot<T extends HTMLMediaElement> {
@@ -48,6 +52,8 @@ interface PooledMediaSlot<T extends HTMLMediaElement> {
   onSeekedListener: () => void;
   onLoadedMetadataListener: () => void;
   onLoadedDataListener: () => void;
+  onErrorListener: () => void;
+  onAbortListener: () => void;
 }
 
 interface FreezeFrameCacheEntry {
@@ -66,7 +72,37 @@ function createSeekGate(): SeekGateState {
     isSeeking: false,
     pendingSeekTime: null,
     lastFastSeekMs: 0,
+    timeoutId: null,
   };
+}
+
+function clearSeekTimeout(gate: SeekGateState): void {
+  if (gate.timeoutId !== null) {
+    clearTimeout(gate.timeoutId);
+    gate.timeoutId = null;
+  }
+}
+
+function resetSeekGate<T extends HTMLMediaElement>(slot: PooledMediaSlot<T>): void {
+  clearSeekTimeout(slot.seekGate);
+  slot.seekGate = createSeekGate();
+}
+
+function setElementPlaybackRate(el: HTMLMediaElement, rate: number): void {
+  const safeRate = Number.isFinite(rate)
+    ? clamp(rate, MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
+    : 1;
+  try {
+    if (el.playbackRate !== safeRate) {
+      el.playbackRate = safeRate;
+    }
+  } catch {
+    try {
+      el.playbackRate = 1;
+    } catch {
+      // Ignore unsupported playbackRate in restricted media environments
+    }
+  }
 }
 
 function computeTargetSourceTime(
@@ -75,17 +111,18 @@ function computeTargetSourceTime(
   localTimeSec: number,
 ): { sourceTime: number; usingReversedProxy: boolean } {
   const clampedLocal = clamp(localTimeSec, 0, clip.duration);
+  const maxSourceDur = Math.max(0, asset.durationSec || clip.sourceOut);
   if (clip.reversed) {
     const origSourceTime = clamp(
       clip.sourceOut - clampedLocal * clip.speed,
       0,
-      Math.max(0, asset.durationSec),
+      maxSourceDur,
     );
     if (asset.reversedProxyUrl) {
       const proxyTime = clamp(
-        asset.durationSec - origSourceTime,
+        maxSourceDur - origSourceTime,
         0,
-        Math.max(0, asset.durationSec),
+        maxSourceDur,
       );
       return { sourceTime: proxyTime, usingReversedProxy: true };
     }
@@ -94,7 +131,7 @@ function computeTargetSourceTime(
   const sourceTime = clamp(
     clip.sourceIn + clampedLocal * clip.speed,
     0,
-    Math.max(0, asset.durationSec || clip.sourceOut),
+    maxSourceDur,
   );
   return { sourceTime, usingReversedProxy: false };
 }
@@ -188,9 +225,44 @@ export class PlaybackEngine implements MediaFrameResolver {
     const duration = computeProjectDuration(project);
     if (this.currentTimeSec > duration) {
       this.currentTimeSec = duration;
+      if (this.isPlaying) {
+        this.reanchorClock(this.currentTimeSec);
+      }
     }
+    this.pruneCachesForProject(project);
     this.syncMediaElements(this.currentTimeSec, false);
     this.markDirty();
+  }
+
+  private pruneCachesForProject(project: ProjectState): void {
+    for (const [assetId, img] of Array.from(this.imageElements.entries())) {
+      if (!project.assets[assetId]) {
+        img.onload = null;
+        img.onerror = null;
+        img.removeAttribute("src");
+        this.imageElements.delete(assetId);
+      }
+    }
+    const activeFreezeKeys = new Set<string>();
+    for (const clip of Object.values(project.clips)) {
+      if (clip.kind === "freeze" && project.assets[clip.assetId]) {
+        activeFreezeKeys.add(`${clip.assetId}::${clip.freezeSourceTime.toFixed(4)}`);
+      }
+    }
+    for (const key of Array.from(this.freezeCache.keys())) {
+      if (!activeFreezeKeys.has(key)) {
+        this.freezeCache.delete(key);
+      }
+    }
+  }
+
+  private reanchorClock(timeSec: number): void {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const audioClock = this.getAudioClockSec();
+    this.anchorTimelineSec = timeSec;
+    this.anchorPerfMs = now;
+    this.anchorAudioSec = audioClock ?? 0;
+    this.anchoredWithRunningAudio = audioClock !== null;
   }
 
   setHiddenClipId(clipId: string | null): void {
@@ -214,16 +286,28 @@ export class PlaybackEngine implements MediaFrameResolver {
     if (!this.isPlaying) {
       return this.currentTimeSec;
     }
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
     const audioClock = this.getAudioClockSec();
     if (audioClock !== null) {
       if (!this.anchoredWithRunningAudio) {
         this.anchorTimelineSec = this.currentTimeSec;
         this.anchorAudioSec = audioClock;
+        this.anchorPerfMs = now;
         this.anchoredWithRunningAudio = true;
       }
-      return this.anchorTimelineSec + (audioClock - this.anchorAudioSec) * this.shuttleRate;
+      const time =
+        this.anchorTimelineSec + (audioClock - this.anchorAudioSec) * this.shuttleRate;
+      // Continuously sync anchorPerfMs so an AudioContext suspend never teleports the playhead
+      this.anchorTimelineSec = time;
+      this.anchorAudioSec = audioClock;
+      this.anchorPerfMs = now;
+      return time;
     }
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (this.anchoredWithRunningAudio) {
+      this.anchorTimelineSec = this.currentTimeSec;
+      this.anchorPerfMs = now;
+      this.anchoredWithRunningAudio = false;
+    }
     return this.anchorTimelineSec + ((now - this.anchorPerfMs) / 1000) * this.shuttleRate;
   }
 
@@ -305,16 +389,7 @@ export class PlaybackEngine implements MediaFrameResolver {
     this.isScrubbing = false;
     this.shuttleRate = rate;
 
-    const audioClock = this.getAudioClockSec();
-    this.anchorTimelineSec = this.currentTimeSec;
-    this.anchorPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (audioClock !== null) {
-      this.anchorAudioSec = audioClock;
-      this.anchoredWithRunningAudio = true;
-    } else {
-      this.anchorAudioSec = 0;
-      this.anchoredWithRunningAudio = false;
-    }
+    this.reanchorClock(this.currentTimeSec);
 
     this.setMasterMuted(false);
     this.syncMediaElements(this.currentTimeSec, true);
@@ -372,14 +447,10 @@ export class PlaybackEngine implements MediaFrameResolver {
     }
 
     if (this.isPlaying) {
-      this.anchorTimelineSec = clamped;
-      this.anchorPerfMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-      const audioClock = this.getAudioClockSec();
-      this.anchorAudioSec = audioClock ?? 0;
-      this.anchoredWithRunningAudio = audioClock !== null;
+      this.reanchorClock(clamped);
     }
 
-    this.syncMediaElements(clamped, false, true);
+    this.syncMediaElements(clamped, false, true, scrubbing);
     this.callbacks.onTimeUpdate?.(clamped);
     this.markDirty();
     if (!scrubbing && !this.isPlaying) {
@@ -395,7 +466,7 @@ export class PlaybackEngine implements MediaFrameResolver {
     const clamped = clamp(target, 0, computeProjectDuration(this.project));
     this.currentTimeSec = clamped;
     // Force exact final seek (never fastSeek) on pointerup
-    this.syncMediaElements(clamped, false, true);
+    this.syncMediaElements(clamped, false, true, false);
     this.callbacks.onTimeUpdate?.(clamped);
     this.markDirty();
     if (!this.isPlaying) {
@@ -488,10 +559,13 @@ export class PlaybackEngine implements MediaFrameResolver {
       onSeekedListener: () => {},
       onLoadedMetadataListener: () => {},
       onLoadedDataListener: () => {},
+      onErrorListener: () => {},
+      onAbortListener: () => {},
     };
 
     slot.onSeekedListener = () => {
       if (this.disposed) return;
+      clearSeekTimeout(slot.seekGate);
       slot.seekGate.isSeeking = false;
       this.markDirty();
       const pending = slot.seekGate.pendingSeekTime;
@@ -515,9 +589,28 @@ export class PlaybackEngine implements MediaFrameResolver {
       if (this.disposed) return;
       this.markDirty();
     };
+    slot.onErrorListener = () => {
+      clearSeekTimeout(slot.seekGate);
+      slot.seekGate.isSeeking = false;
+      slot.seekGate.pendingSeekTime = null;
+      if (!this.disposed) this.markDirty();
+    };
+    slot.onAbortListener = () => {
+      clearSeekTimeout(slot.seekGate);
+      slot.seekGate.isSeeking = false;
+      if (this.disposed) return;
+      const pending = slot.seekGate.pendingSeekTime;
+      if (pending !== null && !video.error && video.readyState >= 1) {
+        slot.seekGate.pendingSeekTime = null;
+        this.dispatchMediaSeek(slot, pending, this.isScrubbing);
+      }
+      this.markDirty();
+    };
     video.addEventListener("seeked", slot.onSeekedListener);
     video.addEventListener("loadedmetadata", slot.onLoadedMetadataListener);
     video.addEventListener("loadeddata", slot.onLoadedDataListener);
+    video.addEventListener("error", slot.onErrorListener);
+    video.addEventListener("abort", slot.onAbortListener);
 
     this.registerRvfc(slot);
     this.connectSlotAudio(slot);
@@ -547,6 +640,7 @@ export class PlaybackEngine implements MediaFrameResolver {
     clipId: string,
     src: string,
     protectedClipIds: ReadonlySet<string>,
+    activeClipIds: ReadonlySet<string>,
   ): PooledMediaSlot<HTMLVideoElement> {
     const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
     const existing = this.videoPool.find((s) => s.boundClipId === clipId);
@@ -555,7 +649,7 @@ export class PlaybackEngine implements MediaFrameResolver {
       if (existing.boundSrc !== src) {
         existing.boundSrc = src;
         existing.element.src = src;
-        existing.seekGate = createSeekGate();
+        resetSeekGate(existing);
       }
       return existing;
     }
@@ -567,22 +661,50 @@ export class PlaybackEngine implements MediaFrameResolver {
     }
 
     if (!target) {
-      // Evict LRU slot not in the active/prewarm protected set
+      // Evict LRU slot not in the protected (active + prewarm) set first,
+      // then fall back to an inactive prewarm slot. Never evict an active clip.
       const candidates = [...this.videoPool].sort((a, b) => a.lastUsedMs - b.lastUsedMs);
       target =
         candidates.find((s) => !s.boundClipId || !protectedClipIds.has(s.boundClipId)) ??
-        candidates[0];
+        candidates.find((s) => !s.boundClipId || !activeClipIds.has(s.boundClipId));
+      if (!target) {
+        target = this.createVideoSlot();
+      }
     }
 
     target.boundClipId = clipId;
     target.lastUsedMs = nowMs;
-    target.seekGate = createSeekGate();
+    resetSeekGate(target);
     if (target.boundSrc !== src) {
       target.element.pause();
       target.boundSrc = src;
       target.element.src = src;
     }
     return target;
+  }
+
+  private releaseVideoSlot(slot: PooledMediaSlot<HTMLVideoElement>): void {
+    clearSeekTimeout(slot.seekGate);
+    const video = slot.element as HTMLVideoElement & {
+      cancelVideoFrameCallback?: (handle: number) => void;
+    };
+    if (slot.rvfcHandle !== null && typeof video.cancelVideoFrameCallback === "function") {
+      video.cancelVideoFrameCallback(slot.rvfcHandle);
+    }
+    slot.element.pause();
+    slot.element.removeEventListener("seeked", slot.onSeekedListener);
+    slot.element.removeEventListener("loadedmetadata", slot.onLoadedMetadataListener);
+    slot.element.removeEventListener("loadeddata", slot.onLoadedDataListener);
+    slot.element.removeEventListener("error", slot.onErrorListener);
+    slot.element.removeEventListener("abort", slot.onAbortListener);
+    try {
+      slot.gainNode?.disconnect();
+      slot.audioSource?.disconnect();
+    } catch {
+      // Ignore
+    }
+    slot.element.removeAttribute("src");
+    slot.element.load();
   }
 
   private acquireAudioSlot(slotKey: string, src: string): PooledMediaSlot<HTMLAudioElement> {
@@ -605,9 +727,12 @@ export class PlaybackEngine implements MediaFrameResolver {
         onSeekedListener: () => {},
         onLoadedMetadataListener: () => {},
         onLoadedDataListener: () => {},
+        onErrorListener: () => {},
+        onAbortListener: () => {},
       };
       slot.onSeekedListener = () => {
         if (this.disposed) return;
+        clearSeekTimeout(slot!.seekGate);
         slot!.seekGate.isSeeking = false;
         const pending = slot!.seekGate.pendingSeekTime;
         if (pending !== null && Math.abs(pending - audio.currentTime) > 0.02) {
@@ -625,8 +750,25 @@ export class PlaybackEngine implements MediaFrameResolver {
           this.dispatchMediaSeek(slot!, pending, this.isScrubbing);
         }
       };
+      slot.onErrorListener = () => {
+        clearSeekTimeout(slot!.seekGate);
+        slot!.seekGate.isSeeking = false;
+        slot!.seekGate.pendingSeekTime = null;
+      };
+      slot.onAbortListener = () => {
+        clearSeekTimeout(slot!.seekGate);
+        slot!.seekGate.isSeeking = false;
+        if (this.disposed) return;
+        const pending = slot!.seekGate.pendingSeekTime;
+        if (pending !== null && !audio.error && audio.readyState >= 1) {
+          slot!.seekGate.pendingSeekTime = null;
+          this.dispatchMediaSeek(slot!, pending, this.isScrubbing);
+        }
+      };
       audio.addEventListener("seeked", slot.onSeekedListener);
       audio.addEventListener("loadedmetadata", slot.onLoadedMetadataListener);
+      audio.addEventListener("error", slot.onErrorListener);
+      audio.addEventListener("abort", slot.onAbortListener);
       this.connectSlotAudio(slot);
       this.audioSlots.set(slotKey, slot);
     }
@@ -635,7 +777,7 @@ export class PlaybackEngine implements MediaFrameResolver {
       slot.element.pause();
       slot.boundSrc = src;
       slot.element.src = src;
-      slot.seekGate = createSeekGate();
+      resetSeekGate(slot);
     }
     return slot;
   }
@@ -675,7 +817,7 @@ export class PlaybackEngine implements MediaFrameResolver {
         return;
       }
       slot.seekGate.lastFastSeekMs = nowMs;
-      slot.seekGate.isSeeking = true;
+      this.armSeekSafetyTimeout(slot);
       const fastVideo = el as unknown as { fastSeek?: (t: number) => void };
       if (typeof fastVideo.fastSeek === "function") {
         fastVideo.fastSeek(clampedTarget);
@@ -685,8 +827,25 @@ export class PlaybackEngine implements MediaFrameResolver {
       return;
     }
 
-    slot.seekGate.isSeeking = true;
+    this.armSeekSafetyTimeout(slot);
     el.currentTime = clampedTarget;
+  }
+
+  private armSeekSafetyTimeout<T extends HTMLMediaElement>(slot: PooledMediaSlot<T>): void {
+    clearSeekTimeout(slot.seekGate);
+    slot.seekGate.isSeeking = true;
+    slot.seekGate.timeoutId = setTimeout(() => {
+      slot.seekGate.timeoutId = null;
+      if (!slot.seekGate.isSeeking) return;
+      slot.seekGate.isSeeking = false;
+      if (this.disposed) return;
+      const pending = slot.seekGate.pendingSeekTime;
+      if (pending !== null && !slot.element.error && slot.element.readyState >= 1) {
+        slot.seekGate.pendingSeekTime = null;
+        this.dispatchMediaSeek(slot, pending, this.isScrubbing);
+      }
+      this.markDirty();
+    }, SEEK_TIMEOUT_MS);
   }
 
   private applyGain(slot: PooledMediaSlot<HTMLMediaElement>, linearGain: number, rampSec = 0.012): void {
@@ -742,6 +901,7 @@ export class PlaybackEngine implements MediaFrameResolver {
     playheadSec: number,
     justStartedPlaying: boolean,
     explicitSeek = false,
+    scrubbingSeek = this.isScrubbing,
   ): void {
     if (this.disposed) return;
     const project = this.project;
@@ -751,6 +911,7 @@ export class PlaybackEngine implements MediaFrameResolver {
     const winEnd = playheadSec + PREWARM_AHEAD_SEC;
 
     const protectedVideoClips = new Set<string>();
+    const activeVideoClips = new Set<string>();
     const activeAudioKeys = new Set<string>();
 
     // Collect clips within prewarm window
@@ -767,6 +928,9 @@ export class PlaybackEngine implements MediaFrameResolver {
         if (clip.kind === "video" || clip.kind === "freeze") {
           visualClips.push({ clip, track });
           protectedVideoClips.add(clip.id);
+          if (playheadSec >= clip.startTime && playheadSec < clipEnd) {
+            activeVideoClips.add(clip.id);
+          }
         } else if (clip.kind === "audio") {
           audioClips.push({ clip, track });
         } else if (clip.kind === "image") {
@@ -777,10 +941,8 @@ export class PlaybackEngine implements MediaFrameResolver {
 
     // Prioritize currently active clips first for decoder pool allocation
     visualClips.sort((a, b) => {
-      const aActive =
-        playheadSec >= a.clip.startTime && playheadSec < a.clip.startTime + a.clip.duration ? 0 : 1;
-      const bActive =
-        playheadSec >= b.clip.startTime && playheadSec < b.clip.startTime + b.clip.duration ? 0 : 1;
+      const aActive = activeVideoClips.has(a.clip.id) ? 0 : 1;
+      const bActive = activeVideoClips.has(b.clip.id) ? 0 : 1;
       return aActive - bActive;
     });
 
@@ -789,7 +951,12 @@ export class PlaybackEngine implements MediaFrameResolver {
       if (!asset) continue;
 
       if (clip.kind === "freeze") {
-        const slot = this.acquireVideoSlot(clip.id, asset.assetUrl, protectedVideoClips);
+        const slot = this.acquireVideoSlot(
+          clip.id,
+          asset.assetUrl,
+          protectedVideoClips,
+          activeVideoClips,
+        );
         if (Math.abs(slot.element.currentTime - clip.freezeSourceTime) > 0.02) {
           this.requestMediaSeek(slot, clip.freezeSourceTime, false);
         }
@@ -798,13 +965,17 @@ export class PlaybackEngine implements MediaFrameResolver {
         continue;
       }
 
-      const active =
-        playheadSec >= clip.startTime && playheadSec < clip.startTime + clip.duration;
+      const active = activeVideoClips.has(clip.id);
       const localTime = clamp(playheadSec - clip.startTime, 0, clip.duration);
       const { sourceTime, usingReversedProxy } = computeTargetSourceTime(clip, asset, localTime);
       const videoUrl = usingReversedProxy && asset.reversedProxyUrl ? asset.reversedProxyUrl : asset.assetUrl;
 
-      const slot = this.acquireVideoSlot(clip.id, videoUrl, protectedVideoClips);
+      const slot = this.acquireVideoSlot(
+        clip.id,
+        videoUrl,
+        protectedVideoClips,
+        activeVideoClips,
+      );
       const forwardPlayback = this.isPlaying && this.shuttleRate > 0 && (!clip.reversed || usingReversedProxy);
 
       setElementPreservesPitch(slot.element, clip.keepPitch);
@@ -818,12 +989,12 @@ export class PlaybackEngine implements MediaFrameResolver {
             this.applyGain(slot, 0, 0.005);
             this.requestMediaSeek(slot, sourceTime, false);
           }
-          slot.element.playbackRate = nominalRate;
+          setElementPlaybackRate(slot.element, nominalRate);
         } else if (Math.abs(drift) > DRIFT_DEADBAND_SEC) {
           const factor = clamp(1 - drift * 0.3, 0.97, 1.03);
-          slot.element.playbackRate = nominalRate * factor;
+          setElementPlaybackRate(slot.element, nominalRate * factor);
         } else {
-          slot.element.playbackRate = nominalRate;
+          setElementPlaybackRate(slot.element, nominalRate);
         }
 
         if (slot.element.paused) {
@@ -838,7 +1009,7 @@ export class PlaybackEngine implements MediaFrameResolver {
           !active ||
           Math.abs(slot.element.currentTime - sourceTime) > 0.025;
         if (shouldSeek) {
-          this.requestMediaSeek(slot, sourceTime, this.isScrubbing);
+          this.requestMediaSeek(slot, sourceTime, scrubbingSeek);
         }
       }
 
@@ -870,31 +1041,34 @@ export class PlaybackEngine implements MediaFrameResolver {
           const aSlot = this.acquireAudioSlot(slotKey, previewUrl);
           setElementPreservesPitch(aSlot.element, clip.keepPitch);
 
-          if (active && forwardPlayback && !clip.audioDetached) {
+          // Secondary .m4a tracks are forward-only; mute and pause them on reversed video clips
+          const secForwardPlayback = this.isPlaying && this.shuttleRate > 0 && !clip.reversed;
+
+          if (active && secForwardPlayback && !clip.audioDetached) {
             const nominalRate = clip.speed * this.shuttleRate;
             const drift = aSlot.element.currentTime - sourceTime;
             if (justStartedPlaying || explicitSeek || Math.abs(drift) > DRIFT_HARD_SEEK_SEC) {
               if (Math.abs(drift) > DRIFT_DEADBAND_SEC) {
                 this.requestMediaSeek(aSlot, sourceTime, false);
               }
-              aSlot.element.playbackRate = nominalRate;
+              setElementPlaybackRate(aSlot.element, nominalRate);
             } else if (Math.abs(drift) > DRIFT_DEADBAND_SEC) {
-              aSlot.element.playbackRate = nominalRate * clamp(1 - drift * 0.5, 0.95, 1.05);
+              setElementPlaybackRate(aSlot.element, nominalRate * clamp(1 - drift * 0.5, 0.95, 1.05));
             } else {
-              aSlot.element.playbackRate = nominalRate;
+              setElementPlaybackRate(aSlot.element, nominalRate);
             }
             if (aSlot.element.paused) {
               void aSlot.element.play().catch(() => {});
             }
           } else {
             if (!aSlot.element.paused) aSlot.element.pause();
-            if (explicitSeek || Math.abs(aSlot.element.currentTime - sourceTime) > 0.03) {
-              this.requestMediaSeek(aSlot, sourceTime, this.isScrubbing);
+            if (!clip.reversed && (explicitSeek || Math.abs(aSlot.element.currentTime - sourceTime) > 0.03)) {
+              this.requestMediaSeek(aSlot, sourceTime, scrubbingSeek);
             }
           }
 
           let secGain = 0;
-          if (active && forwardPlayback && trackAudible && !clip.audioDetached && !clip.audio.muted) {
+          if (active && secForwardPlayback && trackAudible && !clip.audioDetached && !clip.audio.muted) {
             const role = asset.audioStreams[idx]?.role ?? `track_${idx + 1}`;
             const roleMuted = clip.audio.trackMutes[role] ?? false;
             const rolePct = clip.audio.trackVolumesPct[role] ?? 100;
@@ -923,10 +1097,16 @@ export class PlaybackEngine implements MediaFrameResolver {
       const previewUrls = this.audioPreviewUrls.get(asset.id);
       const streamPreviewUrl =
         clip.audioStreamIndex > 0 ? previewUrls?.[clip.audioStreamIndex] : undefined;
+      if (clip.audioStreamIndex > 0 && !streamPreviewUrl) {
+        // Never fall back to stream 0 for a missing secondary audio stream preview
+        continue;
+      }
       const audioUrl =
-        usingReversedProxy && asset.reversedProxyUrl
-          ? asset.reversedProxyUrl
-          : streamPreviewUrl ?? asset.assetUrl;
+        clip.audioStreamIndex > 0
+          ? streamPreviewUrl!
+          : usingReversedProxy && asset.reversedProxyUrl
+            ? asset.reversedProxyUrl
+            : asset.assetUrl;
 
       const slotKey = `${clip.id}::audio`;
       activeAudioKeys.add(slotKey);
@@ -934,7 +1114,9 @@ export class PlaybackEngine implements MediaFrameResolver {
       setElementPreservesPitch(aSlot.element, clip.keepPitch);
 
       const forwardPlayback =
-        this.isPlaying && this.shuttleRate > 0 && (!clip.reversed || usingReversedProxy);
+        this.isPlaying &&
+        this.shuttleRate > 0 &&
+        (!clip.reversed || (clip.audioStreamIndex === 0 && usingReversedProxy));
 
       if (active && forwardPlayback) {
         const nominalRate = clip.speed * this.shuttleRate;
@@ -943,11 +1125,11 @@ export class PlaybackEngine implements MediaFrameResolver {
           if (Math.abs(drift) > DRIFT_DEADBAND_SEC) {
             this.requestMediaSeek(aSlot, sourceTime, false);
           }
-          aSlot.element.playbackRate = nominalRate;
+          setElementPlaybackRate(aSlot.element, nominalRate);
         } else if (Math.abs(drift) > DRIFT_DEADBAND_SEC) {
-          aSlot.element.playbackRate = nominalRate * clamp(1 - drift * 0.5, 0.95, 1.05);
+          setElementPlaybackRate(aSlot.element, nominalRate * clamp(1 - drift * 0.5, 0.95, 1.05));
         } else {
-          aSlot.element.playbackRate = nominalRate;
+          setElementPlaybackRate(aSlot.element, nominalRate);
         }
         if (aSlot.element.paused) {
           void aSlot.element.play().catch(() => {});
@@ -955,7 +1137,7 @@ export class PlaybackEngine implements MediaFrameResolver {
       } else {
         if (!aSlot.element.paused) aSlot.element.pause();
         if (explicitSeek || Math.abs(aSlot.element.currentTime - sourceTime) > 0.03) {
-          this.requestMediaSeek(aSlot, sourceTime, this.isScrubbing);
+          this.requestMediaSeek(aSlot, sourceTime, scrubbingSeek);
         }
       }
 
@@ -975,9 +1157,16 @@ export class PlaybackEngine implements MediaFrameResolver {
       this.applyGain(aSlot, gain);
     }
 
-    // Silence and pause any pooled video slots outside the active window
-    for (const slot of this.videoPool) {
+    // Silence and pause any pooled video slots outside the active window;
+    // release excess temporarily grown slots that are no longer protected.
+    for (let i = this.videoPool.length - 1; i >= 0; i--) {
+      const slot = this.videoPool[i];
       if (!slot.boundClipId || !protectedVideoClips.has(slot.boundClipId)) {
+        if (this.videoPool.length > MAX_VIDEO_DECODERS) {
+          this.releaseVideoSlot(slot);
+          this.videoPool.splice(i, 1);
+          continue;
+        }
         if (!slot.element.paused) slot.element.pause();
         this.applyGain(slot, 0);
       }
@@ -992,10 +1181,13 @@ export class PlaybackEngine implements MediaFrameResolver {
   }
 
   private releaseAudioSlot(key: string, slot: PooledMediaSlot<HTMLAudioElement>): void {
+    clearSeekTimeout(slot.seekGate);
     slot.element.pause();
     slot.element.removeEventListener("seeked", slot.onSeekedListener);
     slot.element.removeEventListener("loadedmetadata", slot.onLoadedMetadataListener);
     slot.element.removeEventListener("loadeddata", slot.onLoadedDataListener);
+    slot.element.removeEventListener("error", slot.onErrorListener);
+    slot.element.removeEventListener("abort", slot.onAbortListener);
     try {
       slot.gainNode?.disconnect();
       slot.audioSource?.disconnect();
@@ -1121,24 +1313,7 @@ export class PlaybackEngine implements MediaFrameResolver {
     }
 
     for (const slot of this.videoPool) {
-      const video = slot.element as HTMLVideoElement & {
-        cancelVideoFrameCallback?: (handle: number) => void;
-      };
-      if (slot.rvfcHandle !== null && typeof video.cancelVideoFrameCallback === "function") {
-        video.cancelVideoFrameCallback(slot.rvfcHandle);
-      }
-      slot.element.pause();
-      slot.element.removeEventListener("seeked", slot.onSeekedListener);
-      slot.element.removeEventListener("loadedmetadata", slot.onLoadedMetadataListener);
-      slot.element.removeEventListener("loadeddata", slot.onLoadedDataListener);
-      try {
-        slot.gainNode?.disconnect();
-        slot.audioSource?.disconnect();
-      } catch {
-        // Ignore
-      }
-      slot.element.removeAttribute("src");
-      slot.element.load();
+      this.releaseVideoSlot(slot);
     }
     this.videoPool.length = 0;
 
@@ -1148,7 +1323,6 @@ export class PlaybackEngine implements MediaFrameResolver {
 
     this.imageElements.clear();
     this.freezeCache.clear();
-    this.audioPreviewUrls.clear();
 
     try {
       this.masterGain?.disconnect();

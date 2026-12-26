@@ -156,6 +156,7 @@ export interface BuildExportPayloadOptions {
   inPointSec?: number | null;
   outPointSec?: number | null;
   rasterizeTextClip?: TextRasterizerCallback;
+  cleanupTempFiles?: (paths: string[]) => Promise<void> | void;
   renderTextPngBytes?: (
     clip: TextClip,
     canvasWidth: number,
@@ -210,12 +211,13 @@ export async function renderTextClipToPngBytes(
   if (typeof OffscreenCanvas !== "undefined") {
     const canvas = new OffscreenCanvas(canvasWidth, canvasHeight);
     const ctx = canvas.getContext("2d");
-    if (ctx) {
-      ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-      renderTextLayerToContext(ctx, neutralClip, 0, canvasWidth, canvasHeight);
-      const blob = await canvas.convertToBlob({ type: "image/png" });
-      return new Uint8Array(await blob.arrayBuffer());
+    if (!ctx) {
+      throw new Error(`Failed to acquire 2D context for text clip "${clip.id}".`);
     }
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+    renderTextLayerToContext(ctx, neutralClip, 0, canvasWidth, canvasHeight);
+    const blob = await canvas.convertToBlob({ type: "image/png" });
+    return new Uint8Array(await blob.arrayBuffer());
   }
 
   if (typeof document !== "undefined") {
@@ -223,16 +225,18 @@ export async function renderTextClipToPngBytes(
     canvas.width = canvasWidth;
     canvas.height = canvasHeight;
     const ctx = canvas.getContext("2d");
-    if (ctx) {
-      ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-      renderTextLayerToContext(ctx, neutralClip, 0, canvasWidth, canvasHeight);
-      const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), "image/png"),
-      );
-      if (blob) {
-        return new Uint8Array(await blob.arrayBuffer());
-      }
+    if (!ctx) {
+      throw new Error(`Failed to acquire 2D context for text clip "${clip.id}".`);
     }
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+    renderTextLayerToContext(ctx, neutralClip, 0, canvasWidth, canvasHeight);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), "image/png"),
+    );
+    if (!blob) {
+      throw new Error(`Failed to encode PNG blob for text clip "${clip.id}".`);
+    }
+    return new Uint8Array(await blob.arrayBuffer());
   }
 
   return HEADLESS_FALLBACK_PNG;
@@ -269,6 +273,17 @@ function mapAdjustments(a: ClipAdjustments): ExportTimelineClip["adjustments"] {
   };
 }
 
+function sanitizeTrackVolumesPct(
+  trackVolumesPct: Record<string, number>,
+): Record<string, number> {
+  const sanitized: Record<string, number> = {};
+  for (const [key, value] of Object.entries(trackVolumesPct)) {
+    const rounded = Number.isFinite(value) ? Math.round(value) : 0;
+    sanitized[key] = Math.max(0, Math.min(0xffffffff, rounded));
+  }
+  return sanitized;
+}
+
 function mapAudio(
   a: ClipAudioSettings,
   forceMuted: boolean,
@@ -283,7 +298,7 @@ function mapAudio(
     muted: forceMuted || a.muted,
     fade_in_sec: Math.min(outDuration, fadeIn),
     fade_out_sec: Math.min(outDuration, fadeOut),
-    track_volumes_pct: { ...a.trackVolumesPct },
+    track_volumes_pct: sanitizeTrackVolumesPct(a.trackVolumesPct),
     track_mutes: { ...a.trackMutes },
   };
 }
@@ -297,13 +312,14 @@ function sliceKeyframeChannel(
 ): ExportKeyframePoint[] | undefined {
   if (!points || points.length === 0) return undefined;
 
+  const sortedPoints = [...points].sort((a, b) => a.localTime - b.localTime);
   const sliceStart = trimLeftDelta;
   const sliceEnd = originalDuration - trimRightDelta;
   const outDuration = sliceEnd - sliceStart;
   if (outDuration <= EPSILON) return undefined;
 
   const interior: ExportKeyframePoint[] = [];
-  for (const kf of points) {
+  for (const kf of sortedPoints) {
     if (kf.localTime >= sliceStart - EPSILON && kf.localTime <= sliceEnd + EPSILON) {
       interior.push({
         time_sec: Math.max(0, Math.min(outDuration, kf.localTime - sliceStart)),
@@ -317,10 +333,20 @@ function sliceKeyframeChannel(
   if (trimLeftDelta > EPSILON) {
     const hasStart = interior.some((p) => p.time_sec <= 1e-4);
     if (!hasStart) {
+      let leftEasing: EasingMode = "linear";
+      let hasRightOfStart = false;
+      for (const kf of sortedPoints) {
+        if (kf.localTime < sliceStart - EPSILON) {
+          leftEasing = kf.easing;
+        } else if (kf.localTime > sliceStart + EPSILON) {
+          hasRightOfStart = true;
+          break;
+        }
+      }
       interior.unshift({
         time_sec: 0,
         value: evaluateBoundary(sliceStart),
-        easing: "linear",
+        easing: hasRightOfStart ? leftEasing : "linear",
       });
     }
   }
@@ -493,213 +519,284 @@ export async function buildTimelineExportPayload(
 
   const tracks = Object.values(project.tracks).sort((a, b) => a.zIndex - b.zIndex);
 
-  for (const track of tracks) {
-    const trackAudible = isTrackAudible(project, track);
-    if (track.kind === "audio" && !trackAudible) continue;
-    if (track.kind !== "audio" && !track.visible) continue;
+  try {
+    for (const track of tracks) {
+      const trackAudible = isTrackAudible(project, track);
+      if (track.kind === "audio" && !trackAudible) continue;
+      if (track.kind === "video" && !track.visible && !trackAudible) continue;
+      if (track.kind !== "audio" && track.kind !== "video" && !track.visible) continue;
 
-    for (const clipId of track.clipIds) {
-      const clip = project.clips[clipId];
-      if (!clip) continue;
+      for (const clipId of track.clipIds) {
+        const clip = project.clips[clipId];
+        if (!clip) continue;
 
-      const clipStart = clip.startTime;
-      const clipEnd = clip.startTime + clip.duration;
-      const overlapStart = Math.max(clipStart, rangeStart);
-      const overlapEnd = Math.min(clipEnd, rangeEnd);
-      const outDuration = overlapEnd - overlapStart;
-      if (outDuration <= EPSILON) continue;
+        const clipStart = clip.startTime;
+        const clipEnd = clip.startTime + clip.duration;
+        const overlapStart = Math.max(clipStart, rangeStart);
+        const overlapEnd = Math.min(clipEnd, rangeEnd);
+        const outDuration = overlapEnd - overlapStart;
+        if (outDuration <= EPSILON) continue;
 
-      const outStart = overlapStart - rangeStart;
-      const trimLeftDelta = overlapStart - clipStart;
-      const trimRightDelta = clipEnd - overlapEnd;
-      const keyframes = buildExportKeyframes(clip, trimLeftDelta, trimRightDelta);
+        const outStart = overlapStart - rangeStart;
+        const trimLeftDelta = overlapStart - clipStart;
+        const trimRightDelta = clipEnd - overlapEnd;
+        const keyframes = buildExportKeyframes(clip, trimLeftDelta, trimRightDelta);
 
-      let exported: ExportTimelineClip;
+        let exported: ExportTimelineClip;
 
-      switch (clip.kind) {
-        case "video": {
-          requireExportableAsset(project, clip.assetId, usedInputs);
-          const { sourceIn, sourceOut } = computeSourceRange(
-            clip,
-            trimLeftDelta,
-            trimRightDelta,
-          );
-          exported = {
-            id: clip.id,
-            kind: "video",
-            track_id: track.id,
-            z_index: track.zIndex,
-            input_id: clip.assetId,
-            start_sec: outStart,
-            duration_sec: outDuration,
-            source_in_sec: sourceIn,
-            source_out_sec: sourceOut,
-            speed: clip.speed,
-            keep_pitch: clip.keepPitch,
-            reversed: clip.reversed,
-            audio_detached: clip.audioDetached || !trackAudible,
-            transform: mapTransform(clip.transform),
-            adjustments: mapAdjustments(clip.adjustments),
-            audio: mapAudio(
-              clip.audio,
-              !trackAudible,
+        switch (clip.kind) {
+          case "video": {
+            const isVideoVisible = track.visible && options.videoFormat !== "none";
+            const hasAudibleAudio = trackAudible && !clip.audioDetached && !clip.audio.muted;
+            if (!isVideoVisible && !hasAudibleAudio) {
+              continue;
+            }
+            requireExportableAsset(project, clip.assetId, usedInputs);
+            const { sourceIn, sourceOut } = computeSourceRange(
+              clip,
               trimLeftDelta,
               trimRightDelta,
-              outDuration,
-            ),
-            keyframes,
-          };
-          break;
-        }
-
-        case "audio": {
-          requireExportableAsset(project, clip.assetId, usedInputs);
-          const { sourceIn, sourceOut } = computeSourceRange(
-            clip,
-            trimLeftDelta,
-            trimRightDelta,
-          );
-          exported = {
-            id: clip.id,
-            kind: "audio",
-            track_id: track.id,
-            z_index: track.zIndex,
-            input_id: clip.assetId,
-            start_sec: outStart,
-            duration_sec: outDuration,
-            source_in_sec: sourceIn,
-            source_out_sec: sourceOut,
-            speed: clip.speed,
-            keep_pitch: clip.keepPitch,
-            reversed: clip.reversed,
-            audio_detached: false,
-            audio_stream_index: clip.audioStreamIndex,
-            audio: mapAudio(
-              clip.audio,
-              !trackAudible,
-              trimLeftDelta,
-              trimRightDelta,
-              outDuration,
-            ),
-            keyframes,
-          };
-          break;
-        }
-
-        case "image": {
-          requireExportableAsset(project, clip.assetId, usedInputs);
-          exported = {
-            id: clip.id,
-            kind: "image",
-            track_id: track.id,
-            z_index: track.zIndex,
-            input_id: clip.assetId,
-            start_sec: outStart,
-            duration_sec: outDuration,
-            source_in_sec: 0,
-            source_out_sec: outDuration,
-            speed: 1,
-            keep_pitch: true,
-            reversed: false,
-            audio_detached: true,
-            transform: mapTransform(clip.transform),
-            adjustments: mapAdjustments(clip.adjustments),
-            keyframes,
-          };
-          break;
-        }
-
-        case "freeze": {
-          requireExportableAsset(project, clip.assetId, usedInputs);
-          exported = {
-            id: clip.id,
-            kind: "freeze",
-            track_id: track.id,
-            z_index: track.zIndex,
-            input_id: clip.assetId,
-            start_sec: outStart,
-            duration_sec: outDuration,
-            source_in_sec: clip.freezeSourceTime,
-            source_out_sec: clip.freezeSourceTime,
-            speed: 1,
-            keep_pitch: true,
-            reversed: false,
-            audio_detached: true,
-            transform: mapTransform(clip.transform),
-            adjustments: mapAdjustments(clip.adjustments),
-            keyframes,
-          };
-          break;
-        }
-
-        case "text": {
-          if (options.videoFormat === "none") {
-            continue;
-          }
-          if (!options.rasterizeTextClip) {
-            throw new Error(
-              `Text clip "${clip.id}" requires a rasterizeTextClip callback for export.`,
             );
+            if (!isVideoVisible) {
+              exported = {
+                id: clip.id,
+                kind: "audio",
+                track_id: track.id,
+                z_index: track.zIndex,
+                input_id: clip.assetId,
+                start_sec: outStart,
+                duration_sec: outDuration,
+                source_in_sec: sourceIn,
+                source_out_sec: sourceOut,
+                speed: clip.speed,
+                keep_pitch: clip.keepPitch,
+                reversed: clip.reversed,
+                audio_detached: false,
+                audio: mapAudio(
+                  clip.audio,
+                  false,
+                  trimLeftDelta,
+                  trimRightDelta,
+                  outDuration,
+                ),
+                keyframes: keyframes.volume_db ? { volume_db: keyframes.volume_db } : {},
+              };
+            } else {
+              exported = {
+                id: clip.id,
+                kind: "video",
+                track_id: track.id,
+                z_index: track.zIndex,
+                input_id: clip.assetId,
+                start_sec: outStart,
+                duration_sec: outDuration,
+                source_in_sec: sourceIn,
+                source_out_sec: sourceOut,
+                speed: clip.speed,
+                keep_pitch: clip.keepPitch,
+                reversed: clip.reversed,
+                audio_detached: clip.audioDetached || !trackAudible,
+                transform: mapTransform(clip.transform),
+                adjustments: mapAdjustments(clip.adjustments),
+                audio: mapAudio(
+                  clip.audio,
+                  !trackAudible,
+                  trimLeftDelta,
+                  trimRightDelta,
+                  outDuration,
+                ),
+                keyframes,
+              };
+            }
+            break;
           }
-          const renderFn = options.renderTextPngBytes ?? renderTextClipToPngBytes;
-          const pngBytes = await renderFn(
-            clip,
-            project.canvas.width,
-            project.canvas.height,
-          );
-          const rasterPath = await options.rasterizeTextClip(pngBytes, clip.id);
-          tempFilesToCleanup.push(rasterPath);
 
-          exported = {
-            id: clip.id,
-            kind: "text",
-            track_id: track.id,
-            z_index: track.zIndex,
-            raster_png_path: rasterPath,
-            start_sec: outStart,
-            duration_sec: outDuration,
-            source_in_sec: 0,
-            source_out_sec: outDuration,
-            speed: 1,
-            keep_pitch: true,
-            reversed: false,
-            audio_detached: true,
-            transform: mapTransform(clip.transform),
-            text_anim: {
-              in_animation: clip.style.inAnimation,
-              in_duration_sec: clip.style.inDurationSec,
-              out_animation: clip.style.outAnimation,
-              out_duration_sec: clip.style.outDurationSec,
-            },
-            keyframes,
-          };
-          break;
+          case "audio": {
+            requireExportableAsset(project, clip.assetId, usedInputs);
+            const { sourceIn, sourceOut } = computeSourceRange(
+              clip,
+              trimLeftDelta,
+              trimRightDelta,
+            );
+            exported = {
+              id: clip.id,
+              kind: "audio",
+              track_id: track.id,
+              z_index: track.zIndex,
+              input_id: clip.assetId,
+              start_sec: outStart,
+              duration_sec: outDuration,
+              source_in_sec: sourceIn,
+              source_out_sec: sourceOut,
+              speed: clip.speed,
+              keep_pitch: clip.keepPitch,
+              reversed: clip.reversed,
+              audio_detached: false,
+              audio_stream_index: clip.audioStreamIndex,
+              audio: mapAudio(
+                clip.audio,
+                !trackAudible,
+                trimLeftDelta,
+                trimRightDelta,
+                outDuration,
+              ),
+              keyframes,
+            };
+            break;
+          }
+
+          case "image": {
+            if (!track.visible || options.videoFormat === "none") {
+              continue;
+            }
+            requireExportableAsset(project, clip.assetId, usedInputs);
+            exported = {
+              id: clip.id,
+              kind: "image",
+              track_id: track.id,
+              z_index: track.zIndex,
+              input_id: clip.assetId,
+              start_sec: outStart,
+              duration_sec: outDuration,
+              source_in_sec: 0,
+              source_out_sec: outDuration,
+              speed: 1,
+              keep_pitch: true,
+              reversed: false,
+              audio_detached: true,
+              transform: mapTransform(clip.transform),
+              adjustments: mapAdjustments(clip.adjustments),
+              keyframes,
+            };
+            break;
+          }
+
+          case "freeze": {
+            if (!track.visible || options.videoFormat === "none") {
+              continue;
+            }
+            requireExportableAsset(project, clip.assetId, usedInputs);
+            exported = {
+              id: clip.id,
+              kind: "freeze",
+              track_id: track.id,
+              z_index: track.zIndex,
+              input_id: clip.assetId,
+              start_sec: outStart,
+              duration_sec: outDuration,
+              source_in_sec: clip.freezeSourceTime,
+              source_out_sec: clip.freezeSourceTime,
+              speed: 1,
+              keep_pitch: true,
+              reversed: false,
+              audio_detached: true,
+              transform: mapTransform(clip.transform),
+              adjustments: mapAdjustments(clip.adjustments),
+              keyframes,
+            };
+            break;
+          }
+
+          case "text": {
+            if (options.videoFormat === "none") {
+              continue;
+            }
+            if (!options.rasterizeTextClip) {
+              throw new Error(
+                `Text clip "${clip.id}" requires a rasterizeTextClip callback for export.`,
+              );
+            }
+            const renderFn = options.renderTextPngBytes ?? renderTextClipToPngBytes;
+            const pngBytes = await renderFn(
+              clip,
+              project.canvas.width,
+              project.canvas.height,
+            );
+            const rasterPath = await options.rasterizeTextClip(pngBytes, clip.id);
+            tempFilesToCleanup.push(rasterPath);
+
+            const rawInDur =
+              trimLeftDelta > EPSILON
+                ? Math.max(0, clip.style.inDurationSec - trimLeftDelta)
+                : clip.style.inDurationSec;
+            const rawOutDur =
+              trimRightDelta > EPSILON
+                ? Math.max(0, clip.style.outDurationSec - trimRightDelta)
+                : clip.style.outDurationSec;
+            const inDurationSec = Math.min(outDuration, Math.max(0, rawInDur));
+            const outDurationSec = Math.min(outDuration, Math.max(0, rawOutDur));
+            const inAnimation: TextAnimationPreset =
+              trimLeftDelta > EPSILON && inDurationSec <= EPSILON
+                ? "none"
+                : clip.style.inAnimation;
+            const outAnimation: TextAnimationPreset =
+              trimRightDelta > EPSILON && outDurationSec <= EPSILON
+                ? "none"
+                : clip.style.outAnimation;
+
+            exported = {
+              id: clip.id,
+              kind: "text",
+              track_id: track.id,
+              z_index: track.zIndex,
+              raster_png_path: rasterPath,
+              start_sec: outStart,
+              duration_sec: outDuration,
+              source_in_sec: 0,
+              source_out_sec: outDuration,
+              speed: 1,
+              keep_pitch: true,
+              reversed: false,
+              audio_detached: true,
+              transform: mapTransform(clip.transform),
+              text_anim: {
+                in_animation: inAnimation,
+                in_duration_sec: inDurationSec,
+                out_animation: outAnimation,
+                out_duration_sec: outDurationSec,
+              },
+              keyframes,
+            };
+            break;
+          }
+
+          case "adjustment": {
+            if (options.videoFormat === "none") {
+              continue;
+            }
+            exported = {
+              id: clip.id,
+              kind: "adjustment",
+              track_id: track.id,
+              z_index: track.zIndex,
+              start_sec: outStart,
+              duration_sec: outDuration,
+              source_in_sec: 0,
+              source_out_sec: outDuration,
+              speed: 1,
+              keep_pitch: true,
+              reversed: false,
+              audio_detached: true,
+              adjustments: mapAdjustments(clip.adjustments),
+              keyframes,
+            };
+            break;
+          }
         }
 
-        case "adjustment": {
-          exported = {
-            id: clip.id,
-            kind: "adjustment",
-            track_id: track.id,
-            z_index: track.zIndex,
-            start_sec: outStart,
-            duration_sec: outDuration,
-            source_in_sec: 0,
-            source_out_sec: outDuration,
-            speed: 1,
-            keep_pitch: true,
-            reversed: false,
-            audio_detached: true,
-            adjustments: mapAdjustments(clip.adjustments),
-            keyframes,
-          };
-          break;
-        }
+        exportedClips.push(exported);
+        exportedClipMap.set(exported.id, exported);
       }
-
-      exportedClips.push(exported);
-      exportedClipMap.set(exported.id, exported);
     }
+  } catch (err) {
+    if (tempFilesToCleanup.length > 0 && options.cleanupTempFiles) {
+      try {
+        await options.cleanupTempFiles([...tempFilesToCleanup]);
+      } catch {
+        // Ignore cleanup failure so the original export build error propagates.
+      }
+    }
+    throw err;
   }
 
   exportedClips.sort((a, b) => a.z_index - b.z_index || a.start_sec - b.start_sec);
@@ -733,14 +830,10 @@ export async function buildTimelineExportPayload(
     preset: options.preset,
     video_format: options.videoFormat,
     audio_format: options.audioFormat,
-    in_point_sec:
-      options.inPointSec !== undefined && options.inPointSec !== null
-        ? rangeStart
-        : undefined,
-    out_point_sec:
-      options.outPointSec !== undefined && options.outPointSec !== null
-        ? rangeEnd
-        : undefined,
+    // Clips are already trimmed and rebased to [0, rangeEnd - rangeStart], so omit
+    // in_point_sec / out_point_sec to prevent studio_export.rs from trimming a second time.
+    in_point_sec: undefined,
+    out_point_sec: undefined,
     canvas: {
       width: project.canvas.width,
       height: project.canvas.height,

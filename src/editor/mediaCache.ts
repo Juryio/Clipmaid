@@ -6,6 +6,9 @@ export type WaveformLodSamplesPerPeak = (typeof WAVEFORM_LOD_TIERS)[number];
 
 export const DEFAULT_WAVEFORM_SAMPLE_RATE = 8000;
 export const DEFAULT_MAX_FILMSTRIP_TILES = 384;
+export const DEFAULT_MAX_WAVEFORMS = 64;
+export const DEFAULT_FAILURE_BACKOFF_MS = 10_000;
+const MAX_NEGATIVE_CACHE_ENTRIES = 1024;
 
 export interface ClosableBitmap {
   readonly width: number;
@@ -61,12 +64,16 @@ export function quantizeTimestampBucket(
   return Number((bucketIndex * safeInterval).toFixed(3));
 }
 
+function encodeAssetKeyPrefix(assetId: string): string {
+  return `${encodeURIComponent(assetId)}::`;
+}
+
 export function formatFilmstripTileKey(
   assetId: string,
   intervalSec: FilmstripLodInterval,
   timestampBucket: number,
 ): string {
-  return `${assetId}::${intervalSec.toFixed(1)}::${timestampBucket.toFixed(3)}`;
+  return `${encodeAssetKeyPrefix(assetId)}${intervalSec.toFixed(1)}::${timestampBucket.toFixed(3)}`;
 }
 
 export function formatWaveformCacheKey(
@@ -74,7 +81,7 @@ export function formatWaveformCacheKey(
   streamIndex: number,
   samplesPerPeak: WaveformLodSamplesPerPeak,
 ): string {
-  return `${assetId}::s${streamIndex}::w${samplesPerPeak}`;
+  return `${encodeAssetKeyPrefix(assetId)}s${streamIndex}::w${samplesPerPeak}`;
 }
 
 /**
@@ -251,7 +258,7 @@ export class FilmstripTileCache<T extends ClosableBitmap = ImageBitmap> {
   }
 
   invalidateAsset(assetId: string): number {
-    const prefix = `${assetId}::`;
+    const prefix = encodeAssetKeyPrefix(assetId);
     let removed = 0;
     for (const [key, bitmap] of this.map.entries()) {
       if (key.startsWith(prefix)) {
@@ -316,13 +323,96 @@ export interface WaveformEntry {
 
 export class MediaCache<TBitmap extends ClosableBitmap = ImageBitmap> {
   readonly tiles: FilmstripTileCache<TBitmap>;
+  private readonly maxWaveforms: number;
+  private readonly failureBackoffMs: number;
   private readonly waveforms = new Map<string, WaveformEntry>();
   private readonly inFlightTiles = new Map<string, Promise<TBitmap | undefined>>();
   private readonly inFlightWaveforms = new Map<string, Promise<Int16Array | undefined>>();
   private readonly tileControllers = new Map<string, AbortController>();
+  private readonly waveformControllers = new Map<string, AbortController>();
+  private readonly failedTiles = new Map<string, number>();
+  private readonly failedWaveforms = new Map<string, number>();
+  private readonly assetGenerations = new Map<string, number>();
+  private clearGeneration = 0;
 
-  constructor(maxTiles = DEFAULT_MAX_FILMSTRIP_TILES) {
+  constructor(
+    maxTiles = DEFAULT_MAX_FILMSTRIP_TILES,
+    maxWaveforms = DEFAULT_MAX_WAVEFORMS,
+    failureBackoffMs = DEFAULT_FAILURE_BACKOFF_MS,
+  ) {
     this.tiles = new FilmstripTileCache<TBitmap>(maxTiles);
+    this.maxWaveforms = Math.max(1, Math.floor(maxWaveforms));
+    this.failureBackoffMs = Math.max(0, Number.isFinite(failureBackoffMs) ? failureBackoffMs : DEFAULT_FAILURE_BACKOFF_MS);
+  }
+
+  private getAssetGeneration(assetId: string): number {
+    return this.assetGenerations.get(assetId) ?? 0;
+  }
+
+  private bumpAssetGeneration(assetId: string): void {
+    this.assetGenerations.set(assetId, this.getAssetGeneration(assetId) + 1);
+  }
+
+  private isInFailureBackoff(map: Map<string, number>, key: string): boolean {
+    const expiresAt = map.get(key);
+    if (expiresAt === undefined) return false;
+    if (Date.now() >= expiresAt) {
+      map.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  private recordFailure(map: Map<string, number>, key: string): void {
+    if (this.failureBackoffMs <= 0) return;
+    const now = Date.now();
+    if (map.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
+      for (const [k, exp] of map.entries()) {
+        if (now >= exp) {
+          map.delete(k);
+        }
+      }
+      while (map.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        map.delete(oldestKey);
+      }
+    }
+    map.delete(key);
+    map.set(key, now + this.failureBackoffMs);
+  }
+
+  private setWaveformEntry(key: string, entry: WaveformEntry): void {
+    this.waveforms.delete(key);
+    this.waveforms.set(key, entry);
+    while (this.waveforms.size > this.maxWaveforms) {
+      const oldestKey = this.waveforms.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.waveforms.delete(oldestKey);
+    }
+  }
+
+  isTileFailed(
+    assetId: string,
+    intervalSec: FilmstripLodInterval,
+    sourceTimeSec: number,
+  ): boolean {
+    const bucket = quantizeTimestampBucket(sourceTimeSec, intervalSec);
+    return this.isInFailureBackoff(
+      this.failedTiles,
+      formatFilmstripTileKey(assetId, intervalSec, bucket),
+    );
+  }
+
+  isWaveformFailed(
+    assetId: string,
+    streamIndex: number,
+    samplesPerPeak: WaveformLodSamplesPerPeak,
+  ): boolean {
+    return this.isInFailureBackoff(
+      this.failedWaveforms,
+      formatWaveformCacheKey(assetId, streamIndex, samplesPerPeak),
+    );
   }
 
   getTile(
@@ -361,28 +451,53 @@ export class MediaCache<TBitmap extends ClosableBitmap = ImageBitmap> {
       return existing;
     }
 
+    if (this.isInFailureBackoff(this.failedTiles, key)) {
+      return Promise.resolve(undefined);
+    }
+
     const controller = new AbortController();
+    const generation = this.getAssetGeneration(assetId);
+    const clearGen = this.clearGeneration;
     this.tileControllers.set(key, controller);
+
+    const isStale = (): boolean =>
+      controller.signal.aborted ||
+      this.clearGeneration !== clearGen ||
+      this.getAssetGeneration(assetId) !== generation;
 
     const promise = fetcher(controller.signal, bucket)
       .then((bitmap) => {
-        if (bitmap && !controller.signal.aborted) {
+        if (bitmap && !isStale()) {
+          this.failedTiles.delete(key);
           this.tiles.set(key, bitmap);
           return bitmap;
         }
-        if (bitmap && controller.signal.aborted) {
+        if (bitmap) {
           try {
             bitmap.close();
           } catch {
             // Ignore
           }
+          return undefined;
+        }
+        if (!isStale()) {
+          this.recordFailure(this.failedTiles, key);
         }
         return undefined;
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!isStale()) {
+          this.recordFailure(this.failedTiles, key);
+        }
+        return undefined;
+      })
       .finally(() => {
-        this.inFlightTiles.delete(key);
-        this.tileControllers.delete(key);
+        if (this.inFlightTiles.get(key) === promise) {
+          this.inFlightTiles.delete(key);
+        }
+        if (this.tileControllers.get(key) === controller) {
+          this.tileControllers.delete(key);
+        }
       });
 
     this.inFlightTiles.set(key, promise);
@@ -408,7 +523,12 @@ export class MediaCache<TBitmap extends ClosableBitmap = ImageBitmap> {
     samplesPerPeak: WaveformLodSamplesPerPeak,
   ): Int16Array | undefined {
     const key = formatWaveformCacheKey(assetId, streamIndex, samplesPerPeak);
-    return this.waveforms.get(key)?.peaks;
+    const entry = this.waveforms.get(key);
+    if (!entry) return undefined;
+    // Refresh LRU order
+    this.waveforms.delete(key);
+    this.waveforms.set(key, entry);
+    return entry.peaks;
   }
 
   getBestAvailableWaveform(
@@ -418,26 +538,42 @@ export class MediaCache<TBitmap extends ClosableBitmap = ImageBitmap> {
   ): WaveformEntry | undefined {
     const exactKey = formatWaveformCacheKey(assetId, streamIndex, preferredSamplesPerPeak);
     const exact = this.waveforms.get(exactKey);
-    if (exact) return exact;
+    if (exact) {
+      // Refresh LRU order on exact hit
+      this.waveforms.delete(exactKey);
+      this.waveforms.set(exactKey, exact);
+      return exact;
+    }
 
+    let best: WaveformEntry | undefined;
+    let bestDist = Infinity;
     for (const tier of WAVEFORM_LOD_TIERS) {
+      if (tier === preferredSamplesPerPeak) continue;
       const candidate = this.waveforms.get(
         formatWaveformCacheKey(assetId, streamIndex, tier),
       );
-      if (candidate) return candidate;
+      if (!candidate) continue;
+      const dist = Math.abs(tier - preferredSamplesPerPeak);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = candidate;
+      }
     }
-    return undefined;
+    return best;
   }
 
   requestWaveform(
     assetId: string,
     streamIndex: number,
     samplesPerPeak: WaveformLodSamplesPerPeak,
-    fetcher: () => Promise<ArrayBuffer | Uint8Array | Int16Array | string | undefined>,
+    fetcher: (signal: AbortSignal) => Promise<ArrayBuffer | Uint8Array | Int16Array | string | undefined>,
   ): Promise<Int16Array | undefined> {
     const key = formatWaveformCacheKey(assetId, streamIndex, samplesPerPeak);
     const cached = this.waveforms.get(key);
     if (cached) {
+      // Refresh LRU order
+      this.waveforms.delete(key);
+      this.waveforms.set(key, cached);
       return Promise.resolve(cached.peaks);
     }
 
@@ -446,11 +582,30 @@ export class MediaCache<TBitmap extends ClosableBitmap = ImageBitmap> {
       return existing;
     }
 
-    const promise = fetcher()
+    if (this.isInFailureBackoff(this.failedWaveforms, key)) {
+      return Promise.resolve(undefined);
+    }
+
+    const controller = new AbortController();
+    const generation = this.getAssetGeneration(assetId);
+    const clearGen = this.clearGeneration;
+    this.waveformControllers.set(key, controller);
+
+    const isStale = (): boolean =>
+      controller.signal.aborted ||
+      this.clearGeneration !== clearGen ||
+      this.getAssetGeneration(assetId) !== generation;
+
+    const promise = fetcher(controller.signal)
       .then((raw) => {
-        if (!raw) return undefined;
+        if (isStale()) return undefined;
+        if (!raw) {
+          this.recordFailure(this.failedWaveforms, key);
+          return undefined;
+        }
         const peaks = parseWaveformPeaks(raw);
-        this.waveforms.set(key, {
+        this.failedWaveforms.delete(key);
+        this.setWaveformEntry(key, {
           assetId,
           streamIndex,
           samplesPerPeak,
@@ -458,9 +613,19 @@ export class MediaCache<TBitmap extends ClosableBitmap = ImageBitmap> {
         });
         return peaks;
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!isStale()) {
+          this.recordFailure(this.failedWaveforms, key);
+        }
+        return undefined;
+      })
       .finally(() => {
-        this.inFlightWaveforms.delete(key);
+        if (this.inFlightWaveforms.get(key) === promise) {
+          this.inFlightWaveforms.delete(key);
+        }
+        if (this.waveformControllers.get(key) === controller) {
+          this.waveformControllers.delete(key);
+        }
       });
 
     this.inFlightWaveforms.set(key, promise);
@@ -468,10 +633,11 @@ export class MediaCache<TBitmap extends ClosableBitmap = ImageBitmap> {
   }
 
   invalidateAsset(assetId: string): void {
+    this.bumpAssetGeneration(assetId);
     this.tiles.invalidateAsset(assetId);
-    const prefix = `${assetId}::`;
-    for (const key of Array.from(this.waveforms.keys())) {
-      if (key.startsWith(prefix)) {
+    const prefix = encodeAssetKeyPrefix(assetId);
+    for (const [key, entry] of this.waveforms.entries()) {
+      if (entry.assetId === assetId || key.startsWith(prefix)) {
         this.waveforms.delete(key);
       }
     }
@@ -482,15 +648,39 @@ export class MediaCache<TBitmap extends ClosableBitmap = ImageBitmap> {
         this.inFlightTiles.delete(key);
       }
     }
+    for (const [key, controller] of this.waveformControllers.entries()) {
+      if (key.startsWith(prefix)) {
+        controller.abort();
+        this.waveformControllers.delete(key);
+        this.inFlightWaveforms.delete(key);
+      }
+    }
+    for (const key of this.failedTiles.keys()) {
+      if (key.startsWith(prefix)) {
+        this.failedTiles.delete(key);
+      }
+    }
+    for (const key of this.failedWaveforms.keys()) {
+      if (key.startsWith(prefix)) {
+        this.failedWaveforms.delete(key);
+      }
+    }
   }
 
   clear(): void {
+    this.clearGeneration++;
     for (const controller of this.tileControllers.values()) {
       controller.abort();
     }
+    for (const controller of this.waveformControllers.values()) {
+      controller.abort();
+    }
     this.tileControllers.clear();
+    this.waveformControllers.clear();
     this.inFlightTiles.clear();
     this.inFlightWaveforms.clear();
+    this.failedTiles.clear();
+    this.failedWaveforms.clear();
     this.waveforms.clear();
     this.tiles.clear();
   }

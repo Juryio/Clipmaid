@@ -63,13 +63,28 @@ function buildAudioStreams(
   return streams;
 }
 
+function sanitizePositiveFinite(
+  value: number | undefined | null,
+  fallback: number,
+  min = 0,
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return fallback;
+  }
+  return Math.max(min, value);
+}
+
 export function libraryClipToAsset(
   clip: ClipItem,
   assetUrlOverride?: string,
 ): MediaAsset {
   const dims = parseResolutionString(clip.resolution || "1920x1080");
   const roles = clip.audioTrackRoles ?? [];
-  const trackCount = Math.max(clip.audioTracks ?? 1, roles.length);
+  const rawTrackCount =
+    typeof clip.audioTracks === "number" && Number.isFinite(clip.audioTracks)
+      ? Math.floor(clip.audioTracks)
+      : 1;
+  const trackCount = Math.max(rawTrackCount, roles.length);
 
   return {
     id: `asset_lib_${clip.id}`,
@@ -77,8 +92,8 @@ export function libraryClipToAsset(
     name: clip.title || clip.id,
     filePath: clip.filePath,
     assetUrl: assetUrlOverride ?? clip.videoUrl ?? clip.filePath ?? "",
-    durationSec: Math.max(0.1, clip.durationSec),
-    fps: clip.fps > 0 ? clip.fps : 60,
+    durationSec: sanitizePositiveFinite(clip.durationSec, 0.1, 0.1),
+    fps: sanitizePositiveFinite(clip.fps, 60),
     width: dims.width,
     height: dims.height,
     hasVideo: true,
@@ -92,16 +107,18 @@ export function importedMediaToAsset(
 ): MediaAsset {
   const safeDuration =
     info.kind === "image"
-      ? info.duration_sec > 0
-        ? info.duration_sec
-        : 5.0
-      : Math.max(0.1, info.duration_sec);
+      ? sanitizePositiveFinite(info.duration_sec, 5.0)
+      : sanitizePositiveFinite(info.duration_sec, 0.1, 0.1);
 
+  const safeAudioTracks =
+    typeof info.audio_tracks === "number" && Number.isFinite(info.audio_tracks)
+      ? Math.max(0, Math.floor(info.audio_tracks))
+      : 0;
   const audioCount =
     info.kind === "image"
       ? 0
       : Math.max(
-          info.audio_tracks,
+          safeAudioTracks,
           info.audio_track_roles?.length ?? 0,
           info.kind === "audio" ? 1 : 0,
         );
@@ -113,9 +130,15 @@ export function importedMediaToAsset(
     filePath: info.file_path,
     assetUrl: assetUrl ?? info.file_path,
     durationSec: safeDuration,
-    fps: info.fps > 0 ? info.fps : 60,
-    width: info.width > 0 ? info.width : 1920,
-    height: info.height > 0 ? info.height : 1080,
+    fps: sanitizePositiveFinite(info.fps, 60),
+    width:
+      typeof info.width === "number" && Number.isFinite(info.width) && info.width > 0
+        ? Math.round(info.width)
+        : 1920,
+    height:
+      typeof info.height === "number" && Number.isFinite(info.height) && info.height > 0
+        ? Math.round(info.height)
+        : 1080,
     hasVideo: info.kind === "video",
     audioStreams: buildAudioStreams(audioCount, info.audio_track_roles),
   };
@@ -131,7 +154,7 @@ export function clipItemToInitialProject(
   options: ClipItemToProjectOptions = {},
 ): ProjectState {
   const asset = libraryClipToAsset(clip, options.assetUrl);
-  const fps = options.fps && options.fps > 0 ? options.fps : asset.fps;
+  const fps = sanitizePositiveFinite(options.fps, asset.fps);
   const aspectRatio: StudioAspectRatio = clip.aspectRatio || "original";
   const canvasDims = resolveCanvasDimensions(aspectRatio, asset.width, asset.height);
 
@@ -149,10 +172,24 @@ export function clipItemToInitialProject(
 
   project = addMediaAsset(project, asset);
 
-  const trimStart = Math.max(0, clip.trimStartSec ?? 0);
+  const minFrame = 1 / fps;
+  const maxTrimStart = Math.max(0, asset.durationSec - minFrame);
+  const rawTrimStart =
+    typeof clip.trimStartSec === "number" && Number.isFinite(clip.trimStartSec)
+      ? clip.trimStartSec
+      : 0;
+  const trimStart = Math.min(maxTrimStart, Math.max(0, rawTrimStart));
+
+  const rawTrimEndInput =
+    typeof clip.trimEndSec === "number" && Number.isFinite(clip.trimEndSec)
+      ? clip.trimEndSec
+      : asset.durationSec;
   const rawTrimEnd =
-    clip.trimEndSec > trimStart ? clip.trimEndSec : asset.durationSec;
-  const trimEnd = Math.min(asset.durationSec, Math.max(trimStart + 1 / fps, rawTrimEnd));
+    rawTrimEndInput > trimStart ? rawTrimEndInput : asset.durationSec;
+  const trimEnd = Math.min(
+    asset.durationSec,
+    Math.max(trimStart + minFrame, rawTrimEnd),
+  );
 
   const trackVolumesPct: Record<string, number> = {
     ...(clip.trackVolumes ?? {}),
@@ -211,15 +248,54 @@ export function clipItemToInitialProject(
 }
 
 function toSupportedAspectRatioMode(aspect: StudioAspectRatio): AspectRatioMode {
-  if (
-    aspect === "original" ||
-    aspect === "9:16" ||
-    aspect === "1:1" ||
-    aspect === "4:5"
-  ) {
-    return aspect;
+  // Backend accepts Option<String> for aspect_ratio; preserve all StudioAspectRatio
+  // values until AspectRatioMode in src/types/clipmaid.ts is widened.
+  switch (aspect) {
+    case "original":
+    case "16:9":
+    case "4:3":
+    case "9:16":
+    case "1:1":
+    case "4:5":
+      return aspect as AspectRatioMode;
+    default:
+      return "original";
   }
-  return "original";
+}
+
+function mapTimelineTimeToSourceTime(
+  timeSec: number,
+  sourceClips: readonly VideoClip[],
+): number {
+  const eps = 1e-4;
+  const containingClip = sourceClips.find(
+    (c) =>
+      timeSec >= c.startTime - eps &&
+      timeSec <= c.startTime + c.duration + eps,
+  );
+  if (containingClip) {
+    const speed = sanitizePositiveFinite(containingClip.speed, 1);
+    const localTime = Math.max(
+      0,
+      Math.min(containingClip.duration, timeSec - containingClip.startTime),
+    );
+    const rawSource = containingClip.reversed
+      ? containingClip.sourceOut - localTime * speed
+      : containingClip.sourceIn + localTime * speed;
+    const minSource = Math.min(containingClip.sourceIn, containingClip.sourceOut);
+    const maxSource = Math.max(containingClip.sourceIn, containingClip.sourceOut);
+    return Math.min(maxSource, Math.max(minSource, rawSource));
+  }
+
+  const firstClip = sourceClips[0];
+  if (!firstClip) {
+    return timeSec;
+  }
+  const speed = sanitizePositiveFinite(firstClip.speed, 1);
+  const localTime = timeSec - firstClip.startTime;
+  return firstClip.reversed
+    ? firstClip.sourceOut - localTime * speed
+    : firstClip.sourceIn + localTime * speed;
 }
 
 export function projectToMetadataPatch(
@@ -229,15 +305,18 @@ export function projectToMetadataPatch(
   const mainTrack = project.tracks["V1"];
   const sourceAssetId = `asset_lib_${originalClip.id}`;
 
-  const primaryVideo = (mainTrack?.clipIds ?? [])
+  const sourceVideos = (mainTrack?.clipIds ?? [])
     .map((id) => project.clips[id])
-    .find(
+    .filter(
       (c): c is VideoClip =>
         Boolean(c) &&
         c.kind === "video" &&
         (c.assetId === sourceAssetId ||
           project.assets[c.assetId]?.filePath === originalClip.filePath),
-    );
+    )
+    .sort((a, b) => a.startTime - b.startTime || a.id.localeCompare(b.id));
+
+  const primaryVideo = sourceVideos[0];
 
   const patch: Omit<UpdateClipMetadataRequest, "file_path"> = {
     title: project.name,
@@ -245,8 +324,8 @@ export function projectToMetadataPatch(
   };
 
   if (primaryVideo) {
-    patch.trim_start_sec = primaryVideo.sourceIn;
-    patch.trim_end_sec = primaryVideo.sourceOut;
+    patch.trim_start_sec = Math.min(...sourceVideos.map((c) => c.sourceIn));
+    patch.trim_end_sec = Math.max(...sourceVideos.map((c) => c.sourceOut));
 
     const vols = primaryVideo.audio.trackVolumesPct;
     const mutes = primaryVideo.audio.trackMutes;
@@ -263,14 +342,40 @@ export function projectToMetadataPatch(
     if (mutes["mic"] !== undefined) patch.mic_muted = mutes["mic"];
   }
 
-  if (project.markers && project.markers.length > 0) {
-    const offset = primaryVideo?.sourceIn ?? 0;
-    patch.bookmarks = project.markers
-      .map((m) => Number((m.timeSec + offset).toFixed(3)))
-      .filter((sec) => Number.isFinite(sec) && sec >= 0);
-  } else {
-    patch.bookmarks = [];
-  }
+  const origTrimStart =
+    typeof originalClip.trimStartSec === "number" &&
+    Number.isFinite(originalClip.trimStartSec)
+      ? Math.max(0, originalClip.trimStartSec)
+      : 0;
+  const origDuration = sanitizePositiveFinite(originalClip.durationSec, 0.1, 0.1);
+  const origTrimEnd =
+    typeof originalClip.trimEndSec === "number" &&
+    Number.isFinite(originalClip.trimEndSec) &&
+    originalClip.trimEndSec > origTrimStart
+      ? Math.min(origDuration, originalClip.trimEndSec)
+      : origDuration;
+
+  const preservedOutOfRange = (originalClip.bookmarks ?? [])
+    .filter(
+      (sec) =>
+        Number.isFinite(sec) &&
+        sec >= 0 &&
+        (sec < origTrimStart || sec > origTrimEnd),
+    )
+    .map((sec) => Number(sec.toFixed(3)));
+
+  const mappedMarkers = (project.markers ?? [])
+    .filter((m) => Number.isFinite(m.timeSec))
+    .map((m) =>
+      Number(mapTimelineTimeToSourceTime(m.timeSec, sourceVideos).toFixed(3)),
+    )
+    .filter((sec) => Number.isFinite(sec) && sec >= 0);
+
+  const combined = Array.from(
+    new Set([...preservedOutOfRange, ...mappedMarkers]),
+  ).sort((a, b) => a - b);
+
+  patch.bookmarks = combined;
 
   return patch;
 }

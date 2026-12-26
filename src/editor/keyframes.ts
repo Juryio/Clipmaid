@@ -50,7 +50,11 @@ export function evaluateEasing(t: number, easing: EasingMode): number {
 }
 
 export function sortKeyframes(keyframes: readonly Keyframe[]): Keyframe[] {
-  return [...keyframes].sort((a, b) => a.localTime - b.localTime);
+  return [...keyframes].sort((a, b) => {
+    const ta = Number.isFinite(a.localTime) ? a.localTime : Number.POSITIVE_INFINITY;
+    const tb = Number.isFinite(b.localTime) ? b.localTime : Number.POSITIVE_INFINITY;
+    return ta - tb;
+  });
 }
 
 export function evaluateKeyframeChannel(
@@ -58,8 +62,16 @@ export function evaluateKeyframeChannel(
   localTime: Seconds,
   fallbackValue: number,
 ): number {
-  if (!keyframes || keyframes.length === 0) return fallbackValue;
-  const sorted = sortKeyframes(keyframes);
+  const safeFallback = Number.isFinite(fallbackValue) ? fallbackValue : 0;
+  if (!keyframes || keyframes.length === 0 || !Number.isFinite(localTime)) {
+    return safeFallback;
+  }
+  const finite = keyframes.filter(
+    (kf) => Number.isFinite(kf.localTime) && Number.isFinite(kf.value),
+  );
+  if (finite.length === 0) return safeFallback;
+
+  const sorted = sortKeyframes(finite);
   if (localTime <= sorted[0].localTime) return sorted[0].value;
   const last = sorted[sorted.length - 1];
   if (localTime >= last.localTime) return last.value;
@@ -72,7 +84,8 @@ export function evaluateKeyframeChannel(
       if (span <= 1e-9) return k1.value;
       const ratio = (localTime - k0.localTime) / span;
       const eased = evaluateEasing(ratio, k0.easing);
-      return k0.value + (k1.value - k0.value) * eased;
+      const interpolated = k0.value + (k1.value - k0.value) * eased;
+      return Number.isFinite(interpolated) ? interpolated : safeFallback;
     }
   }
 
@@ -114,9 +127,11 @@ export function hasKeyframeAt(
   localTime: Seconds,
   epsilon = 0.02,
 ): boolean {
+  if (!Number.isFinite(localTime)) return false;
   const list = clip.keyframes[prop];
   if (!list || list.length === 0) return false;
-  return list.some((kf) => Math.abs(kf.localTime - localTime) <= epsilon);
+  const eps = Number.isFinite(epsilon) && epsilon >= 0 ? epsilon : 0.02;
+  return list.some((kf) => Number.isFinite(kf.localTime) && Math.abs(kf.localTime - localTime) <= eps);
 }
 
 export function upsertKeyframe<T extends Clip>(
@@ -127,9 +142,14 @@ export function upsertKeyframe<T extends Clip>(
   easing: EasingMode = "linear",
   epsilon = 0.02,
 ): T {
-  const clampedTime = clampRange(localTime, 0, Math.max(0, clip.duration));
+  if (!Number.isFinite(localTime) || !Number.isFinite(value)) return clip;
+  const maxDur = Number.isFinite(clip.duration) ? Math.max(0, clip.duration) : 0;
+  const clampedTime = clampRange(localTime, 0, maxDur);
+  const eps = Number.isFinite(epsilon) && epsilon >= 0 ? epsilon : 0.02;
   const existing = clip.keyframes[prop] ?? [];
-  const idx = existing.findIndex((kf) => Math.abs(kf.localTime - clampedTime) <= epsilon);
+  const idx = existing.findIndex(
+    (kf) => Number.isFinite(kf.localTime) && Math.abs(kf.localTime - clampedTime) <= eps,
+  );
 
   let nextList: Keyframe[];
   if (idx >= 0) {
@@ -158,10 +178,14 @@ export function removeKeyframe<T extends Clip>(
   localTime: Seconds,
   epsilon = 0.02,
 ): T {
+  if (!Number.isFinite(localTime)) return clip;
   const existing = clip.keyframes[prop];
   if (!existing || existing.length === 0) return clip;
+  const eps = Number.isFinite(epsilon) && epsilon >= 0 ? epsilon : 0.02;
 
-  const filtered = existing.filter((kf) => Math.abs(kf.localTime - localTime) > epsilon);
+  const filtered = existing.filter(
+    (kf) => !Number.isFinite(kf.localTime) || Math.abs(kf.localTime - localTime) > eps,
+  );
   if (filtered.length === existing.length) return clip;
 
   const nextKeyframes: KeyframeMap = { ...clip.keyframes };
@@ -186,8 +210,14 @@ export function compileKeyframeFfmpegExpr(
     return formatExprNum(fallbackValue);
   }
 
-  const maxDur = Math.max(0, clipDuration);
-  const sorted = sortKeyframes(keyframes).map((kf) => ({
+  const maxDur = Number.isFinite(clipDuration) ? Math.max(0, clipDuration) : 0;
+  const finite = keyframes.filter(
+    (kf) => Number.isFinite(kf.localTime) && Number.isFinite(kf.value),
+  );
+  if (finite.length === 0) {
+    return formatExprNum(fallbackValue);
+  }
+  const sorted = sortKeyframes(finite).map((kf) => ({
     ...kf,
     localTime: clampRange(kf.localTime, 0, maxDur),
   }));

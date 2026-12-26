@@ -120,6 +120,7 @@ export interface ShortcutKeyEvent {
   metaKey?: boolean;
   shiftKey?: boolean;
   altKey?: boolean;
+  isComposing?: boolean;
   target?: {
     tagName?: string;
     isContentEditable?: boolean;
@@ -143,6 +144,10 @@ export function resolveShortcutAction(
   event: ShortcutKeyEvent,
   context: ShortcutContext = {},
 ): ShortcutAction | null {
+  if (event.isComposing) {
+    return null;
+  }
+
   const ctrl = Boolean(event.ctrlKey || event.metaKey);
   const shift = Boolean(event.shiftKey);
   const alt = Boolean(event.altKey);
@@ -163,6 +168,14 @@ export function resolveShortcutAction(
 
   // Ctrl / Meta modified shortcuts
   if (ctrl && !alt) {
+    // Match zoom shortcuts regardless of shiftKey since `+` and `_` require Shift on standard keyboards.
+    if (key === "=" || key === "+") {
+      return "zoom-in";
+    }
+    if (key === "-" || key === "_") {
+      return "zoom-out";
+    }
+
     if (shift) {
       switch (lower) {
         case "b":
@@ -196,12 +209,6 @@ export function resolveShortcutAction(
           return "group";
         case "m":
           return "toggle-mute-clip";
-        case "=":
-        case "+":
-          return "zoom-in";
-        case "-":
-        case "_":
-          return "zoom-out";
       }
     }
     return null;
@@ -214,8 +221,6 @@ export function resolveShortcutAction(
         case "m":
           return "add-marker-dialog";
         case "x":
-        case "i":
-        case "o":
           return "clear-in-out";
       }
     }
