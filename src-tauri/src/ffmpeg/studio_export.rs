@@ -961,7 +961,8 @@ fn build_reverse_proxy_video_filter(start_sec: f64, end_sec: f64) -> String {
     )
 }
 
-/// Escapes `%` as `%%` so FFmpeg's `image2` muxer treats literal `%` characters in
+#[cfg_attr(not(test), allow(dead_code))]
+/// Escapes `%` as `%%` (multi-frame sequence patterns only; NOT for single-frame `-update 1` outputs) so FFmpeg's `image2` muxer treats literal `%` characters in
 /// directory/file paths safely instead of interpreting them as printf specifiers.
 fn escape_ffmpeg_image2_path(path: &Path) -> String {
     path.to_string_lossy().replace('%', "%%")
@@ -2698,12 +2699,13 @@ pub fn generate_filmstrip_lod_tile(
     }
 
     let tmp_path = unique_temp_asset_path(&strip_dir, "lod", "jpg");
-    let escaped_tmp_path = escape_ffmpeg_image2_path(&tmp_path);
+    // Single-frame output with `-update 1`: pass the raw path (`%%` would be written literally).
+    let escaped_tmp_path = tmp_path.to_string_lossy().to_string();
     let ts_str = format!("{bucket_ts:.3}");
     let status = new_command("ffmpeg")
         .args(["-v", "error", "-y", "-ss", &ts_str, "-i"])
         .arg(video_path)
-        .args(["-frames:v", "1", "-vf", "scale=160:-2:flags=fast_bilinear", "-q:v", "5"])
+        .args(["-frames:v", "1", "-update", "1", "-vf", "scale=160:-2:flags=fast_bilinear", "-q:v", "5"])
         .arg(&escaped_tmp_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

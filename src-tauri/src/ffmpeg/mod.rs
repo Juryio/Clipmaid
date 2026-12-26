@@ -609,9 +609,17 @@ fn sanitize_cache_stem(raw: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 /// Escapes `%` as `%%` so FFmpeg's `image2` muxer treats literal percent signs in paths safely.
 pub fn escape_image2_path(path: &Path) -> String {
     path.to_string_lossy().replace('%', "%%")
+}
+
+/// Output argument for single-frame image2 outputs (`-frames:v 1 -update 1`): the raw path.
+/// With `-update 1` FFmpeg writes the exact filename and does not interpret `%` as a pattern;
+/// escaping as `%%` would be written literally (e.g. `[50%%].jpg`).
+pub fn single_frame_output_arg(path: &Path) -> String {
+    path.to_string_lossy().to_string()
 }
 
 const MAX_THUMB_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -761,11 +769,11 @@ pub fn generate_thumbnail(
     let run_extract = |seek_sec: f64| -> Result<bool, String> {
         let seek_str = format!("{seek_sec:.3}");
         let tmp_path = unique_temp_asset_path(thumb_dir, "thumb", "jpg");
-        let tmp_arg = escape_image2_path(&tmp_path);
+        let tmp_arg = single_frame_output_arg(&tmp_path);
         let status = new_command("ffmpeg")
             .args(["-v", "error", "-y", "-ss", &seek_str, "-i"])
             .arg(video_path)
-            .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3"])
+            .args(["-frames:v", "1", "-update", "1", "-vf", "scale=640:-2", "-q:v", "3"])
             .arg(&tmp_arg)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -821,7 +829,7 @@ pub fn capture_monitor_preview(
                 .map_err(|e| format!("Failed to create monitor preview dir: {e}"))?;
         }
         let size_arg = format!("{width}x{height}");
-        let output_arg = escape_image2_path(output_path);
+        let output_arg = single_frame_output_arg(output_path);
         let status = new_command("ffmpeg")
             .args([
                 "-v",
@@ -838,6 +846,8 @@ pub fn capture_monitor_preview(
                 "-i",
                 "desktop",
                 "-frames:v",
+                "1",
+                "-update",
                 "1",
                 "-vf",
                 "scale=320:-2",
@@ -916,7 +926,7 @@ pub fn capture_frame_snapshot(
     }
 
     let ts = format!("{:.3}", timestamp_sec.max(0.0));
-    let out_arg = escape_image2_path(&out_path);
+    let out_arg = single_frame_output_arg(&out_path);
     let output = new_command("ffmpeg")
         .args(["-v", "error", "-y", "-ss", &ts, "-i"])
         .arg(video_path)
@@ -2497,8 +2507,21 @@ mod tests {
     }
 
     #[test]
-    fn escapes_image2_percent_and_bounds_cache_keys() {
+    fn single_frame_output_arg_keeps_percent_raw() {
+        // Single-frame outputs use `-update 1`, so `%` must NOT be doubled.
         assert_eq!(
+            single_frame_output_arg(Path::new(r"C:\Clips\[50%].jpg")),
+            r"C:\Clips\[50%].jpg"
+        );
+        // Multi-frame sequence patterns still require `%%` escaping for literal percents.
+        assert_eq!(
+            escape_image2_path(Path::new(r"C:\Clips\[50%]_%03d.jpg")),
+            r"C:\Clips\[50%%]_%%03d.jpg"
+        );
+    }
+
+    #[test]
+    fn escapes_image2_percent_and_bounds_cache_keys() {        assert_eq!(
             escape_image2_path(Path::new(r"C:\Clips\100% Win\thumb_%d.jpg")),
             r"C:\Clips\100%% Win\thumb_%%d.jpg"
         );

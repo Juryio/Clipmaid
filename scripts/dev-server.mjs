@@ -26,7 +26,7 @@ function isProcessInWorkspace(procInfo) {
   if (!procInfo) return false;
   const execPath = normalizeForMatch(procInfo.ExecutablePath);
   const cmdLine = normalizeForMatch(procInfo.CommandLine);
-  return execPath.startsWith(normalizedRepoRoot) || cmdLine.includes(normalizedRepoRoot);
+  return (execPath === normalizedRepoRoot || execPath.startsWith(normalizedRepoRoot + "/") || cmdLine.includes(normalizedRepoRoot));
 }
 
 function runPowerShellJson(command) {
