@@ -9,41 +9,59 @@ import {
 import { triggerAction, type ClipmaidStatus } from "../clipmaid-client";
 import { statusPoller } from "../status-poller";
 
+export type ToggleMicSettings = {
+  port?: number;
+};
+
 @action({ UUID: "com.clipmaid.streamdeck.toggle-mic" })
-export class ToggleMicAction extends SingletonAction {
+export class ToggleMicAction extends SingletonAction<ToggleMicSettings> {
   private unsubscribe: (() => void) | null = null;
   private visibleIds = new Set<string>();
+  private refreshTimers = new Set<ReturnType<typeof setTimeout>>();
 
-  override onWillAppear(ev: WillAppearEvent): void {
+  override onWillAppear(ev: WillAppearEvent<ToggleMicSettings>): void {
     this.visibleIds.add(ev.action.id);
+    const port = ev.payload.settings?.port;
     if (!this.unsubscribe) {
       this.unsubscribe = statusPoller.subscribe((status) => {
         this.applyStatus(status);
-      });
+      }, port);
+    } else if (port !== undefined) {
+      statusPoller.setPort(port);
     }
   }
 
-  override onWillDisappear(ev: WillDisappearEvent): void {
+  override onWillDisappear(ev: WillDisappearEvent<ToggleMicSettings>): void {
     this.visibleIds.delete(ev.action.id);
-    if (this.visibleIds.size === 0 && this.unsubscribe) {
-      this.unsubscribe();
-      this.unsubscribe = null;
+    if (this.visibleIds.size === 0) {
+      for (const timer of this.refreshTimers) {
+        clearTimeout(timer);
+      }
+      this.refreshTimers.clear();
+      if (this.unsubscribe) {
+        this.unsubscribe();
+        this.unsubscribe = null;
+      }
     }
   }
 
-  override async onKeyDown(ev: KeyDownEvent): Promise<void> {
-    const result = await triggerAction("toggle_mic");
+  override async onKeyDown(ev: KeyDownEvent<ToggleMicSettings>): Promise<void> {
+    const port = ev.payload.settings?.port;
+    const result = await triggerAction("toggle_mic", { port });
     if (!result.ok) {
       await ev.action.showAlert();
       return;
     }
-    setTimeout(() => {
-      void statusPoller.refreshNow();
+    const timer = setTimeout(() => {
+      this.refreshTimers.delete(timer);
+      void statusPoller.refreshNow(port);
     }, 200);
+    this.refreshTimers.add(timer);
   }
 
   private applyStatus(status: ClipmaidStatus | null): void {
-    const targetState = status?.mic_muted ? 1 : 0;
+    if (!status) return;
+    const targetState = status.mic_muted ? 1 : 0;
     for (const act of this.actions) {
       if (act.isKey()) {
         void act.setState(targetState);

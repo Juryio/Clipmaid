@@ -4,10 +4,14 @@ use std::f32::consts::PI;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 use std::time::UNIX_EPOCH;
 
 use crate::ffmpeg;
+
+const MAX_CUSTOM_WAV_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub enum SoundKind {
@@ -19,6 +23,7 @@ pub enum SoundKind {
 
 static ACTIVE_WAV: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 static CUSTOM_WAV_CACHE: OnceLock<Mutex<Option<(String, u64, Vec<u8>)>>> = OnceLock::new();
+static PLAY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct WarmNote {
     freq_hz: f32,
@@ -235,6 +240,10 @@ fn load_custom_wav(custom_path: &str) -> Option<Vec<u8>> {
         .map(|e| e.eq_ignore_ascii_case("wav"))
         .unwrap_or(false);
 
+    if is_wav && meta.len() > MAX_CUSTOM_WAV_BYTES {
+        return None;
+    }
+
     let wav_bytes = if is_wav {
         fs::read(path).ok()?
     } else {
@@ -264,7 +273,11 @@ fn load_custom_wav(custom_path: &str) -> Option<Vec<u8>> {
         output.stdout
     };
 
-    if wav_bytes.len() <= 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+    if wav_bytes.len() as u64 > MAX_CUSTOM_WAV_BYTES
+        || wav_bytes.len() <= 44
+        || &wav_bytes[0..4] != b"RIFF"
+        || &wav_bytes[8..12] != b"WAVE"
+    {
         return None;
     }
 
@@ -277,43 +290,57 @@ fn load_custom_wav(custom_path: &str) -> Option<Vec<u8>> {
 
 /// Plays a non-blocking notification sound, using `custom_path` when valid or falling
 /// back to the warm synthesized default sound for `kind`.
+/// Disk/FFmpeg loading is offloaded to a background thread so callers never block.
 pub fn play_sound_with_custom(kind: SoundKind, custom_path: Option<&str>) {
-    let wav = custom_path
-        .and_then(load_custom_wav)
-        .unwrap_or_else(|| build_wav_for_kind(kind));
+    let seq = PLAY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let custom_owned = custom_path.map(str::to_string);
 
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "winmm")]
-        extern "system" {
-            fn PlaySoundW(psz_sound: *const u16, hmod: isize, fdw_sound: u32) -> i32;
+    thread::spawn(move || {
+        let wav = custom_owned
+            .as_deref()
+            .and_then(load_custom_wav)
+            .unwrap_or_else(|| build_wav_for_kind(kind));
+
+        if PLAY_SEQ.load(Ordering::SeqCst) != seq {
+            return;
         }
 
-        const SND_ASYNC: u32 = 0x0001;
-        const SND_NODEFAULT: u32 = 0x0002;
-        const SND_MEMORY: u32 = 0x0004;
-
-        let store = ACTIVE_WAV.get_or_init(|| Mutex::new(Vec::new()));
-        if let Ok(mut guard) = store.lock() {
-            unsafe {
-                // Stop any in-flight async sound before overwriting ACTIVE_WAV.
-                PlaySoundW(std::ptr::null(), 0, 0);
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn PlaySoundW(psz_sound: *const u16, hmod: isize, fdw_sound: u32) -> i32;
             }
-            *guard = wav;
-            unsafe {
-                PlaySoundW(
-                    guard.as_ptr() as *const u16,
-                    0,
-                    SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-                );
+
+            const SND_ASYNC: u32 = 0x0001;
+            const SND_NODEFAULT: u32 = 0x0002;
+            const SND_MEMORY: u32 = 0x0004;
+
+            let store = ACTIVE_WAV.get_or_init(|| Mutex::new(Vec::new()));
+            if let Ok(mut guard) = store.lock() {
+                if PLAY_SEQ.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                unsafe {
+                    // Stop any in-flight async sound before overwriting ACTIVE_WAV.
+                    PlaySoundW(std::ptr::null(), 0, 0);
+                }
+                *guard = wav;
+                unsafe {
+                    PlaySoundW(
+                        guard.as_ptr() as *const u16,
+                        0,
+                        SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+                    );
+                }
             }
         }
-    }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = wav;
-    }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = wav;
+        }
+    });
 }
 
 /// Plays the warm synthesized default notification sound for `kind`.

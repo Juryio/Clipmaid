@@ -84,7 +84,7 @@ export interface AutoClipTriggerOption {
 export interface AutoClipGameRule {
   id: string;
   name: string;
-  integration: string;
+  integration: "live_api" | "log_file" | "vision_beta";
   is_beta: boolean;
   enabled: boolean;
   clip_duration_sec: number;
@@ -144,7 +144,7 @@ export interface ClipmaidSettings {
   ui_radius: string;
   ui_border_style: string;
   ui_density: string;
-  auto_clip_config?: AutoClipConfig;
+  auto_clip_config: AutoClipConfig;
 }
 
 export interface MonitorInfo {
@@ -226,7 +226,7 @@ export interface ClipRecord {
   audio_track_roles: string[];
   track_volumes: Record<string, number>;
   track_mutes: Record<string, boolean>;
-  bookmarks?: number[];
+  bookmarks: number[];
 }
 
 export interface UpdateClipMetadataRequest {
@@ -324,8 +324,8 @@ export interface CaptureStatus {
   buffer_segments: number;
   active_game: string | null;
   active_monitor: string | null;
-  is_mic_muted?: boolean;
-  active_audio_roles?: string[];
+  is_mic_muted: boolean;
+  active_audio_roles: string[];
 }
 
 export interface ManualRecordingStatus {
@@ -339,7 +339,7 @@ export interface ManualRecordingStatus {
 export interface ScreenshotResult {
   file_path: string;
   file_name: string;
-  game?: string;
+  game: string;
   width: number;
   height: number;
   copied_to_clipboard: boolean;
@@ -466,7 +466,7 @@ export interface ImportedMediaInfo {
   height: number;
   fps: number;
   audio_tracks: number;
-  audio_track_roles?: string[];
+  audio_track_roles: string[];
 }
 
 export interface StudioExportParams {

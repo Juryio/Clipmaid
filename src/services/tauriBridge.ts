@@ -29,13 +29,35 @@ import type {
 
 const FALLBACK_APP_INFO: AppInfo = {
   name: "Clipmaid",
-  version: "0.1.0",
+  version: "0.2.0",
   platform: "browser-preview",
   capture_backend: "Windows Graphics Capture / DXGI + WASAPI",
   ffmpeg_available: false,
   ffprobe_available: false,
   available_encoders: ["Software (x264)"],
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isValidClipRecord(value: unknown): value is ClipRecord {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    value.id.length > 0 &&
+    typeof value.file_name === "string" &&
+    typeof value.file_path === "string" &&
+    typeof value.title === "string" &&
+    typeof value.game === "string" &&
+    typeof value.category === "string" &&
+    typeof value.size_bytes === "number" &&
+    Number.isFinite(value.size_bytes) &&
+    typeof value.duration_sec === "number" &&
+    Number.isFinite(value.duration_sec) &&
+    Array.isArray(value.bookmarks)
+  );
+}
 
 export function toAssetUrl(path?: string | null): string | undefined {
   if (!path) return undefined;
@@ -64,7 +86,8 @@ export async function isAppWindowMaximized(): Promise<boolean> {
   if (!isTauri()) return false;
   try {
     return await getCurrentWindow().isMaximized();
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] isAppWindowMaximized failed:", error);
     return false;
   }
 }
@@ -73,7 +96,8 @@ export async function fetchAppInfo(): Promise<AppInfo> {
   if (!isTauri()) return FALLBACK_APP_INFO;
   try {
     return await invoke<AppInfo>("get_app_info");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchAppInfo failed:", error);
     return FALLBACK_APP_INFO;
   }
 }
@@ -82,8 +106,9 @@ export async function fetchSettings(): Promise<ClipmaidSettings> {
   if (!isTauri()) return DEFAULT_SETTINGS;
   try {
     return await invoke<ClipmaidSettings>("get_settings");
-  } catch {
-    return DEFAULT_SETTINGS;
+  } catch (error) {
+    console.error("[tauriBridge] fetchSettings failed:", error);
+    throw error;
   }
 }
 
@@ -100,8 +125,8 @@ export async function setHotkeysPaused(paused: boolean): Promise<void> {
   if (!isTauri()) return;
   try {
     await invoke<void>("set_hotkeys_paused", { paused });
-  } catch {
-    // Ignore if backend is unavailable
+  } catch (error) {
+    console.error("[tauriBridge] setHotkeysPaused failed:", error);
   }
 }
 
@@ -109,7 +134,8 @@ export async function fetchStorageStats(): Promise<StorageStats | null> {
   if (!isTauri()) return null;
   try {
     return await invoke<StorageStats>("get_storage_stats");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchStorageStats failed:", error);
     return null;
   }
 }
@@ -120,7 +146,8 @@ export async function fetchMonitors(
   if (!isTauri()) return [];
   try {
     return await invoke<MonitorInfo[]>("list_monitors", { includePreviews });
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchMonitors failed:", error);
     return [];
   }
 }
@@ -131,7 +158,8 @@ export async function fetchAudioDevices(): Promise<AudioDevicesSnapshot> {
   }
   try {
     return await invoke<AudioDevicesSnapshot>("list_audio_devices");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchAudioDevices failed:", error);
     return { playback_devices: [], capture_devices: [] };
   }
 }
@@ -140,7 +168,8 @@ export async function fetchAudioSessions(): Promise<AudioAppSession[]> {
   if (!isTauri()) return [];
   try {
     return await invoke<AudioAppSession[]>("list_audio_sessions");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchAudioSessions failed:", error);
     return [];
   }
 }
@@ -149,7 +178,8 @@ export async function fetchDrives(): Promise<DriveInfo[]> {
   if (!isTauri()) return [];
   try {
     return await invoke<DriveInfo[]>("list_drives");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchDrives failed:", error);
     return [];
   }
 }
@@ -158,7 +188,8 @@ export async function pickClipsFolder(): Promise<string | null> {
   if (!isTauri()) return null;
   try {
     return await invoke<string | null>("pick_clips_folder");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] pickClipsFolder failed:", error);
     return null;
   }
 }
@@ -167,7 +198,8 @@ export async function pickCustomSoundFile(): Promise<string | null> {
   if (!isTauri()) return null;
   try {
     return await invoke<string | null>("pick_custom_sound_file");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] pickCustomSoundFile failed:", error);
     return null;
   }
 }
@@ -176,7 +208,8 @@ export async function fetchClips(): Promise<ClipRecord[]> {
   if (!isTauri()) return [];
   try {
     return await invoke<ClipRecord[]>("list_clips");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchClips failed:", error);
     return [];
   }
 }
@@ -207,7 +240,8 @@ export async function fetchClipWaveform(
   if (!filePath || !isTauri()) return [];
   try {
     return await invoke<number[]>("get_clip_waveform", { filePath, bars });
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchClipWaveform failed:", error);
     return [];
   }
 }
@@ -224,7 +258,8 @@ export async function fetchClipTrackWaveforms(
       trackCount,
       bars,
     });
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchClipTrackWaveforms failed:", error);
     return [];
   }
 }
@@ -240,7 +275,8 @@ export async function fetchClipFilmstrip(
       frames,
     });
     return toAssetUrl(path);
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchClipFilmstrip failed:", error);
     return undefined;
   }
 }
@@ -259,7 +295,8 @@ export async function fetchClipAudioPreviewTracks(
       },
     );
     return paths.map((p) => toAssetUrl(p));
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchClipAudioPreviewTracks failed:", error);
     return [];
   }
 }
@@ -312,6 +349,8 @@ export async function stopReplayBuffer(): Promise<CaptureStatus> {
       buffer_segments: 0,
       active_game: null,
       active_monitor: null,
+      is_mic_muted: false,
+      active_audio_roles: [],
     };
   }
   return await invoke<CaptureStatus>("stop_replay_buffer");
@@ -333,6 +372,7 @@ export async function setDesktopCaptureMode(
       active_game: null,
       active_monitor: null,
       is_mic_muted: false,
+      active_audio_roles: [],
     };
   }
   return await invoke<CaptureStatus>("set_desktop_capture_mode", { enabled });
@@ -352,6 +392,7 @@ export async function toggleMicMute(): Promise<CaptureStatus> {
       active_game: null,
       active_monitor: null,
       is_mic_muted: false,
+      active_audio_roles: [],
     };
   }
   return await invoke<CaptureStatus>("toggle_mic_mute");
@@ -388,7 +429,8 @@ export async function fetchCaptureStatus(): Promise<CaptureStatus | null> {
   if (!isTauri()) return null;
   try {
     return await invoke<CaptureStatus>("get_capture_status");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchCaptureStatus failed:", error);
     return null;
   }
 }
@@ -415,7 +457,8 @@ export async function fetchManualRecordingStatus(): Promise<ManualRecordingStatu
   if (!isTauri()) return null;
   try {
     return await invoke<ManualRecordingStatus>("get_manual_recording_status");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchManualRecordingStatus failed:", error);
     return null;
   }
 }
@@ -433,7 +476,8 @@ export async function fetchScreenshots(): Promise<ScreenshotRecord[]> {
   if (!isTauri()) return [];
   try {
     return await invoke<ScreenshotRecord[]>("list_screenshots");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] fetchScreenshots failed:", error);
     return [];
   }
 }
@@ -447,8 +491,8 @@ export async function testNotificationOverlay(): Promise<void> {
   if (!isTauri()) return;
   try {
     await invoke<void>("test_notification_overlay");
-  } catch {
-    // Ignore if unavailable
+  } catch (error) {
+    console.error("[tauriBridge] testNotificationOverlay failed:", error);
   }
 }
 
@@ -460,7 +504,8 @@ export async function openClipsFolderInExplorer(): Promise<{
   try {
     const path = await invoke<string>("open_clips_folder");
     return { ok: true, path };
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] openClipsFolderInExplorer failed:", error);
     return { ok: false };
   }
 }
@@ -470,7 +515,8 @@ export async function revealFileInExplorer(filePath: string): Promise<boolean> {
   try {
     await invoke<void>("reveal_file", { filePath });
     return true;
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] revealFileInExplorer failed:", error);
     return false;
   }
 }
@@ -479,7 +525,8 @@ export async function copyFileToClipboard(filePath: string): Promise<boolean> {
   if (!isTauri()) return false;
   try {
     return await invoke<boolean>("copy_file_to_clipboard", { filePath });
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] copyFileToClipboard failed:", error);
     return false;
   }
 }
@@ -488,7 +535,8 @@ export async function triggerAddBookmark(): Promise<number | null> {
   if (!isTauri()) return null;
   try {
     return await invoke<number>("add_bookmark");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] triggerAddBookmark failed:", error);
     return null;
   }
 }
@@ -497,7 +545,8 @@ export async function checkForUpdates(): Promise<UpdateCheckResult | null> {
   if (!isTauri()) return null;
   try {
     return await invoke<UpdateCheckResult>("check_for_updates");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] checkForUpdates failed:", error);
     return null;
   }
 }
@@ -507,7 +556,8 @@ export async function openReleaseUrl(url: string): Promise<boolean> {
   try {
     await invoke<void>("open_release_url", { url });
     return true;
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] openReleaseUrl failed:", error);
     return false;
   }
 }
@@ -516,7 +566,8 @@ export async function pickMediaFiles(): Promise<ImportedMediaInfo[]> {
   if (!isTauri()) return [];
   try {
     return await invoke<ImportedMediaInfo[]>("pick_media_files");
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] pickMediaFiles failed:", error);
     return [];
   }
 }
@@ -527,7 +578,8 @@ export async function probeMediaAsset(
   if (!filePath || !isTauri()) return null;
   try {
     return await invoke<ImportedMediaInfo>("probe_media_asset", { filePath });
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] probeMediaAsset failed:", error);
     return null;
   }
 }
@@ -548,7 +600,8 @@ export async function getClipFilmstripLod(
       ...tile,
       tile_url: toAssetUrl(tile.tile_path),
     };
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] getClipFilmstripLod failed:", error);
     return null;
   }
 }
@@ -565,7 +618,8 @@ export async function getClipWaveformLod(
       streamIndex: streamIndex ?? null,
       samplesPerPeak: samplesPerPeak ?? null,
     });
-  } catch {
+  } catch (error) {
+    console.error("[tauriBridge] getClipWaveformLod failed:", error);
     return null;
   }
 }
@@ -594,6 +648,9 @@ export async function writeTempOverlayPng(
       "Overlay-Rasterisierung ist nur in der installierten Desktop-App verfügbar.",
     );
   }
+  // Rust `write_temp_overlay_png` expects `png_bytes: Vec<u8>` via JSON object args;
+  // `JSON.stringify(Uint8Array)` serializes as `{"0": ...}` and breaks deserialization.
+  // Keep `Array.from(pngBytes)` until the backend command accepts base64 or raw body.
   return await invoke<string>("write_temp_overlay_png", {
     fileNameHint,
     pngBytes: Array.from(pngBytes),
@@ -628,8 +685,9 @@ export async function loadEditorProject(
   if (!isTauri()) return null;
   try {
     return await invoke<string | null>("load_editor_project", { projectId });
-  } catch {
-    return null;
+  } catch (error) {
+    console.error("[tauriBridge] loadEditorProject failed:", error);
+    throw error;
   }
 }
 
@@ -653,8 +711,15 @@ export async function onAutoClipSaved(
   callback: (record: ClipRecord) => void,
 ): Promise<() => void> {
   if (!isTauri()) return () => {};
-  return await listen<ClipRecord>("auto-clip-saved", (event) => {
-    callback(event.payload);
+  return await listen<unknown>("auto-clip-saved", (event) => {
+    if (isValidClipRecord(event.payload)) {
+      callback(event.payload);
+    } else {
+      console.error(
+        "[tauriBridge] Received invalid auto-clip-saved payload:",
+        event.payload,
+      );
+    }
   });
 }
 

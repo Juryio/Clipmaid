@@ -14,6 +14,9 @@ pub mod streamdeck;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let exiting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exiting_setup = std::sync::Arc::clone(&exiting);
+
     let app = tauri::Builder::default()
         .manage(commands::AppState::default())
         .on_window_event(|window, event| {
@@ -30,7 +33,14 @@ pub fn run() {
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
+            let _ = app.add_capability(
+                tauri::ipc::CapabilityBuilder::new("overlay-minimal")
+                    .window("overlay")
+                    .permission("core:event:allow-listen")
+                    .permission("core:event:allow-unlisten"),
+            );
+
             let state = app.state::<commands::AppState>();
             let current_settings = state.settings.lock().map(|g| g.clone()).unwrap_or_default();
             commands::allow_clips_folder_scope(app.handle(), &current_settings.clips_folder);
@@ -79,8 +89,15 @@ pub fn run() {
             {
                 let capture_arc = std::sync::Arc::clone(&state.capture);
                 let settings_clone = current_settings.clone();
+                let exiting_thread = std::sync::Arc::clone(&exiting_setup);
                 std::thread::spawn(move || {
+                    if exiting_thread.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
                     if let Ok(mut manager) = capture_arc.lock() {
+                        if exiting_thread.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
                         let _ = manager.start(&settings_clone);
                     }
                 });
@@ -242,8 +259,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Clipmaid");
 
-    app.run(|app_handle, event| {
+    app.run(move |app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
+            exiting.store(true, std::sync::atomic::Ordering::Release);
             let state = app_handle.state::<commands::AppState>();
             if let Ok(mut hk) = state.hotkeys.lock() {
                 hk.stop();
