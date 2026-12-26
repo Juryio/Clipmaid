@@ -19,8 +19,9 @@ pub fn half_to_f64(bits: u16) -> f64 {
             (mant as f64) * 2.0_f64.powi(-24)
         }
     } else if exp == 31 {
-        // Map NaN/Inf safely to 0.0 so invalid values never wrap or corrupt pixels.
-        return 0.0;
+        // Map +Inf safely to 1.0 so bright highlights stay non-black;
+        // map -Inf and NaN safely to 0.0 so invalid values never wrap or corrupt pixels.
+        return if mant == 0 && sign == 0 { 1.0 } else { 0.0 };
     } else {
         (1.0 + (mant as f64) / 1024.0) * 2.0_f64.powi(exp - 15)
     };
@@ -51,7 +52,11 @@ fn linear_to_srgb_u8(x: f64) -> u8 {
 /// Values up to `knee = 0.90` are exact 1:1 SDR identity; values above `0.90` (including
 /// HDR highlights > SDR white) roll off smoothly toward `1.0` without clipping or neon tint.
 pub fn build_scrgb_to_srgb_lut(sdr_white_scale: f64) -> Box<[u8; 65_536]> {
-    let scale = sdr_white_scale.clamp(0.5, 12.5);
+    let scale = if !sdr_white_scale.is_finite() || sdr_white_scale <= 0.0 {
+        1.0
+    } else {
+        sdr_white_scale.clamp(0.5, 12.5)
+    };
     let knee = 0.90_f64;
     let head = 1.0 - knee;
     let mut lut = vec![0u8; 65_536].into_boxed_slice();
@@ -93,6 +98,19 @@ fn convert_rgbaf16_to_bgra_slice(src: &[u8], dst: &mut [u8], lut: &[u8; 65_536])
     }
 }
 
+/// Computes the contiguous `[start, end)` pixel slice assigned to `worker_idx`
+/// out of `worker_count` active workers.
+#[inline]
+fn worker_pixel_range(total_pixels: usize, worker_count: usize, worker_idx: usize) -> (usize, usize) {
+    if total_pixels == 0 || worker_count == 0 || worker_idx >= worker_count {
+        return (0, 0);
+    }
+    let chunk = total_pixels.div_ceil(worker_count);
+    let start = (worker_idx * chunk).min(total_pixels);
+    let end = (start + chunk).min(total_pixels);
+    (start, end)
+}
+
 /// Persistent worker pool that converts `rgbaf16le` frames to `bgra` without
 /// spawning OS threads on every frame.
 #[cfg(target_os = "windows")]
@@ -112,6 +130,7 @@ struct WorkItem {
     src_ptr: usize,
     dst_ptr: usize,
     total_pixels: usize,
+    worker_count: usize,
     generation: u64,
     remaining: usize,
     stop: bool,
@@ -121,7 +140,7 @@ struct WorkItem {
 impl FrameConverter {
     fn new(lut: Box<[u8; 65_536]>) -> Self {
         let lut: std::sync::Arc<[u8; 65_536]> = std::sync::Arc::from(lut);
-        let workers = std::thread::available_parallelism()
+        let requested_workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 6))
             .unwrap_or(4);
         let dispatch = std::sync::Arc::new((
@@ -129,6 +148,7 @@ impl FrameConverter {
                 src_ptr: 0,
                 dst_ptr: 0,
                 total_pixels: 0,
+                worker_count: 0,
                 generation: 0,
                 remaining: 0,
                 stop: false,
@@ -137,8 +157,11 @@ impl FrameConverter {
             std::sync::Condvar::new(),
         ));
 
-        let mut handles = Vec::with_capacity(workers);
-        for worker_idx in 0..workers {
+        let mut handles = Vec::with_capacity(requested_workers);
+        for _ in 0..requested_workers {
+            // Assign dense contiguous indices based on actual spawned workers so
+            // a partial spawn failure never leaves pixel stripes unconverted.
+            let worker_idx = handles.len();
             let shared = std::sync::Arc::clone(&dispatch);
             let lut_ref = std::sync::Arc::clone(&lut);
             let handle = std::thread::Builder::new()
@@ -148,10 +171,7 @@ impl FrameConverter {
                     loop {
                         let (src_ptr, dst_ptr, start_px, end_px) = {
                             let (lock, work_cv, _done_cv) = &*shared;
-                            let mut guard = match lock.lock() {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 let Some(item) = guard.as_ref() else {
                                     return;
@@ -161,15 +181,14 @@ impl FrameConverter {
                                 }
                                 if item.generation != seen_gen && item.total_pixels > 0 {
                                     seen_gen = item.generation;
-                                    let chunk = item.total_pixels.div_ceil(workers);
-                                    let start = (worker_idx * chunk).min(item.total_pixels);
-                                    let end = (start + chunk).min(item.total_pixels);
+                                    let (start, end) = worker_pixel_range(
+                                        item.total_pixels,
+                                        item.worker_count,
+                                        worker_idx,
+                                    );
                                     break (item.src_ptr, item.dst_ptr, start, end);
                                 }
-                                guard = match work_cv.wait(guard) {
-                                    Ok(g) => g,
-                                    Err(_) => return,
-                                };
+                                guard = work_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
                         };
 
@@ -189,12 +208,11 @@ impl FrameConverter {
                         }
 
                         let (lock, _work_cv, done_cv) = &*shared;
-                        if let Ok(mut guard) = lock.lock() {
-                            if let Some(item) = guard.as_mut() {
-                                item.remaining = item.remaining.saturating_sub(1);
-                                if item.remaining == 0 {
-                                    done_cv.notify_one();
-                                }
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(item) = guard.as_mut() {
+                            item.remaining = item.remaining.saturating_sub(1);
+                            if item.remaining == 0 {
+                                done_cv.notify_one();
                             }
                         }
                     }
@@ -224,30 +242,18 @@ impl FrameConverter {
         }
 
         let (lock, work_cv, done_cv) = &*self.dispatch;
-        let mut guard = match lock.lock() {
-            Ok(g) => g,
-            Err(_) => {
-                convert_rgbaf16_to_bgra_slice(
-                    &src_rgbaf16[..pixels * 8],
-                    &mut dst_bgra[..pixels * 4],
-                    &self.lut,
-                );
-                return;
-            }
-        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(item) = guard.as_mut() {
             item.src_ptr = src_rgbaf16.as_ptr() as usize;
             item.dst_ptr = dst_bgra.as_mut_ptr() as usize;
             item.total_pixels = pixels;
+            item.worker_count = self.workers;
             item.generation = item.generation.wrapping_add(1);
             item.remaining = self.workers;
         }
         work_cv.notify_all();
         while guard.as_ref().is_some_and(|item| item.remaining > 0) {
-            guard = match done_cv.wait(guard) {
-                Ok(g) => g,
-                Err(_) => return,
-            };
+            guard = done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -256,7 +262,8 @@ impl FrameConverter {
 impl Drop for FrameConverter {
     fn drop(&mut self) {
         let (lock, work_cv, _done_cv) = &*self.dispatch;
-        if let Ok(mut guard) = lock.lock() {
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(item) = guard.as_mut() {
                 item.stop = true;
             }
@@ -272,9 +279,10 @@ impl Drop for FrameConverter {
 mod imp {
     use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
 
     use windows::core::PCWSTR;
@@ -289,6 +297,7 @@ mod imp {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows::Win32::System::IO::CancelSynchronousIo;
 
     use super::{build_scrgb_to_srgb_lut, convert_rgbaf16_to_bgra, FrameConverter};
     use crate::ffmpeg;
@@ -298,6 +307,7 @@ mod imp {
     pub struct HdrVideoPipe {
         pub pipe_path: String,
         stop_flag: Arc<AtomicBool>,
+        pipe_handle: Arc<Mutex<isize>>,
         reader_child: Option<Child>,
         handle: Option<JoinHandle<()>>,
     }
@@ -343,10 +353,14 @@ mod imp {
             let mut reader_child = cmd
                 .spawn()
                 .map_err(|e| format!("Failed to spawn HDR reader FFmpeg: {e}"))?;
-            let mut reader_stdout = reader_child
-                .stdout
-                .take()
-                .ok_or_else(|| "Failed to capture HDR reader stdout".to_string())?;
+            let mut reader_stdout = match reader_child.stdout.take() {
+                Some(stdout) => stdout,
+                None => {
+                    let _ = reader_child.kill();
+                    let _ = reader_child.wait();
+                    return Err("Failed to capture HDR reader stdout".to_string());
+                }
+            };
 
             let wide_pipe = to_wide_null(&pipe_path);
             let pipe_handle = unsafe {
@@ -370,6 +384,8 @@ mod imp {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop_flag);
             let pipe_raw = pipe_handle.0 as isize;
+            let shared_pipe_handle = Arc::new(Mutex::new(pipe_raw));
+            let thread_pipe_handle = Arc::clone(&shared_pipe_handle);
             let frame_src_bytes = (width as usize) * (height as usize) * 8;
             let frame_dst_bytes = (width as usize) * (height as usize) * 4;
             let lut = build_scrgb_to_srgb_lut(sdr_white_scale);
@@ -380,9 +396,8 @@ mod imp {
                     let pipe = HANDLE(pipe_raw as *mut std::ffi::c_void);
                     let connected =
                         ConnectNamedPipe(pipe, None).is_ok() || GetLastError() == ERROR_PIPE_CONNECTED;
-                    if !connected || thread_stop.load(Ordering::Relaxed) {
-                        let _ = DisconnectNamedPipe(pipe);
-                        let _ = CloseHandle(pipe);
+                    if !connected || thread_stop.load(Ordering::SeqCst) {
+                        close_tracked_pipe(&thread_pipe_handle);
                         return;
                     }
 
@@ -390,23 +405,23 @@ mod imp {
                     let mut src_buf = vec![0u8; frame_src_bytes];
                     let mut dst_buf = vec![0u8; frame_dst_bytes];
 
-                    while !thread_stop.load(Ordering::Relaxed) {
+                    while !thread_stop.load(Ordering::SeqCst) {
                         if reader_stdout.read_exact(&mut src_buf).is_err() {
                             break;
                         }
+                        if thread_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
                         converter.convert(&src_buf, &mut dst_buf);
-                        if !write_all_pipe(pipe, &dst_buf) {
+                        if !write_all_pipe(pipe, &dst_buf, &thread_stop) {
                             break;
                         }
                     }
 
-                    let _ = DisconnectNamedPipe(pipe);
-                    let _ = CloseHandle(pipe);
+                    close_tracked_pipe(&thread_pipe_handle);
                 })
                 .map_err(|e| {
-                    unsafe {
-                        let _ = CloseHandle(pipe_handle);
-                    }
+                    close_tracked_pipe(&shared_pipe_handle);
                     let _ = reader_child.kill();
                     let _ = reader_child.wait();
                     format!("Failed to spawn HDR conversion thread: {e}")
@@ -415,6 +430,7 @@ mod imp {
             Ok(Self {
                 pipe_path,
                 stop_flag,
+                pipe_handle: shared_pipe_handle,
                 reader_child: Some(reader_child),
                 handle: Some(handle),
             })
@@ -429,6 +445,16 @@ mod imp {
                 let _ = child.wait();
             }
             wake_named_pipe(&self.pipe_path);
+            if let Some(handle) = self.handle.as_ref() {
+                cancel_thread_io(handle);
+            }
+            if let Ok(guard) = self.pipe_handle.lock() {
+                if *guard != 0 {
+                    unsafe {
+                        let _ = DisconnectNamedPipe(HANDLE(*guard as *mut std::ffi::c_void));
+                    }
+                }
+            }
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
@@ -443,6 +469,10 @@ mod imp {
         draw_mouse: bool,
         sdr_white_scale: f64,
     ) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 {
+            return Err("Invalid monitor dimensions for HDR screenshot capture".to_string());
+        }
+
         let dm = if draw_mouse { "1" } else { "0" };
         let filter = format!(
             "ddagrab=output_idx={output_idx}:framerate=30:draw_mouse={dm}:output_fmt=16bit:allow_fallback=1,hwdownload,format=rgbaf16le"
@@ -469,13 +499,48 @@ mod imp {
 
         let expected = (width as usize) * (height as usize) * 8;
         if !output.status.success() || output.stdout.len() < expected {
-            return Err("HDR screenshot capture returned incomplete frame data".to_string());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                return Err(format!(
+                    "HDR screenshot capture returned incomplete frame data (got {} of {} bytes)",
+                    output.stdout.len(),
+                    expected
+                ));
+            }
+            return Err(format!(
+                "HDR screenshot capture failed: {detail} (got {} of {} bytes)",
+                output.stdout.len(),
+                expected
+            ));
         }
 
         let lut = build_scrgb_to_srgb_lut(sdr_white_scale);
         let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
         convert_rgbaf16_to_bgra(&output.stdout[..expected], &mut bgra, &lut);
         Ok(bgra)
+    }
+
+    fn close_tracked_pipe(pipe_handle: &Mutex<isize>) {
+        let raw = {
+            let mut guard = pipe_handle.lock().unwrap_or_else(|e| e.into_inner());
+            let h = *guard;
+            *guard = 0;
+            h
+        };
+        if raw != 0 {
+            unsafe {
+                let pipe = HANDLE(raw as *mut std::ffi::c_void);
+                let _ = DisconnectNamedPipe(pipe);
+                let _ = CloseHandle(pipe);
+            }
+        }
+    }
+
+    fn cancel_thread_io(handle: &JoinHandle<()>) {
+        unsafe {
+            let _ = CancelSynchronousIo(HANDLE(handle.as_raw_handle() as *mut std::ffi::c_void));
+        }
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -504,8 +569,11 @@ mod imp {
         }
     }
 
-    unsafe fn write_all_pipe(pipe: HANDLE, mut data: &[u8]) -> bool {
+    unsafe fn write_all_pipe(pipe: HANDLE, mut data: &[u8], stop_flag: &AtomicBool) -> bool {
         while !data.is_empty() {
+            if stop_flag.load(Ordering::SeqCst) {
+                return false;
+            }
             let mut written: u32 = 0;
             if WriteFile(pipe, Some(data), Some(&mut written), None).is_err() || written == 0 {
                 return false;
@@ -627,6 +695,77 @@ mod tests {
 
         let mut actual = vec![0u8; pixels * 4];
         convert_rgbaf16_to_bgra(&src, &mut actual, &lut);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn half_to_f64_and_lut_handle_nan_and_infinities() {
+        assert_eq!(half_to_f64(0x7c00), 1.0); // +Inf
+        assert_eq!(half_to_f64(0xfc00), 0.0); // -Inf
+        assert_eq!(half_to_f64(0x7e00), 0.0); // NaN
+
+        let lut_one = build_scrgb_to_srgb_lut(1.0);
+        assert!(lut_one[0x7c00] > 0, "+Inf must not map to black");
+        assert_eq!(lut_one[0xfc00], 0, "-Inf must map to 0");
+        assert_eq!(lut_one[0x7e00], 0, "NaN must map to 0");
+
+        let lut_nan = build_scrgb_to_srgb_lut(f64::NAN);
+        let lut_neg = build_scrgb_to_srgb_lut(-2.0);
+        let lut_zero = build_scrgb_to_srgb_lut(0.0);
+        assert_eq!(&*lut_nan, &*lut_one, "NaN scale must fall back to 1.0");
+        assert_eq!(&*lut_neg, &*lut_one, "negative scale must fall back to 1.0");
+        assert_eq!(&*lut_zero, &*lut_one, "zero scale must fall back to 1.0");
+    }
+
+    #[test]
+    fn worker_pixel_range_covers_all_pixels_without_gaps_or_overlap() {
+        assert_eq!(worker_pixel_range(100, 0, 0), (0, 0));
+        assert_eq!(worker_pixel_range(0, 4, 0), (0, 0));
+        assert_eq!(worker_pixel_range(100, 3, 3), (0, 0));
+
+        for total in [1usize, 7, 65_536, 100_003, 1920 * 1080] {
+            for workers in 1..=6 {
+                let mut cursor = 0usize;
+                for idx in 0..workers {
+                    let (start, end) = worker_pixel_range(total, workers, idx);
+                    assert_eq!(
+                        start, cursor,
+                        "gap or overlap for total={total}, workers={workers}, idx={idx}"
+                    );
+                    assert!(start <= end && end <= total);
+                    cursor = end;
+                }
+                assert_eq!(
+                    cursor, total,
+                    "incomplete coverage for total={total}, workers={workers}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn frame_converter_matches_single_threaded_conversion() {
+        let lut = build_scrgb_to_srgb_lut(2.0);
+        let lut_copy = lut.clone();
+        let converter = FrameConverter::new(lut);
+        let pixels = 70_005usize; // > 65_536 threshold and not divisible by 2..6
+        let mut src = vec![0u8; pixels * 8];
+        for p in 0..pixels {
+            let r = f32_to_f16_bits(((p * 3) % 256) as f32 / 128.0);
+            let g = f32_to_f16_bits(((p * 5) % 256) as f32 / 200.0);
+            let b = f32_to_f16_bits(((p * 7) % 256) as f32 / 255.0);
+            let si = p * 8;
+            src[si..si + 2].copy_from_slice(&r.to_le_bytes());
+            src[si + 2..si + 4].copy_from_slice(&g.to_le_bytes());
+            src[si + 4..si + 6].copy_from_slice(&b.to_le_bytes());
+        }
+
+        let mut expected = vec![0u8; pixels * 4];
+        convert_rgbaf16_to_bgra(&src, &mut expected, &lut_copy);
+
+        let mut actual = vec![0u8; pixels * 4];
+        converter.convert(&src, &mut actual);
         assert_eq!(actual, expected);
     }
 }

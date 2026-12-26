@@ -11,14 +11,34 @@ pub struct AudioAppSession {
     pub is_active: bool,
 }
 
-/// Resolves the FFmpeg raw PCM format string (`"f32le"`, `"s16le"`, `"s24le"`, `"s32le"`)
-/// from Windows `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` fields.
-pub fn determine_ffmpeg_pcm_format(
+/// Negotiated raw PCM sample format emitted into the WASAPI named pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPcmFormat {
+    F32Le,
+    S16Le,
+    S24Le,
+    S32Le,
+}
+
+impl AudioPcmFormat {
+    pub const fn as_ffmpeg_str(self) -> &'static str {
+        match self {
+            Self::F32Le => "f32le",
+            Self::S16Le => "s16le",
+            Self::S24Le => "s24le",
+            Self::S32Le => "s32le",
+        }
+    }
+}
+
+/// Resolves the negotiated [`AudioPcmFormat`] from Windows `WAVEFORMATEX` /
+/// `WAVEFORMATEXTENSIBLE` fields.
+pub fn determine_audio_pcm_format(
     w_format_tag: u16,
     bits_per_sample: u16,
     subformat_is_float: bool,
     subformat_is_pcm: bool,
-) -> Option<&'static str> {
+) -> Option<AudioPcmFormat> {
     const WAVE_FORMAT_PCM_TAG: u16 = 0x0001;
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
@@ -40,17 +60,80 @@ pub fn determine_ffmpeg_pcm_format(
 
     if is_float {
         match bits_per_sample {
-            32 => Some("f32le"),
+            32 => Some(AudioPcmFormat::F32Le),
             _ => None,
         }
     } else {
         match bits_per_sample {
-            16 => Some("s16le"),
-            24 => Some("s24le"),
-            32 => Some("s32le"),
+            16 => Some(AudioPcmFormat::S16Le),
+            24 => Some(AudioPcmFormat::S24Le),
+            32 => Some(AudioPcmFormat::S32Le),
             _ => None,
         }
     }
+}
+
+/// Resolves the FFmpeg raw PCM format string (`"f32le"`, `"s16le"`, `"s24le"`, `"s32le"`)
+/// from Windows `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` fields.
+pub fn determine_ffmpeg_pcm_format(
+    w_format_tag: u16,
+    bits_per_sample: u16,
+    subformat_is_float: bool,
+    subformat_is_pcm: bool,
+) -> Option<&'static str> {
+    determine_audio_pcm_format(
+        w_format_tag,
+        bits_per_sample,
+        subformat_is_float,
+        subformat_is_pcm,
+    )
+    .map(AudioPcmFormat::as_ffmpeg_str)
+}
+
+/// Computes the peak amplitude in `0..=1000` from a raw little-endian PCM buffer.
+pub(crate) fn compute_pcm_peak_scaled(slice: &[u8], format: AudioPcmFormat) -> u32 {
+    let mut peak: f64 = 0.0;
+    match format {
+        AudioPcmFormat::F32Le => {
+            for chunk in slice.chunks_exact(4).step_by(4) {
+                let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if sample.is_finite() {
+                    let abs = f64::from(sample).abs();
+                    if abs > peak {
+                        peak = abs;
+                    }
+                }
+            }
+        }
+        AudioPcmFormat::S16Le => {
+            for chunk in slice.chunks_exact(2).step_by(4) {
+                let sample = (i16::from_le_bytes([chunk[0], chunk[1]]) as f64).abs() / 32_768.0;
+                if sample > peak {
+                    peak = sample;
+                }
+            }
+        }
+        AudioPcmFormat::S24Le => {
+            for chunk in slice.chunks_exact(3).step_by(4) {
+                let raw = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]);
+                let signed = (raw << 8) >> 8;
+                let sample = (signed as f64).abs() / 8_388_608.0;
+                if sample > peak {
+                    peak = sample;
+                }
+            }
+        }
+        AudioPcmFormat::S32Le => {
+            for chunk in slice.chunks_exact(4).step_by(4) {
+                let signed = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let sample = (signed as f64).abs() / 2_147_483_648.0;
+                if sample > peak {
+                    peak = sample;
+                }
+            }
+        }
+    }
+    (peak.clamp(0.0, 1.0) * 1000.0) as u32
 }
 
 #[cfg(target_os = "windows")]
@@ -58,36 +141,25 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-    /// Live audio peak amplitude scaled `0..=1000` (updated by active WASAPI capture threads).
+    /// Live audio peak amplitude scaled `0..=1000` (max across active WASAPI capture threads
+    /// since the previous read via [`current_live_audio_peak`]).
     static LIVE_AUDIO_PEAK: AtomicU32 = AtomicU32::new(0);
 
-    /// Returns the most recently observed live audio peak amplitude in `0..=1000`.
+    /// Returns and resets the peak audio amplitude observed across active capture threads
+    /// since the last poll, scaled to `0..=1000`.
     pub fn current_live_audio_peak() -> u32 {
-        LIVE_AUDIO_PEAK.load(Ordering::Relaxed)
+        LIVE_AUDIO_PEAK.swap(0, Ordering::Relaxed)
     }
 
-    fn update_live_audio_peak(slice: &[u8], ffmpeg_format: &str) {
-        let mut peak: f32 = 0.0;
-        if ffmpeg_format == "f32le" {
-            for chunk in slice.chunks_exact(4).step_by(4) {
-                let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).abs();
-                if sample.is_finite() && sample > peak {
-                    peak = sample;
-                }
-            }
-        } else {
-            for chunk in slice.chunks_exact(2).step_by(4) {
-                let sample = (i16::from_le_bytes([chunk[0], chunk[1]]) as f32).abs() / 32768.0;
-                if sample > peak {
-                    peak = sample;
-                }
-            }
+    fn update_live_audio_peak(slice: &[u8], format: AudioPcmFormat) {
+        let scaled = compute_pcm_peak_scaled(slice, format);
+        if scaled > 0 {
+            LIVE_AUDIO_PEAK.fetch_max(scaled, Ordering::Relaxed);
         }
-        let scaled = (peak.clamp(0.0, 1.0) * 1000.0) as u32;
-        LIVE_AUDIO_PEAK.store(scaled, Ordering::Relaxed);
     }
     use std::sync::mpsc;
     use std::sync::Arc;
@@ -106,7 +178,8 @@ mod imp {
         IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
         IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
         IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
+        AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
         AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, DEVICE_STATE_ACTIVE,
         PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
@@ -122,6 +195,7 @@ mod imp {
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, BLOB, CLSCTX_ALL,
         COINIT_MULTITHREADED, STGM_READ,
     };
+    use windows::Win32::System::IO::CancelSynchronousIo;
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -132,7 +206,9 @@ mod imp {
     };
     use windows::Win32::System::Variant::VT_BLOB;
 
-    use super::{determine_ffmpeg_pcm_format, AudioAppSession};
+    use super::{
+        compute_pcm_peak_scaled, determine_audio_pcm_format, AudioAppSession, AudioPcmFormat,
+    };
 
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
@@ -232,9 +308,28 @@ mod imp {
                 })
                 .map_err(|e| format!("Failed to spawn WASAPI thread: {e}"))?;
 
-            let (ffmpeg_format, sample_rate, channels) = ready_rx
-                .recv_timeout(Duration::from_secs(4))
-                .map_err(|_| "WASAPI initialization timed out".to_string())??;
+            let (ffmpeg_format, sample_rate, channels) =
+                match ready_rx.recv_timeout(Duration::from_secs(4)) {
+                    Ok(Ok(info)) => info,
+                    Ok(Err(err)) => {
+                        stop_and_join_capture_thread(
+                            &stop_flag,
+                            &pipe_path,
+                            handle,
+                            Duration::from_millis(500),
+                        );
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        stop_and_join_capture_thread(
+                            &stop_flag,
+                            &pipe_path,
+                            handle,
+                            Duration::from_secs(2),
+                        );
+                        return Err("WASAPI initialization timed out".to_string());
+                    }
+                };
 
             Ok(Self {
                 pipe_path,
@@ -289,13 +384,62 @@ mod imp {
 
     impl Drop for WasapiLoopbackPipe {
         fn drop(&mut self) {
-            self.stop_flag.store(true, Ordering::SeqCst);
-            // Unblock ConnectNamedPipe if FFmpeg never connected.
-            wake_named_pipe(&self.pipe_path);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                stop_and_join_capture_thread(
+                    &self.stop_flag,
+                    &self.pipe_path,
+                    handle,
+                    Duration::from_secs(2),
+                );
+            } else {
+                self.stop_flag.store(true, Ordering::SeqCst);
+                wake_named_pipe(&self.pipe_path);
             }
         }
+    }
+
+    fn cancel_thread_io(handle: &JoinHandle<()>) {
+        let raw = handle.as_raw_handle();
+        if !raw.is_null() {
+            unsafe {
+                let _ = CancelSynchronousIo(HANDLE(raw));
+            }
+        }
+    }
+
+    fn stop_and_join_capture_thread(
+        stop_flag: &AtomicBool,
+        pipe_path: &str,
+        handle: JoinHandle<()>,
+        timeout: Duration,
+    ) {
+        stop_flag.store(true, Ordering::SeqCst);
+        // Unblock ConnectNamedPipe if FFmpeg never connected.
+        wake_named_pipe(pipe_path);
+        // Cancel blocking synchronous WriteFile / ConnectNamedPipe on PIPE_WAIT handles.
+        cancel_thread_io(&handle);
+
+        let deadline = Instant::now() + timeout;
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "[wasapi] Timed out waiting for capture thread to exit for pipe {pipe_path}"
+                );
+                return;
+            }
+            // Retry cancellation in case the thread entered a blocking syscall
+            // right after our previous attempt.
+            cancel_thread_io(&handle);
+            wake_named_pipe(pipe_path);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = handle.join();
+    }
+
+    fn is_device_lost_error(err: &windows::core::Error) -> bool {
+        let code = err.code();
+        code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -377,7 +521,7 @@ mod imp {
 
     unsafe fn probe_mix_ffmpeg_format(
         mix_format_ptr: *const WAVEFORMATEX,
-    ) -> Result<(&'static str, u32, u16, usize), String> {
+    ) -> Result<(AudioPcmFormat, u32, u16, usize), String> {
         let fmt = std::ptr::read_unaligned(mix_format_ptr);
         let sample_rate = fmt.nSamplesPerSec.max(8_000);
         let channels = fmt.nChannels.max(1);
@@ -393,7 +537,7 @@ mod imp {
             (false, false)
         };
 
-        let ffmpeg_format = determine_ffmpeg_pcm_format(
+        let pcm_format = determine_audio_pcm_format(
             format_tag,
             bits_per_sample,
             subformat_is_float,
@@ -405,7 +549,7 @@ mod imp {
             )
         })?;
 
-        Ok((ffmpeg_format, sample_rate, channels, block_align))
+        Ok((pcm_format, sample_rate, channels, block_align))
     }
 
     fn run_capture_thread(
@@ -777,9 +921,12 @@ mod imp {
         muted_flag: &AtomicBool,
         ready_tx: &mpsc::Sender<Result<(&'static str, u32, u16), String>>,
     ) -> Result<(), String> {
-        let (audio_client, ffmpeg_format, sample_rate, channels, block_align) = match kind {
+        let (audio_client, pcm_format, sample_rate, channels, block_align) = match kind {
             CaptureKind::ProcessLoopback { pid, exclude } => {
                 let client = activate_process_loopback_client(pid, exclude)?;
+                if stop_flag.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 let sample_rate: u32 = 48_000;
                 let channels: u16 = 2;
                 let bits_per_sample: u16 = 32;
@@ -803,7 +950,13 @@ mod imp {
                         None,
                     )
                     .map_err(|e| format!("Process loopback Initialize failed: {e}"))?;
-                (client, "f32le", sample_rate, channels, usize::from(block_align))
+                (
+                    client,
+                    AudioPcmFormat::F32Le,
+                    sample_rate,
+                    channels,
+                    usize::from(block_align),
+                )
             }
             CaptureKind::Loopback { .. } | CaptureKind::Microphone => {
                 let enumerator: IMMDeviceEnumerator =
@@ -854,9 +1007,17 @@ mod imp {
             }
         };
 
+        if stop_flag.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
         let capture_client: IAudioCaptureClient = audio_client
             .GetService()
             .map_err(|e| format!("Failed to acquire IAudioCaptureClient: {e}"))?;
+
+        if stop_flag.load(Ordering::Relaxed) {
+            return Ok(());
+        }
 
         let wide_pipe = to_wide_null(pipe_path);
         let pipe_handle = CreateNamedPipeW(
@@ -873,8 +1034,13 @@ mod imp {
             return Err("Failed to create WASAPI named pipe".to_string());
         }
 
+        if stop_flag.load(Ordering::Relaxed) {
+            let _ = CloseHandle(pipe_handle);
+            return Ok(());
+        }
+
         // Notify caller that pipe is ready and listening.
-        let _ = ready_tx.send(Ok((ffmpeg_format, sample_rate, channels)));
+        let _ = ready_tx.send(Ok((pcm_format.as_ffmpeg_str(), sample_rate, channels)));
 
         if stop_flag.load(Ordering::Relaxed) {
             let _ = CloseHandle(pipe_handle);
@@ -889,10 +1055,11 @@ mod imp {
             return Ok(());
         }
 
-        if audio_client.Start().is_err() {
+        if let Err(err) = audio_client.Start() {
+            eprintln!("[wasapi] audio_client.Start() failed for pipe {pipe_path}: {err}");
             let _ = DisconnectNamedPipe(pipe_handle);
             let _ = CloseHandle(pipe_handle);
-            return Ok(());
+            return Err(format!("WASAPI audio_client.Start() failed: {err}"));
         }
 
         let mut silence_buf: Vec<u8> = Vec::new();
@@ -901,7 +1068,18 @@ mod imp {
         let mut last_real_packet = Instant::now();
 
         'capture: while !stop_flag.load(Ordering::Relaxed) {
-            let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+            let mut packet_len = match capture_client.GetNextPacketSize() {
+                Ok(len) => len,
+                Err(err) => {
+                    if is_device_lost_error(&err) {
+                        eprintln!(
+                            "[wasapi] Audio endpoint invalidated for pipe {pipe_path}: {err}"
+                        );
+                        break 'capture;
+                    }
+                    0
+                }
+            };
             let mut got_packet = false;
 
             while packet_len > 0 && !stop_flag.load(Ordering::Relaxed) {
@@ -909,10 +1087,15 @@ mod imp {
                 let mut num_frames: u32 = 0;
                 let mut flags: u32 = 0;
 
-                if capture_client
+                if let Err(err) = capture_client
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                    .is_err()
                 {
+                    if is_device_lost_error(&err) {
+                        eprintln!(
+                            "[wasapi] Audio endpoint invalidated during GetBuffer for pipe {pipe_path}: {err}"
+                        );
+                        break 'capture;
+                    }
                     break;
                 }
 
@@ -925,18 +1108,24 @@ mod imp {
                 let write_ok = if byte_len == 0 {
                     true
                 } else if is_silent {
-                    LIVE_AUDIO_PEAK.store(0, Ordering::Relaxed);
                     if silence_buf.len() < byte_len {
                         silence_buf.resize(byte_len, 0);
                     }
                     write_all_pipe(pipe_handle, &silence_buf[..byte_len])
                 } else {
                     let slice = std::slice::from_raw_parts(data_ptr, byte_len);
-                    update_live_audio_peak(slice, ffmpeg_format);
+                    update_live_audio_peak(slice, pcm_format);
                     write_all_pipe(pipe_handle, slice)
                 };
 
-                let _ = capture_client.ReleaseBuffer(num_frames);
+                if let Err(err) = capture_client.ReleaseBuffer(num_frames) {
+                    if is_device_lost_error(&err) {
+                        eprintln!(
+                            "[wasapi] Audio endpoint invalidated during ReleaseBuffer for pipe {pipe_path}: {err}"
+                        );
+                        break 'capture;
+                    }
+                }
 
                 if !write_ok {
                     break 'capture;
@@ -944,7 +1133,18 @@ mod imp {
 
                 total_frames_written = total_frames_written.saturating_add(u64::from(num_frames));
                 last_real_packet = Instant::now();
-                packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+                packet_len = match capture_client.GetNextPacketSize() {
+                    Ok(len) => len,
+                    Err(err) => {
+                        if is_device_lost_error(&err) {
+                            eprintln!(
+                                "[wasapi] Audio endpoint invalidated for pipe {pipe_path}: {err}"
+                            );
+                            break 'capture;
+                        }
+                        0
+                    }
+                };
             }
 
             // Clock-locked fallback only if WASAPI genuinely stalled (> 50ms with zero packets),
@@ -1045,7 +1245,7 @@ pub use imp::{current_live_audio_peak, list_audio_sessions, WasapiLoopbackPipe};
 
 #[cfg(test)]
 mod tests {
-    use super::determine_ffmpeg_pcm_format;
+    use super::{compute_pcm_peak_scaled, determine_ffmpeg_pcm_format, AudioPcmFormat};
 
     #[test]
     fn maps_waveformat_to_ffmpeg_pcm_demuxer() {
@@ -1074,6 +1274,50 @@ mod tests {
             Some("s24le")
         );
         assert_eq!(determine_ffmpeg_pcm_format(0xFFFE, 32, false, false), None);
+    }
+
+    #[test]
+    fn computes_peak_accurately_for_all_pcm_formats() {
+        // f32le: 0.5 -> 500, NaN/Inf ignored
+        let mut f32_buf = Vec::new();
+        f32_buf.extend_from_slice(&0.5_f32.to_le_bytes());
+        f32_buf.extend_from_slice(&f32::NAN.to_le_bytes());
+        f32_buf.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        f32_buf.extend_from_slice(&0.25_f32.to_le_bytes());
+        assert_eq!(compute_pcm_peak_scaled(&f32_buf, AudioPcmFormat::F32Le), 500);
+
+        // s16le: -16384 / 32768 = 0.5 -> 500
+        let s16_buf = (-16_384_i16).to_le_bytes();
+        assert_eq!(compute_pcm_peak_scaled(&s16_buf, AudioPcmFormat::S16Le), 500);
+
+        // s24le: half-scale positive (+4194304 = 0x400000 -> 500)
+        let s24_pos = [0x00, 0x00, 0x40];
+        assert_eq!(compute_pcm_peak_scaled(&s24_pos, AudioPcmFormat::S24Le), 500);
+        // s24le: full-scale negative (-8388608 = 0x800000 -> 1000)
+        let s24_neg = [0x00, 0x00, 0x80];
+        assert_eq!(
+            compute_pcm_peak_scaled(&s24_neg, AudioPcmFormat::S24Le),
+            1000
+        );
+        // s24le: quarter-scale negative (-2097152 = 0xE00000 -> 250)
+        let s24_qneg = [0x00, 0x00, 0xE0];
+        assert_eq!(
+            compute_pcm_peak_scaled(&s24_qneg, AudioPcmFormat::S24Le),
+            250
+        );
+
+        // s32le: half-scale positive (+1073741824 -> 500)
+        let s32_pos = (1_073_741_824_i32).to_le_bytes();
+        assert_eq!(compute_pcm_peak_scaled(&s32_pos, AudioPcmFormat::S32Le), 500);
+        // s32le: full-scale negative (i32::MIN -> 1000)
+        let s32_min = i32::MIN.to_le_bytes();
+        assert_eq!(
+            compute_pcm_peak_scaled(&s32_min, AudioPcmFormat::S32Le),
+            1000
+        );
+        // s32le: silence -> 0
+        let s32_zero = 0_i32.to_le_bytes();
+        assert_eq!(compute_pcm_peak_scaled(&s32_zero, AudioPcmFormat::S32Le), 0);
     }
 
     #[cfg(target_os = "windows")]

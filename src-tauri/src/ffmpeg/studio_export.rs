@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
@@ -870,6 +870,144 @@ fn map_studio_transition(name: &str) -> &'static str {
     }
 }
 
+/// Builds acyclic 1-to-1 transition chains per track, safely dropping self-loops,
+/// duplicate incoming/outgoing links, and cycle-closing back-edges so no clips are ever dropped.
+fn build_acyclic_transition_links<'a>(
+    transitions: &'a [ExportTimelineTransition],
+    clip_by_id: &HashMap<&'a str, (usize, &'a ExportTimelineClip)>,
+    allowed_kinds: &[&str],
+) -> (
+    HashMap<&'a str, &'a ExportTimelineTransition>,
+    HashSet<&'a str>,
+) {
+    let mut transition_after: HashMap<&'a str, &'a ExportTimelineTransition> = HashMap::new();
+    let mut has_incoming: HashSet<&'a str> = HashSet::new();
+
+    for tr in transitions {
+        let left_id = tr.left_clip_id.as_str();
+        let right_id = tr.right_clip_id.as_str();
+        if left_id == right_id {
+            continue;
+        }
+        let (Some(&(_, left)), Some(&(_, right))) =
+            (clip_by_id.get(left_id), clip_by_id.get(right_id))
+        else {
+            continue;
+        };
+        if left.track_id != tr.track_id
+            || right.track_id != tr.track_id
+            || !allowed_kinds.contains(&left.kind.as_str())
+            || !allowed_kinds.contains(&right.kind.as_str())
+        {
+            continue;
+        }
+        if transition_after.contains_key(left_id) || has_incoming.contains(right_id) {
+            continue;
+        }
+
+        // Walk forward from `right_id` to reject any edge that would close a cycle back to `left_id`.
+        let mut creates_cycle = false;
+        let mut cursor = right_id;
+        let mut steps = 0usize;
+        while let Some(next_tr) = transition_after.get(cursor) {
+            let next_id = next_tr.right_clip_id.as_str();
+            if next_id == left_id {
+                creates_cycle = true;
+                break;
+            }
+            cursor = next_id;
+            steps += 1;
+            if steps > transition_after.len() {
+                creates_cycle = true;
+                break;
+            }
+        }
+        if creates_cycle {
+            continue;
+        }
+
+        transition_after.insert(left_id, tr);
+        has_incoming.insert(right_id);
+    }
+
+    (transition_after, has_incoming)
+}
+
+/// Computes `(transition_dur, offset, new_chain_dur)` identically for both video `xfade`
+/// and audio `acrossfade` so multi-track A/V stays synchronized across transitions.
+fn compute_transition_timing(
+    cur_dur: f64,
+    left_clip: &ExportTimelineClip,
+    right_clip: &ExportTimelineClip,
+    chain_start: f64,
+    tr_duration_sec: f64,
+) -> (f64, f64, f64) {
+    let right_dur = right_clip.duration_sec.max(0.05);
+    let max_overlap = (cur_dur.min(right_dur) * 0.45).max(0.05);
+    let tdur = tr_duration_sec.clamp(0.05, max_overlap);
+    let left_end_local = (left_clip.start_sec + left_clip.duration_sec) - chain_start;
+    let right_start_local = right_clip.start_sec - chain_start;
+    let max_offset = (cur_dur - tdur).max(0.0);
+    let offset = if right_start_local < left_end_local - 0.01 {
+        right_start_local.max(0.0).min(max_offset)
+    } else {
+        max_offset
+    };
+    let new_dur = (offset + right_dur).max(0.05);
+    (tdur, offset, new_dur)
+}
+
+fn build_reverse_proxy_video_filter(start_sec: f64, end_sec: f64) -> String {
+    let sin = start_sec.max(0.0);
+    let sout = end_sec.max(sin + 0.05);
+    format!(
+        "[0:v:0]trim=start={sin:.3}:end={sout:.3},setpts=PTS-STARTPTS,reverse,scale=trunc(iw/2)*2:trunc(ih/2)*2[v]"
+    )
+}
+
+/// Escapes `%` as `%%` so FFmpeg's `image2` muxer treats literal `%` characters in
+/// directory/file paths safely instead of interpreting them as printf specifiers.
+fn escape_ffmpeg_image2_path(path: &Path) -> String {
+    path.to_string_lossy().replace('%', "%%")
+}
+
+/// Validates that `path` is a regular file strictly inside `allowed_root` after canonicalization,
+/// rejecting any `..` (`Component::ParentDir`) traversal or non-canonical fallback.
+fn is_safe_cleanup_target(path: &Path, allowed_root: &Path) -> Option<PathBuf> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let canon_root = fs::canonicalize(allowed_root).ok()?;
+    let canon_p = fs::canonicalize(path).ok()?;
+    if canon_p.starts_with(&canon_root) && canon_p != canon_root && canon_p.is_file() {
+        Some(canon_p)
+    } else {
+        None
+    }
+}
+
+fn estimate_export_duration(payload: &TimelineExportPayload) -> f64 {
+    let raw_end = payload
+        .clips
+        .iter()
+        .map(|c| c.start_sec.max(0.0) + c.duration_sec.max(0.05))
+        .fold(0.1_f64, f64::max);
+    match (payload.in_point_sec, payload.out_point_sec) {
+        (Some(i), Some(o)) if o > i + 0.05 => {
+            let s = i.max(0.0);
+            let e = o.min(raw_end);
+            if e > s + 0.05 {
+                (e - s).max(0.1)
+            } else {
+                raw_end
+            }
+        }
+        (Some(i), None) if i > 0.01 && i < raw_end - 0.05 => (raw_end - i).max(0.1),
+        (None, Some(o)) if o > 0.05 && o < raw_end => o.max(0.1),
+        _ => raw_end,
+    }
+}
+
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
 struct StreamKey {
     input_idx: usize,
@@ -991,19 +1129,36 @@ pub fn build_timeline_filter_complex(
         .map(|c| c.start_sec.max(0.0) + c.duration_sec.max(0.05))
         .fold(0.1_f64, f64::max);
 
-    let blur_bg_clip = if !skip_video && payload.canvas.background_mode == "blur" {
-        payload
+    let blur_bg_clips: Vec<&ExportTimelineClip> = if !skip_video
+        && payload.canvas.background_mode == "blur"
+    {
+        let min_z = payload
             .clips
             .iter()
             .filter(|c| matches!(c.kind.as_str(), "video" | "image" | "freeze"))
-            .min_by(|a, b| a.z_index.cmp(&b.z_index).then(a.start_sec.total_cmp(&b.start_sec)))
+            .map(|c| c.z_index)
+            .min();
+        if let Some(target_z) = min_z {
+            let mut list: Vec<&ExportTimelineClip> = payload
+                .clips
+                .iter()
+                .filter(|c| {
+                    c.z_index == target_z
+                        && matches!(c.kind.as_str(), "video" | "image" | "freeze")
+                })
+                .collect();
+            list.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+            list
+        } else {
+            Vec::new()
+        }
     } else {
-        None
+        Vec::new()
     };
 
     // Count stream usage so shared inputs get clean `split` / `asplit` nodes
     let mut stream_counts: HashMap<StreamKey, usize> = HashMap::new();
-    if let Some(bg_clip) = blur_bg_clip {
+    for bg_clip in &blur_bg_clips {
         if let Some(input_id) = &bg_clip.input_id {
             if let Some(&idx) = input_idx_by_id.get(input_id) {
                 *stream_counts
@@ -1075,8 +1230,17 @@ pub fn build_timeline_filter_complex(
                     .ok_or_else(|| format!("Unknown input_id '{}' on clip '{}'", input_id, clip.id))?;
                 let resolved = resolved_by_id[input_id];
                 let s_idx = clip.audio_stream_index.unwrap_or(0);
-                let globally_muted = clip.audio.as_ref().is_some_and(|a| a.muted);
-                if !globally_muted && s_idx < resolved.audio_streams {
+                let audio_cfg = clip.audio.as_ref();
+                let globally_muted = audio_cfg.is_some_and(|a| a.muted);
+                let role = resolved
+                    .audio_track_roles
+                    .get(s_idx)
+                    .map(String::as_str)
+                    .unwrap_or("game");
+                let track_muted = audio_cfg
+                    .and_then(|a| a.track_mutes.get(role).copied())
+                    .unwrap_or(false);
+                if !globally_muted && !track_muted && s_idx < resolved.audio_streams {
                     *stream_counts
                         .entry(StreamKey {
                             input_idx: idx,
@@ -1112,7 +1276,7 @@ pub fn build_timeline_filter_complex(
         ));
     }
 
-    if let Some(bg_clip) = blur_bg_clip {
+    for (bg_idx, bg_clip) in blur_bg_clips.iter().enumerate() {
         if let Some(input_id) = &bg_clip.input_id {
             if let Some(&idx) = input_idx_by_id.get(input_id) {
                 if let Some(src_lbl) = splitter.take(StreamKey {
@@ -1120,8 +1284,8 @@ pub fn build_timeline_filter_complex(
                     is_video: true,
                     stream_idx: 0,
                 }) {
-                    let blur_lbl = "bg_blur".to_string();
-                    let next_bg = "bg1".to_string();
+                    let blur_lbl = format!("bg_blur_{bg_idx}");
+                    let next_bg = format!("bg{}", bg_idx + 1);
                     let start = bg_clip.start_sec.max(0.0);
                     let dur = bg_clip.duration_sec.max(0.05);
                     let end = start + dur;
@@ -1177,9 +1341,16 @@ pub fn build_timeline_filter_complex(
 
         let (mut cur, src_w, src_h) = match clip.kind.as_str() {
             "video" => {
-                let input_id = clip.input_id.as_ref().unwrap();
-                let idx = input_idx_by_id[input_id];
-                let res = resolved_by_id[input_id];
+                let input_id = clip
+                    .input_id
+                    .as_ref()
+                    .ok_or_else(|| format!("Video clip '{}' is missing input_id", clip.id))?;
+                let idx = *input_idx_by_id
+                    .get(input_id)
+                    .ok_or_else(|| format!("Unknown input_id '{}' on clip '{}'", input_id, clip.id))?;
+                let res = *resolved_by_id
+                    .get(input_id)
+                    .ok_or_else(|| format!("Missing resolved input '{}' on clip '{}'", input_id, clip.id))?;
                 let src_lbl = splitter
                     .take(StreamKey {
                         input_idx: idx,
@@ -1203,9 +1374,16 @@ pub fn build_timeline_filter_complex(
                 (lbl, res.width.max(2), res.height.max(2))
             }
             "freeze" => {
-                let input_id = clip.input_id.as_ref().unwrap();
-                let idx = input_idx_by_id[input_id];
-                let res = resolved_by_id[input_id];
+                let input_id = clip
+                    .input_id
+                    .as_ref()
+                    .ok_or_else(|| format!("Freeze clip '{}' is missing input_id", clip.id))?;
+                let idx = *input_idx_by_id
+                    .get(input_id)
+                    .ok_or_else(|| format!("Unknown input_id '{}' on clip '{}'", input_id, clip.id))?;
+                let res = *resolved_by_id
+                    .get(input_id)
+                    .ok_or_else(|| format!("Missing resolved input '{}' on clip '{}'", input_id, clip.id))?;
                 let src_lbl = splitter
                     .take(StreamKey {
                         input_idx: idx,
@@ -1222,9 +1400,16 @@ pub fn build_timeline_filter_complex(
                 (lbl, res.width.max(2), res.height.max(2))
             }
             "image" => {
-                let input_id = clip.input_id.as_ref().unwrap();
-                let idx = input_idx_by_id[input_id];
-                let res = resolved_by_id[input_id];
+                let input_id = clip
+                    .input_id
+                    .as_ref()
+                    .ok_or_else(|| format!("Image clip '{}' is missing input_id", clip.id))?;
+                let idx = *input_idx_by_id
+                    .get(input_id)
+                    .ok_or_else(|| format!("Unknown input_id '{}' on clip '{}'", input_id, clip.id))?;
+                let res = *resolved_by_id
+                    .get(input_id)
+                    .ok_or_else(|| format!("Missing resolved input '{}' on clip '{}'", input_id, clip.id))?;
                 let src_lbl = splitter
                     .take(StreamKey {
                         input_idx: idx,
@@ -1239,7 +1424,9 @@ pub fn build_timeline_filter_complex(
                 (lbl, res.width.max(2), res.height.max(2))
             }
             "text" => {
-                let idx = text_input_idx_by_clip[&clip.id];
+                let idx = *text_input_idx_by_clip
+                    .get(&clip.id)
+                    .ok_or_else(|| format!("Text clip '{}' is missing raster input index", clip.id))?;
                 let lbl = format!("{uid}_base");
                 parts.push(format!(
                     "[{idx}:v:0]trim=duration={dur:.3},setpts=PTS-STARTPTS,fps={out_fps},setsar=1,format=yuva420p[{lbl}]"
@@ -1291,12 +1478,26 @@ pub fn build_timeline_filter_complex(
         };
         let is_dyn_scale = sx_dyn || sy_dyn || text_scale_anim.is_some();
 
-        // Static scale produces constant dimensions and runs before adjustments/geq
+        // Static scale produces constant dimensions and runs before adjustments/geq.
+        // For non-text clips, derive contain-fit from FFmpeg's post-autorotate, post-crop `iw`/`ih`
+        // so display-oriented portrait/rotated videos are never stretched.
         if !is_dyn_scale {
-            let sw = (((f64::from(fit_w) * tr.scale_x / 100.0).round() as u32).max(2) / 2).max(1) * 2;
-            let sh = (((f64::from(fit_h) * tr.scale_y / 100.0).round() as u32).max(2) / 2).max(1) * 2;
-            if clip.kind != "text" || sw != out_w || sh != out_h {
-                pre_chain.push(format!("scale={sw}:{sh}"));
+            if clip.kind == "text" {
+                let sw = (((f64::from(fit_w) * tr.scale_x / 100.0).round() as u32).max(2) / 2)
+                    .max(1)
+                    * 2;
+                let sh = (((f64::from(fit_h) * tr.scale_y / 100.0).round() as u32).max(2) / 2)
+                    .max(1)
+                    * 2;
+                if sw != out_w || sh != out_h {
+                    pre_chain.push(format!("scale={sw}:{sh}"));
+                }
+            } else {
+                let sx_factor = (tr.scale_x / 100.0).max(0.01);
+                let sy_factor = (tr.scale_y / 100.0).max(0.01);
+                pre_chain.push(format!(
+                    "scale=w='max(2,trunc(iw*min({out_w}/iw,{out_h}/ih)*{sx_factor:.6}/2)*2)':h='max(2,trunc(ih*min({out_w}/iw,{out_h}/ih)*{sy_factor:.6}/2)*2)'"
+                ));
             }
         }
 
@@ -1311,7 +1512,8 @@ pub fn build_timeline_filter_complex(
             cur = apply_adjustments_to_stream(&cur, adj, &uid, parts);
         }
 
-        // Opacity + text fade animation (geq requires uppercase `T` and constant-dimension frames)
+        // Opacity + text fade animation (geq requires uppercase `T` and constant-dimension frames).
+        // Operate directly in YUVA planes (`lum`/`cb`/`cr`/`a`) to avoid a lossy YUV->RGB->YUV round-trip.
         let op_dyn = has_keyframes(&clip.keyframes.opacity);
         let has_text_fade = clip.kind == "text"
             && clip
@@ -1333,7 +1535,7 @@ pub fn build_timeline_filter_complex(
             };
             let next = format!("{uid}_op");
             parts.push(format!(
-                "[{cur}]format=yuva420p,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({full_alpha_expr})'[{next}]"
+                "[{cur}]format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*({full_alpha_expr})'[{next}]"
             ));
             cur = next;
         }
@@ -1355,9 +1557,15 @@ pub fn build_timeline_filter_complex(
                 .as_ref()
                 .map(|e| format!("*({e})"))
                 .unwrap_or_default();
-            post_chain.push(format!(
-                "scale=w='max(2,trunc({fit_w}*(({sx_expr})/100){anim_mul}/2)*2)':h='max(2,trunc({fit_h}*(({sy_expr})/100){anim_mul}/2)*2)':eval=frame"
-            ));
+            if clip.kind == "text" {
+                post_chain.push(format!(
+                    "scale=w='max(2,trunc({fit_w}*(({sx_expr})/100){anim_mul}/2)*2)':h='max(2,trunc({fit_h}*(({sy_expr})/100){anim_mul}/2)*2)':eval=frame"
+                ));
+            } else {
+                post_chain.push(format!(
+                    "scale=w='max(2,trunc(iw*min({out_w}/iw,{out_h}/ih)*(({sx_expr})/100){anim_mul}/2)*2)':h='max(2,trunc(ih*min({out_w}/iw,{out_h}/ih)*(({sy_expr})/100){anim_mul}/2)*2)':eval=frame"
+                ));
+            }
         }
 
         let rot_dyn = has_keyframes(&clip.keyframes.rotation);
@@ -1437,23 +1645,11 @@ pub fn build_timeline_filter_complex(
         .map(|(i, c)| (c.id.as_str(), (i, c)))
         .collect();
 
-    let mut transition_after: HashMap<&str, &ExportTimelineTransition> = HashMap::new();
-    let mut has_incoming_transition: HashSet<&str> = HashSet::new();
-    for tr in &payload.transitions {
-        if let (Some((_, left)), Some((_, right))) = (
-            clip_by_id.get(tr.left_clip_id.as_str()),
-            clip_by_id.get(tr.right_clip_id.as_str()),
-        ) {
-            if left.track_id == tr.track_id
-                && right.track_id == tr.track_id
-                && matches!(left.kind.as_str(), "video" | "image" | "freeze" | "text")
-                && matches!(right.kind.as_str(), "video" | "image" | "freeze" | "text")
-            {
-                transition_after.insert(tr.left_clip_id.as_str(), tr);
-                has_incoming_transition.insert(tr.right_clip_id.as_str());
-            }
-        }
-    }
+    let (transition_after, has_incoming_transition) = build_acyclic_transition_links(
+        &payload.transitions,
+        &clip_by_id,
+        &["video", "image", "freeze", "text"],
+    );
 
     // Order clips by z_index ascending, then start_sec ascending
     let mut ordered_indices: Vec<usize> = (0..payload.clips.len()).collect();
@@ -1503,7 +1699,9 @@ pub fn build_timeline_filter_complex(
             let mut chain: Vec<(usize, &ExportTimelineClip, Option<&ExportTimelineTransition>)> = Vec::new();
             let mut cursor_id = clip.id.as_str();
             loop {
-                let (c_idx, c_ref) = clip_by_id[cursor_id];
+                let Some(&(c_idx, c_ref)) = clip_by_id.get(cursor_id) else {
+                    break;
+                };
                 consumed_in_chain.insert(c_ref.id.as_str());
                 let next_tr = transition_after.get(c_ref.id.as_str()).copied();
                 chain.push((c_idx, c_ref, next_tr));
@@ -1538,17 +1736,16 @@ pub fn build_timeline_filter_complex(
             for k in 0..chain.len().saturating_sub(1) {
                 let left_clip = chain[k].1;
                 let right_clip = chain[k + 1].1;
-                let tr = chain[k].2.expect("transition exists");
-                let right_dur = right_clip.duration_sec.max(0.05);
-                let max_overlap = (cur_dur.min(right_dur) * 0.45).max(0.05);
-                let tdur = tr.duration_sec.clamp(0.05, max_overlap);
-                let left_end_local = (left_clip.start_sec + left_clip.duration_sec) - chain_start;
-                let right_start_local = right_clip.start_sec - chain_start;
-                let offset = if right_start_local < left_end_local - 0.01 {
-                    right_start_local.max(0.0)
-                } else {
-                    (cur_dur - tdur).max(0.0)
+                let Some(tr) = chain[k].2 else {
+                    continue;
                 };
+                let (tdur, offset, new_dur) = compute_transition_timing(
+                    cur_dur,
+                    left_clip,
+                    right_clip,
+                    chain_start,
+                    tr.duration_sec,
+                );
                 let xtype = map_studio_transition(&tr.transition_type);
                 let out_x = format!("tc{idx}_xf{k}");
                 parts.push(format!(
@@ -1556,7 +1753,7 @@ pub fn build_timeline_filter_complex(
                     seg_labels[k + 1]
                 ));
                 cur_x = out_x;
-                cur_dur = (offset + right_dur).max(cur_dur);
+                cur_dur = new_dur.max(cur_dur);
             }
 
             let pts_lbl = format!("tc{idx}_pts");
@@ -1629,10 +1826,9 @@ pub fn build_timeline_filter_complex(
                 .get(s_idx)
                 .map(String::as_str)
                 .unwrap_or("game");
-            if clip.kind == "video"
-                && audio_cfg
-                    .and_then(|a| a.track_mutes.get(role).copied())
-                    .unwrap_or(false)
+            if audio_cfg
+                .and_then(|a| a.track_mutes.get(role).copied())
+                .unwrap_or(false)
             {
                 continue;
             }
@@ -1651,14 +1847,12 @@ pub fn build_timeline_filter_complex(
             }
             af.extend(build_audio_speed_filters(spd, clip.keep_pitch));
 
-            if clip.kind == "video" {
-                let track_pct = audio_cfg
-                    .and_then(|a| a.track_volumes_pct.get(role).copied())
-                    .unwrap_or(100);
-                let track_gain = (f64::from(track_pct.min(200)) / 100.0).max(0.0);
-                if (track_gain - 1.0).abs() > 0.005 {
-                    af.push(format!("volume={track_gain:.4}"));
-                }
+            let track_pct = audio_cfg
+                .and_then(|a| a.track_volumes_pct.get(role).copied())
+                .unwrap_or(100);
+            let track_gain = (f64::from(track_pct.min(200)) / 100.0).max(0.0);
+            if (track_gain - 1.0).abs() > 0.005 {
+                af.push(format!("volume={track_gain:.4}"));
             }
             af.push("aresample=48000:async=1:first_pts=0".to_string());
             af.push("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo".to_string());
@@ -1726,23 +1920,11 @@ pub fn build_timeline_filter_complex(
         Some(mixed)
     };
 
-    let mut audio_transition_after: HashMap<&str, &ExportTimelineTransition> = HashMap::new();
-    let mut audio_has_incoming: HashSet<&str> = HashSet::new();
-    for tr in &payload.transitions {
-        if let (Some((_, left)), Some((_, right))) = (
-            clip_by_id.get(tr.left_clip_id.as_str()),
-            clip_by_id.get(tr.right_clip_id.as_str()),
-        ) {
-            if left.track_id == tr.track_id
-                && right.track_id == tr.track_id
-                && matches!(left.kind.as_str(), "video" | "audio")
-                && matches!(right.kind.as_str(), "video" | "audio")
-            {
-                audio_transition_after.insert(tr.left_clip_id.as_str(), tr);
-                audio_has_incoming.insert(tr.right_clip_id.as_str());
-            }
-        }
-    }
+    let (audio_transition_after, audio_has_incoming) = build_acyclic_transition_links(
+        &payload.transitions,
+        &clip_by_id,
+        &["video", "audio"],
+    );
 
     let mut delayed_audio_labels: Vec<String> = Vec::new();
     let mut audio_consumed: HashSet<&str> = HashSet::new();
@@ -1762,7 +1944,9 @@ pub fn build_timeline_filter_complex(
                 Vec::new();
             let mut cursor_id = clip.id.as_str();
             loop {
-                let (c_idx, c_ref) = clip_by_id[cursor_id];
+                let Some(&(c_idx, c_ref)) = clip_by_id.get(cursor_id) else {
+                    break;
+                };
                 audio_consumed.insert(c_ref.id.as_str());
                 let next_tr = audio_transition_after.get(c_ref.id.as_str()).copied();
                 chain.push((c_idx, c_ref, next_tr));
@@ -1799,18 +1983,41 @@ pub fn build_timeline_filter_complex(
                 let mut cur_a = seg_audio[0].0.clone();
                 let mut cur_dur = seg_audio[0].1;
                 for k in 0..seg_audio.len().saturating_sub(1) {
-                    let tdur = chain[k]
-                        .2
-                        .expect("transition exists")
-                        .duration_sec
-                        .clamp(0.05, (cur_dur.min(seg_audio[k + 1].1) * 0.45).max(0.05));
+                    let left_clip = chain[k].1;
+                    let right_clip = chain[k + 1].1;
+                    let Some(tr) = chain[k].2 else {
+                        continue;
+                    };
+                    let (tdur, offset, new_dur) = compute_transition_timing(
+                        cur_dur,
+                        left_clip,
+                        right_clip,
+                        chain_start,
+                        tr.duration_sec,
+                    );
+                    let target_left_dur = (offset + tdur).max(tdur);
+                    let left_input_lbl = if target_left_dur < cur_dur - 0.005 {
+                        let trim_lbl = format!("axf_trim_{idx}_{k}");
+                        parts.push(format!(
+                            "[{cur_a}]atrim=0:{target_left_dur:.3},asetpts=PTS-STARTPTS[{trim_lbl}]"
+                        ));
+                        trim_lbl
+                    } else if target_left_dur > cur_dur + 0.005 {
+                        let pad_lbl = format!("axf_pad_{idx}_{k}");
+                        parts.push(format!(
+                            "[{cur_a}]apad,atrim=0:{target_left_dur:.3},asetpts=PTS-STARTPTS[{pad_lbl}]"
+                        ));
+                        pad_lbl
+                    } else {
+                        cur_a.clone()
+                    };
                     let out_a = format!("axf_{idx}_{k}");
                     parts.push(format!(
-                        "[{cur_a}][{}]acrossfade=d={tdur:.3}[{out_a}]",
+                        "[{left_input_lbl}][{}]acrossfade=d={tdur:.3}[{out_a}]",
                         seg_audio[k + 1].0
                     ));
                     cur_a = out_a;
-                    cur_dur = (cur_dur + seg_audio[k + 1].1 - tdur).max(0.05);
+                    cur_dur = new_dur;
                 }
                 let delay_ms = (chain_start * 1000.0).round() as u64;
                 if delay_ms > 5 {
@@ -1837,7 +2044,15 @@ pub fn build_timeline_filter_complex(
 
     // Range trimming (In / Out points) + final output labels [vout] / [aout]
     let (range_start, range_end) = match (payload.in_point_sec, payload.out_point_sec) {
-        (Some(i), Some(o)) if o > i + 0.05 => (Some(i.max(0.0)), Some(o.min(raw_timeline_end))),
+        (Some(i), Some(o)) if o > i + 0.05 => {
+            let s = i.max(0.0);
+            let e = o.min(raw_timeline_end);
+            if e > s + 0.05 {
+                (Some(s), Some(e))
+            } else {
+                (None, None)
+            }
+        }
         (Some(i), None) if i > 0.01 && i < raw_timeline_end - 0.05 => (Some(i), Some(raw_timeline_end)),
         (None, Some(o)) if o > 0.05 && o < raw_timeline_end => (Some(0.0), Some(o)),
         _ => (None, None),
@@ -1919,9 +2134,7 @@ fn resolve_inputs_from_payload(payload: &TimelineExportPayload) -> Result<Vec<Re
             let width = probed.as_ref().map_or(payload.canvas.width, |p| p.width);
             let height = probed.as_ref().map_or(payload.canvas.height, |p| p.height);
             let duration_sec = probed.as_ref().map_or(0.0, |p| p.duration_sec);
-            let audio_streams = inp
-                .audio_streams
-                .max(probed.as_ref().map_or(0, |p| p.audio_tracks));
+            let audio_streams = probed.as_ref().map_or(0, |p| p.audio_tracks);
             resolved.push(ResolvedInput {
                 id: inp.id.clone(),
                 path,
@@ -1980,6 +2193,17 @@ fn parse_ffmpeg_progress_line(line: &str) -> Option<(Option<f64>, bool)> {
     None
 }
 
+struct ChildKillGuard(Option<std::process::Child>);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn run_ffmpeg_with_progress<F>(
     cmd: &mut std::process::Command,
     total_duration_sec: f64,
@@ -1988,26 +2212,31 @@ fn run_ffmpeg_with_progress<F>(
 where
     F: FnMut(ExportProgressEvent),
 {
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to start FFmpeg export: {e}"))?;
+    let mut child_guard = ChildKillGuard(Some(child));
 
-    let stderr_handle = child.stderr.take().map(|err| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let mut reader = BufReader::new(err);
-            let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
-            buf
-        })
-    });
+    let stderr_handle = child_guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stderr.take())
+        .map(|err| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let mut reader = BufReader::new(err);
+                let _ = Read::read_to_string(&mut reader, &mut buf);
+                buf
+            })
+        });
 
     let safe_total = total_duration_sec.max(0.1);
     let mut last_time = 0.0_f64;
 
-    if let Some(stdout) = child.stdout.take() {
+    if let Some(stdout) = child_guard.0.as_mut().and_then(|c| c.stdout.take()) {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
             if let Some((maybe_time, is_end)) = parse_ffmpeg_progress_line(&line) {
@@ -2028,6 +2257,9 @@ where
         }
     }
 
+    let Some(mut child) = child_guard.0.take() else {
+        return Err("FFmpeg child handle unexpectedly missing".to_string());
+    };
     let status = child
         .wait()
         .map_err(|e| format!("Failed waiting for FFmpeg export: {e}"))?;
@@ -2053,15 +2285,26 @@ struct TempFileCleanupGuard {
 
 impl Drop for TempFileCleanupGuard {
     fn drop(&mut self) {
-        let canon_root = fs::canonicalize(&self.allowed_root).ok();
         for p in &self.paths {
-            if let (Some(root), Ok(canon_p)) = (&canon_root, fs::canonicalize(p)) {
-                if canon_p.starts_with(root) {
-                    let _ = fs::remove_file(canon_p);
-                }
-            } else if p.starts_with(&self.allowed_root) {
-                let _ = fs::remove_file(p);
+            if let Some(safe_path) = is_safe_cleanup_target(p, &self.allowed_root) {
+                let _ = fs::remove_file(safe_path);
             }
+        }
+    }
+}
+
+struct TempOutputFileGuard(Option<PathBuf>);
+
+impl TempOutputFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempOutputFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
         }
     }
 }
@@ -2103,6 +2346,9 @@ where
         &payload.canvas.aspect_ratio,
         fmt.extension,
     )?;
+    let exports_dir = output_path.parent().unwrap_or(output_dir);
+    let tmp_output_path = unique_temp_asset_path(exports_dir, "export_tmp", fmt.extension);
+    let mut tmp_output_guard = TempOutputFileGuard(Some(tmp_output_path.clone()));
 
     let out_duration_sec: f64;
 
@@ -2131,19 +2377,12 @@ where
         ])
         .arg(&input.path)
         .args(["-c", "copy", "-movflags", "+faststart"])
-        .arg(&output_path);
+        .arg(&tmp_output_path);
 
         run_ffmpeg_with_progress(&mut cmd, dur, &mut on_progress)
             .map_err(|e| format!("FFmpeg lossless export failed: {e}"))?;
     } else {
-        let estimated_dur = match (payload.in_point_sec, payload.out_point_sec) {
-            (Some(i), Some(o)) if o > i + 0.05 => o - i,
-            _ => payload
-                .clips
-                .iter()
-                .map(|c| c.start_sec.max(0.0) + c.duration_sec.max(0.05))
-                .fold(0.1_f64, f64::max),
-        };
+        let estimated_dur = estimate_export_duration(payload);
 
         let target_bitrate_kbps = if fmt.audio_only {
             None
@@ -2262,12 +2501,13 @@ where
             if fmt.use_faststart {
                 cmd.args(["-movflags", "+faststart"]);
             }
-            cmd.arg(&output_path);
+            cmd.arg(&tmp_output_path);
 
             run_ffmpeg_with_progress(&mut cmd, plan.total_duration_sec, &mut on_progress)
         };
 
         if let Err(primary_err) = run_transcode(preferred_codec) {
+            let _ = fs::remove_file(&tmp_output_path);
             if !fmt.is_webm && !fmt.audio_only && preferred_codec != "libx264" {
                 run_transcode("libx264").map_err(|fallback_err| {
                     format!(
@@ -2279,6 +2519,9 @@ where
             }
         }
     }
+
+    finalize_temp_asset(&tmp_output_path, &output_path)?;
+    tmp_output_guard.disarm();
 
     let size_bytes = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
     let file_name = output_path
@@ -2363,9 +2606,7 @@ pub fn generate_reversed_proxy(
     let sout = end_sec.max(sin + 0.05);
     let mut filter_parts = Vec::new();
     if has_video {
-        filter_parts.push(format!(
-            "[0:v:0]trim=start={sin:.3}:end={sout:.3},setpts=PTS-STARTPTS,reverse[v]"
-        ));
+        filter_parts.push(build_reverse_proxy_video_filter(sin, sout));
     }
     if has_audio {
         filter_parts.push(format!(
@@ -2461,12 +2702,13 @@ pub fn generate_filmstrip_lod_tile(
     }
 
     let tmp_path = unique_temp_asset_path(&strip_dir, "lod", "jpg");
+    let escaped_tmp_path = escape_ffmpeg_image2_path(&tmp_path);
     let ts_str = format!("{bucket_ts:.3}");
     let status = new_command("ffmpeg")
         .args(["-v", "error", "-y", "-ss", &ts_str, "-i"])
         .arg(video_path)
         .args(["-frames:v", "1", "-vf", "scale=160:-2:flags=fast_bilinear", "-q:v", "5"])
-        .arg(&tmp_path)
+        .arg(&escaped_tmp_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2609,12 +2851,25 @@ pub fn extract_waveform_lod_peaks(
         .output()
         .map_err(|e| format!("Failed to run ffmpeg waveform LOD extraction: {e}"))?;
 
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "FFmpeg waveform LOD extraction failed (stream {stream_index}): {}",
+            stderr.trim()
+        ));
+    }
+
     let peaks_bytes = pcm_s16le_to_minmax_bytes(&out.stdout, spp);
     if !peaks_bytes.is_empty() {
         let tmp_path = unique_temp_asset_path(&wf_dir, "wf", "bin");
-        fs::write(&tmp_path, &peaks_bytes)
-            .map_err(|e| format!("Failed to write temp waveform cache: {e}"))?;
-        finalize_temp_asset(&tmp_path, &bin_path)?;
+        if let Err(e) = fs::write(&tmp_path, &peaks_bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write temp waveform cache: {e}"));
+        }
+        if let Err(e) = finalize_temp_asset(&tmp_path, &bin_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
 
     Ok(WaveformLodData {
@@ -2627,16 +2882,18 @@ pub fn extract_waveform_lod_peaks(
     })
 }
 
-/// Probes image pixel dimensions using `ffprobe` (with PNG/JPEG header fallback).
+/// Probes image pixel dimensions using `ffprobe` (with 24-byte PNG IHDR fallback).
 pub fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
     if let Ok(p) = probe_video(path) {
         if p.width > 0 && p.height > 0 {
             return Some((p.width, p.height));
         }
     }
-    let bytes = fs::read(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = [0u8; 24];
+    file.read_exact(&mut bytes).ok()?;
     // PNG IHDR header
-    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+    if &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         if w > 0 && h > 0 {
@@ -2916,7 +3173,7 @@ mod tests {
         let plan = build_timeline_filter_complex(&p, &resolved, false)
             .expect("reverse + freeze + detached audio graph should build");
 
-        assert!(plan.filter_complex.contains("split=3")); // blur bg + v1 + frz1 share 0:v:0
+        assert!(plan.filter_complex.contains("split=4")); // blur bg (v1 + frz1) + v1 + frz1 share 0:v:0
         assert!(plan.filter_complex.contains("boxblur="));
         assert!(plan.filter_complex.contains(",reverse,"));
         assert!(plan.filter_complex.contains("loop=loop=-1:size=1:start=0"));
@@ -3188,5 +3445,208 @@ mod tests {
         assert!(plan.has_audio);
         assert!(!plan.filter_complex.contains("[vout]"));
         assert!(plan.filter_complex.contains("[aout]"));
+    }
+
+    #[test]
+    fn temp_file_cleanup_guard_rejects_parent_dir_traversal_and_external_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "clipmaid_cleanup_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+        let outside_file = base.join("important.mp4");
+        let inside_file = cache_dir.join("overlay_tmp.png");
+        fs::write(&outside_file, b"keep-me").expect("write outside");
+        fs::write(&inside_file, b"delete-me").expect("write inside");
+
+        let traversal_path = cache_dir.join("..").join("important.mp4");
+        assert!(is_safe_cleanup_target(&traversal_path, &cache_dir).is_none());
+        assert!(is_safe_cleanup_target(&outside_file, &cache_dir).is_none());
+        assert!(is_safe_cleanup_target(&inside_file, &cache_dir).is_some());
+
+        {
+            let _guard = TempFileCleanupGuard {
+                paths: vec![traversal_path, outside_file.clone(), inside_file.clone()],
+                allowed_root: cache_dir.clone(),
+            };
+        }
+
+        assert!(outside_file.is_file(), "outside file must not be deleted");
+        assert!(!inside_file.exists(), "inside file must be cleaned up");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reverse_proxy_filter_forces_even_dimensions() {
+        let vf = build_reverse_proxy_video_filter(1.25, 4.75);
+        assert!(vf.contains("trim=start=1.250:end=4.750"));
+        assert!(vf.contains(",reverse,scale=trunc(iw/2)*2:trunc(ih/2)*2[v]"));
+    }
+
+    #[test]
+    fn image2_path_escapes_percent_signs() {
+        let p = PathBuf::from(r"C:\Users\100%Gamer\AppData\Local\clipmaid\lod_50%.jpg");
+        assert_eq!(
+            escape_ffmpeg_image2_path(&p),
+            r"C:\Users\100%%Gamer\AppData\Local\clipmaid\lod_50%%.jpg"
+        );
+    }
+
+    #[test]
+    fn transition_cycles_and_self_loops_break_safely_without_dropping_clips() {
+        let mut p = base_payload();
+        p.preset = "high_quality".to_string();
+        p.inputs = vec![
+            base_input("in1", "video", 1),
+            base_input("in2", "video", 1),
+            base_input("in3", "video", 1),
+        ];
+        p.clips = vec![
+            base_video_clip("c1", "in1", 0.0, 3.0),
+            base_video_clip("c2", "in2", 2.5, 3.0),
+            base_video_clip("c3", "in3", 6.0, 2.0),
+        ];
+        // Cycle c1 -> c2 -> c1 plus self-loop c3 -> c3
+        p.transitions = vec![
+            ExportTimelineTransition {
+                track_id: "v1".to_string(),
+                left_clip_id: "c1".to_string(),
+                right_clip_id: "c2".to_string(),
+                transition_type: "dissolve".to_string(),
+                duration_sec: 0.5,
+            },
+            ExportTimelineTransition {
+                track_id: "v1".to_string(),
+                left_clip_id: "c2".to_string(),
+                right_clip_id: "c1".to_string(),
+                transition_type: "dissolve".to_string(),
+                duration_sec: 0.5,
+            },
+            ExportTimelineTransition {
+                track_id: "v1".to_string(),
+                left_clip_id: "c3".to_string(),
+                right_clip_id: "c3".to_string(),
+                transition_type: "dissolve".to_string(),
+                duration_sec: 0.5,
+            },
+        ];
+
+        let resolved = vec![
+            base_resolved("in1", "video", 1),
+            base_resolved("in2", "video", 1),
+            base_resolved("in3", "video", 1),
+        ];
+        let plan = build_timeline_filter_complex(&p, &resolved, false)
+            .expect("cyclic transitions must break safely");
+
+        assert!(plan.filter_complex.contains("xfade=transition=dissolve"));
+        // All 3 clips must be present in the filtergraph (none silently dropped).
+        assert!(plan.filter_complex.contains("[c0_base]"));
+        assert!(plan.filter_complex.contains("[c1_base]"));
+        assert!(plan.filter_complex.contains("[c2_base]"));
+        assert!(plan.filter_complex.contains("[ca2_s0]"));
+    }
+
+    #[test]
+    fn audio_transition_trims_left_stream_to_match_video_xfade_overlap_offset() {
+        let mut p = base_payload();
+        p.preset = "high_quality".to_string();
+        p.inputs = vec![
+            base_input("in1", "video", 1),
+            base_input("in2", "video", 1),
+        ];
+        // c1=[0..4], c2=[3..7] (1.0s overlap) with 0.5s transition -> offset=3.0, left audio must trim to 3.5s
+        p.clips = vec![
+            base_video_clip("c1", "in1", 0.0, 4.0),
+            base_video_clip("c2", "in2", 3.0, 4.0),
+        ];
+        p.transitions = vec![ExportTimelineTransition {
+            track_id: "v1".to_string(),
+            left_clip_id: "c1".to_string(),
+            right_clip_id: "c2".to_string(),
+            transition_type: "dissolve".to_string(),
+            duration_sec: 0.5,
+        }];
+
+        let resolved = vec![
+            base_resolved("in1", "video", 1),
+            base_resolved("in2", "video", 1),
+        ];
+        let plan = build_timeline_filter_complex(&p, &resolved, false)
+            .expect("overlapped transition graph should build");
+
+        assert!(plan
+            .filter_complex
+            .contains("xfade=transition=dissolve:duration=0.500:offset=3.000"));
+        assert!(plan
+            .filter_complex
+            .contains("atrim=0:3.500,asetpts=PTS-STARTPTS[axf_trim_0_0]"));
+        assert!(plan
+            .filter_complex
+            .contains("[axf_trim_0_0][ca1_s0]acrossfade=d=0.500[axf_0_0]"));
+    }
+
+    #[test]
+    fn geq_preserves_yuv_planes_and_audio_clip_respects_track_controls() {
+        let mut p = base_payload();
+        p.preset = "high_quality".to_string();
+        p.inputs = vec![base_input("in1", "video", 2)];
+
+        let mut c1 = base_video_clip("c1", "in1", 0.0, 4.0);
+        c1.audio_detached = true;
+        c1.transform.as_mut().unwrap().opacity = 50.0;
+
+        let mut a1 = base_video_clip("a1", "in1", 0.0, 4.0);
+        a1.kind = "audio".to_string();
+        a1.track_id = "a1".to_string();
+        a1.audio_stream_index = Some(1);
+        a1.audio
+            .as_mut()
+            .unwrap()
+            .track_volumes_pct
+            .insert("mic".to_string(), 150);
+
+        let mut a2 = base_video_clip("a2", "in1", 0.0, 4.0);
+        a2.kind = "audio".to_string();
+        a2.track_id = "a2".to_string();
+        a2.audio_stream_index = Some(0);
+        a2.audio
+            .as_mut()
+            .unwrap()
+            .track_mutes
+            .insert("game".to_string(), true);
+
+        p.clips = vec![c1, a1, a2];
+        let resolved = vec![base_resolved("in1", "video", 2)];
+        let plan = build_timeline_filter_complex(&p, &resolved, false)
+            .expect("graph should build");
+
+        assert!(plan
+            .filter_complex
+            .contains("geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='"));
+        assert!(!plan.filter_complex.contains("geq=r="));
+        assert!(plan.filter_complex.contains("volume=1.5000"));
+        assert!(!plan.filter_complex.contains("[ca2_s0]"));
+    }
+
+    #[test]
+    fn estimate_export_duration_handles_single_bound_trims() {
+        let mut p = base_payload();
+        p.clips = vec![base_video_clip("c1", "in1", 0.0, 20.0)];
+
+        p.in_point_sec = Some(5.0);
+        p.out_point_sec = None;
+        assert!((estimate_export_duration(&p) - 15.0).abs() < 1e-6);
+
+        p.in_point_sec = None;
+        p.out_point_sec = Some(8.0);
+        assert!((estimate_export_duration(&p) - 8.0).abs() < 1e-6);
+
+        p.in_point_sec = Some(3.0);
+        p.out_point_sec = Some(12.0);
+        assert!((estimate_export_duration(&p) - 9.0).abs() < 1e-6);
     }
 }

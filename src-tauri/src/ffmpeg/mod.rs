@@ -279,9 +279,11 @@ pub fn build_ddagrab_capture_filter(
 ) -> String {
     let dm = if draw_mouse { "1" } else { "0" };
     let scale_expr = if let Some(h) = target_height {
-        format!("scale=-2:{h}:out_color_matrix=bt709:out_range=tv,format=yuv420p")
+        let even_h = (h & !1).max(2);
+        format!("scale=-2:{even_h}:out_color_matrix=bt709:out_range=tv,format=yuv420p")
     } else {
-        "scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuv420p".to_string()
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+            .to_string()
     };
 
     if !hdr_active || tonemap == HdrTonemapFilter::None {
@@ -520,31 +522,40 @@ pub fn parse_frame_rate(raw: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Probes duration, dimensions, FPS, video codec, and audio track count using `ffprobe`.
-pub fn probe_video(path: &Path) -> Result<VideoProbe, String> {
-    if !path.is_file() {
-        return Err(format!("Video file does not exist: '{}'", path.display()));
+fn extract_stream_rotation(stream: &serde_json::Value) -> i32 {
+    if let Some(side_data_list) = stream.get("side_data_list").and_then(|v| v.as_array()) {
+        for item in side_data_list {
+            let sd_type = item
+                .get("side_data_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if sd_type.eq_ignore_ascii_case("Display Matrix") {
+                if let Some(rot) = item.get("rotation").and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                }) {
+                    if rot.is_finite() {
+                        return rot.round() as i32;
+                    }
+                }
+            }
+        }
     }
 
-    let output = new_command("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to execute ffprobe: {e}"))?;
-
-    if !output.status.success() {
-        return Err("ffprobe exited with a non-zero status".to_string());
+    if let Some(rot) = stream.get("tags").and_then(|t| t.get("rotate")).and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+    }) {
+        if rot.is_finite() {
+            return rot.round() as i32;
+        }
     }
 
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+    0
+}
+
+fn parse_ffprobe_json(bytes: &[u8]) -> Result<VideoProbe, String> {
+    let json: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("Failed to parse ffprobe JSON output: {e}"))?;
 
     let format_duration = json
@@ -570,8 +581,24 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, String> {
 
             match codec_type {
                 "video" if width == 0 => {
-                    width = stream.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    height = stream.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let is_attached_pic = stream
+                        .get("disposition")
+                        .and_then(|d| d.get("attached_pic"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        != 0;
+                    if is_attached_pic {
+                        continue;
+                    }
+
+                    let mut raw_w = stream.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let mut raw_h = stream.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let rot_mod = extract_stream_rotation(stream).rem_euclid(360);
+                    if rot_mod == 90 || rot_mod == 270 {
+                        std::mem::swap(&mut raw_w, &mut raw_h);
+                    }
+                    width = raw_w;
+                    height = raw_h;
                     video_codec = stream
                         .get("codec_name")
                         .and_then(|v| v.as_str())
@@ -623,11 +650,133 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, String> {
     })
 }
 
+/// Probes duration, dimensions, FPS, video codec, and audio track count using `ffprobe`.
+pub fn probe_video(path: &Path) -> Result<VideoProbe, String> {
+    if !path.is_file() {
+        return Err(format!("Video file does not exist: '{}'", path.display()));
+    }
+
+    let output = new_command("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to execute ffprobe: {e}"))?;
+
+    if !output.status.success() {
+        return Err("ffprobe exited with a non-zero status".to_string());
+    }
+
+    parse_ffprobe_json(&output.stdout)
+}
+
+fn fnv1a_hash64(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn sanitize_cache_stem(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let trimmed = filtered.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "clip".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Escapes `%` as `%%` so FFmpeg's `image2` muxer treats literal percent signs in paths safely.
+pub fn escape_image2_path(path: &Path) -> String {
+    path.to_string_lossy().replace('%', "%%")
+}
+
+const MAX_THUMB_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_THUMB_CACHE_ENTRIES: usize = 2000;
+
+/// Evicts oldest cache entries in `cache_dir` when total size or file count exceeds bounds.
+pub(crate) fn prune_cache_dir(cache_dir: &Path, max_bytes: u64, max_entries: usize) {
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let is_tmp = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".tmp_"));
+        if is_tmp {
+            let age = now.duration_since(modified).unwrap_or_default();
+            if age.as_secs() > 3600 {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        entries.push((path, len, modified));
+    }
+
+    if total_bytes <= max_bytes && entries.len() <= max_entries {
+        return;
+    }
+
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut remaining = entries.len();
+    for (path, len, _) in entries {
+        if total_bytes <= max_bytes && remaining <= max_entries {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            remaining = remaining.saturating_sub(1);
+        }
+    }
+}
+
 fn cached_asset_path(video_path: &Path, cache_dir: &Path, suffix: &str) -> PathBuf {
-    let stem = video_path
+    let raw_stem = video_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("clip");
+    let stem = sanitize_cache_stem(raw_stem);
+
+    #[cfg(target_os = "windows")]
+    let path_key = video_path.to_string_lossy().to_lowercase();
+    #[cfg(not(target_os = "windows"))]
+    let path_key = video_path.to_string_lossy().to_string();
+    let path_hash = fnv1a_hash64(&path_key);
 
     let (size, mtime) = fs::metadata(video_path)
         .map(|meta| {
@@ -641,7 +790,7 @@ fn cached_asset_path(video_path: &Path, cache_dir: &Path, suffix: &str) -> PathB
         })
         .unwrap_or((0, 0));
 
-    cache_dir.join(format!("{stem}_{size}_{mtime}{suffix}"))
+    cache_dir.join(format!("{stem}_{path_hash:016x}_{size}_{mtime}{suffix}"))
 }
 
 static TEMP_ASSET_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -709,11 +858,12 @@ pub fn generate_thumbnail(
     let run_extract = |seek_sec: f64| -> Result<bool, String> {
         let seek_str = format!("{seek_sec:.3}");
         let tmp_path = unique_temp_asset_path(thumb_dir, "thumb", "jpg");
+        let tmp_arg = escape_image2_path(&tmp_path);
         let status = new_command("ffmpeg")
             .args(["-v", "error", "-y", "-ss", &seek_str, "-i"])
             .arg(video_path)
             .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3"])
-            .arg(&tmp_path)
+            .arg(&tmp_arg)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -728,6 +878,7 @@ pub fn generate_thumbnail(
             .unwrap_or(false);
         if status.success() && non_empty {
             finalize_temp_asset(&tmp_path, &thumb_path)?;
+            prune_cache_dir(thumb_dir, MAX_THUMB_CACHE_BYTES, MAX_THUMB_CACHE_ENTRIES);
             Ok(true)
         } else {
             let _ = fs::remove_file(&tmp_path);
@@ -784,11 +935,12 @@ pub fn generate_filmstrip(
     let vf = format!("fps={sample_fps:.6},scale=160:-2:flags=fast_bilinear,tile={count}x1");
 
     let tmp_path = unique_temp_asset_path(thumb_dir, "strip", "jpg");
+    let tmp_arg = escape_image2_path(&tmp_path);
     let status = new_command("ffmpeg")
         .args(["-v", "error", "-y", "-i"])
         .arg(video_path)
         .args(["-vf", &vf, "-frames:v", "1", "-q:v", "5"])
-        .arg(&tmp_path)
+        .arg(&tmp_arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -803,6 +955,7 @@ pub fn generate_filmstrip(
         .unwrap_or(false);
     if status.success() && non_empty {
         finalize_temp_asset(&tmp_path, &strip_path)?;
+        prune_cache_dir(thumb_dir, MAX_THUMB_CACHE_BYTES, MAX_THUMB_CACHE_ENTRIES);
         Ok(strip_path)
     } else {
         let _ = fs::remove_file(&tmp_path);
@@ -831,6 +984,7 @@ pub fn capture_monitor_preview(
                 .map_err(|e| format!("Failed to create monitor preview dir: {e}"))?;
         }
         let size_arg = format!("{width}x{height}");
+        let output_arg = escape_image2_path(output_path);
         let status = new_command("ffmpeg")
             .args([
                 "-v",
@@ -853,7 +1007,7 @@ pub fn capture_monitor_preview(
                 "-q:v",
                 "5",
             ])
-            .arg(output_path)
+            .arg(&output_arg)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -925,11 +1079,12 @@ pub fn capture_frame_snapshot(
     }
 
     let ts = format!("{:.3}", timestamp_sec.max(0.0));
+    let out_arg = escape_image2_path(&out_path);
     let output = new_command("ffmpeg")
         .args(["-v", "error", "-y", "-ss", &ts, "-i"])
         .arg(video_path)
         .args(["-frames:v", "1"])
-        .arg(&out_path)
+        .arg(&out_arg)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed to capture frame snapshot: {e}"))?;
@@ -1001,6 +1156,14 @@ pub fn extract_waveform(video_path: &Path, bars: usize) -> Result<Vec<u8>, Strin
         .output()
         .map_err(|e| format!("Failed to run ffmpeg waveform extraction: {e}"))?;
 
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "FFmpeg waveform extraction failed: {}",
+            err.trim()
+        ));
+    }
+
     Ok(pcm_bytes_to_peaks(&output.stdout, bars))
 }
 
@@ -1038,6 +1201,14 @@ pub fn extract_track_waveforms(
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("Failed to extract waveform for stream {idx}: {e}"))?;
+
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "FFmpeg waveform extraction failed for stream {idx}: {}",
+                err.trim()
+            ));
+        }
 
         tracks.push(pcm_bytes_to_peaks(&output.stdout, bars));
     }
@@ -1156,7 +1327,7 @@ pub fn calculate_target_video_bitrate_kbps(
     let usable_bits = target_mb * 0.92 * 8.0 * 1024.0 * 1024.0;
     let total_kbps = (usable_bits / safe_duration) / 1000.0;
     let video_kbps = (total_kbps - f64::from(audio_kbps)).round();
-    video_kbps.clamp(250.0, 50_000.0) as u32
+    video_kbps.clamp(64.0, 50_000.0) as u32
 }
 
 pub(crate) fn current_epoch_secs() -> u64 {
@@ -1178,11 +1349,76 @@ fn gain_factor(volume_pct: u32, muted: bool) -> f64 {
 pub fn build_video_filter(aspect_ratio: &str, max_height_720: bool) -> Option<String> {
     let vertical = aspect_ratio.trim() == "9:16";
     match (vertical, max_height_720) {
-        (true, true) => Some("crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=-2:min(ih\\,720)".to_string()),
-        (true, false) => Some("crop=ih*9/16:ih:(iw-ih*9/16)/2:0".to_string()),
-        (false, true) => Some("scale=-2:min(ih\\,720)".to_string()),
+        (true, true) => Some(
+            "crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:(iw-min(iw\\,ih*9/16))/2:0,scale=-2:trunc(min(ih\\,720)/2)*2"
+                .to_string(),
+        ),
+        (true, false) => Some(
+            "crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:(iw-min(iw\\,ih*9/16))/2:0"
+                .to_string(),
+        ),
+        (false, true) => Some("scale=-2:trunc(min(ih\\,720)/2)*2".to_string()),
         (false, false) => None,
     }
+}
+
+fn build_mix_filter_from_gains(gains: &[f64]) -> Option<(Vec<String>, bool)> {
+    if gains.is_empty() {
+        return None;
+    }
+    if gains.len() == 1 {
+        return if (gains[0] - 1.0).abs() > 1e-6 {
+            Some((
+                vec!["-af".to_string(), format!("volume={:.2}", gains[0])],
+                false,
+            ))
+        } else {
+            None
+        };
+    }
+
+    let active: Vec<(usize, f64)> = gains
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, gain)| *gain > 1e-6)
+        .collect();
+
+    if active.is_empty() {
+        return Some((
+            vec![
+                "-filter_complex".to_string(),
+                "[0:a:0]volume=0.00[aout]".to_string(),
+            ],
+            true,
+        ));
+    }
+
+    if active.len() == 1 {
+        let (idx, gain) = active[0];
+        return Some((
+            vec![
+                "-filter_complex".to_string(),
+                format!("[0:a:{idx}]volume={gain:.2}[aout]"),
+            ],
+            true,
+        ));
+    }
+
+    let mut filter_parts = Vec::with_capacity(active.len() + 1);
+    let mut inputs = String::new();
+    for (idx, gain) in &active {
+        filter_parts.push(format!("[0:a:{idx}]volume={gain:.2}[a{idx}]"));
+        inputs.push_str(&format!("[a{idx}]"));
+    }
+    filter_parts.push(format!(
+        "{inputs}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[aout]",
+        active.len()
+    ));
+    Some((
+        vec!["-filter_complex".to_string(), filter_parts.join(";")],
+        true,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1224,30 +1460,7 @@ pub fn build_audio_filter_with_tracks(
             })
             .collect();
 
-        if count == 1 {
-            return if (gains[0] - 1.0).abs() > 1e-6 {
-                Some((
-                    vec!["-af".to_string(), format!("volume={:.2}", gains[0])],
-                    false,
-                ))
-            } else {
-                None
-            };
-        }
-
-        let mut filter_parts = Vec::with_capacity(count + 1);
-        let mut inputs = String::new();
-        for (idx, gain) in gains.iter().enumerate() {
-            filter_parts.push(format!("[0:a:{idx}]volume={gain:.2}[a{idx}]"));
-            inputs.push_str(&format!("[a{idx}]"));
-        }
-        filter_parts.push(format!(
-            "{inputs}amix=inputs={count}:duration=first:dropout_transition=0[aout]"
-        ));
-        return Some((
-            vec!["-filter_complex".to_string(), filter_parts.join(";")],
-            true,
-        ));
+        return build_mix_filter_from_gains(&gains);
     }
 
     build_audio_filter(
@@ -1293,37 +1506,12 @@ pub fn build_audio_filter(
             })
             .collect();
 
-        if count == 1 {
-            return if (gains[0] - 1.0).abs() > 1e-6 {
-                Some((
-                    vec!["-af".to_string(), format!("volume={:.2}", gains[0])],
-                    false,
-                ))
-            } else {
-                None
-            };
-        }
-
-        let mut filter_parts = Vec::with_capacity(count + 1);
-        let mut inputs = String::new();
-        for (idx, gain) in gains.iter().enumerate() {
-            filter_parts.push(format!("[0:a:{idx}]volume={gain:.2}[a{idx}]"));
-            inputs.push_str(&format!("[a{idx}]"));
-        }
-        filter_parts.push(format!(
-            "{inputs}amix=inputs={count}:duration=first:dropout_transition=0[aout]"
-        ));
-        return Some((
-            vec!["-filter_complex".to_string(), filter_parts.join(";")],
-            true,
-        ));
+        return build_mix_filter_from_gains(&gains);
     }
 
     if audio_tracks >= 3 {
-        let filter = format!(
-            "[0:a:0]volume={game_gain:.2}[a0];[0:a:1]volume={chat_gain:.2}[a1];[0:a:2]volume={mic_gain:.2}[a2];[a0][a1][a2]amix=inputs=3:duration=first:dropout_transition=0[aout]"
-        );
-        return Some((vec!["-filter_complex".to_string(), filter], true));
+        let gains = [game_gain, chat_gain, mic_gain];
+        return build_mix_filter_from_gains(&gains);
     }
 
     if audio_tracks == 2 {
@@ -1332,10 +1520,8 @@ pub fn build_audio_filter(
         } else {
             chat_gain
         };
-        let filter = format!(
-            "[0:a:0]volume={game_gain:.2}[a0];[0:a:1]volume={second_gain:.2}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[aout]"
-        );
-        return Some((vec!["-filter_complex".to_string(), filter], true));
+        let gains = [game_gain, second_gain];
+        return build_mix_filter_from_gains(&gains);
     }
 
     if audio_tracks == 1 && (game_muted || game_volume_pct != 100) {
@@ -1348,14 +1534,18 @@ pub fn build_audio_filter(
     None
 }
 
-/// Escapes special characters for FFmpeg `drawtext` filter expressions.
+/// Escapes special characters for FFmpeg `drawtext` filter expressions inside single quotes.
 pub fn escape_drawtext(input: &str) -> String {
     input
         .replace('\\', "\\\\")
         .replace('\r', "")
         .replace('\n', "\\n")
         .replace(':', "\\:")
-        .replace('\'', "\\'")
+        .replace(',', "\\,")
+        .replace(';', "\\;")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('\'', "'\\''")
         .replace('%', "\\%")
 }
 
@@ -1470,7 +1660,7 @@ pub fn build_aspect_transform_filter(
         ));
     }
     if downscale_720 {
-        filters.push("scale=-2:min(ih\\,720)".to_string());
+        filters.push("scale=-2:trunc(min(ih\\,720)/2)*2".to_string());
     }
     filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
     Some(filters.join(","))
@@ -1515,7 +1705,7 @@ pub fn build_drawtext_filters(overlays: &[ExportTextOverlay], speed: f64) -> Vec
             String::new()
         };
         result.push(format!(
-            "drawtext={font_opt}text='{escaped}':fontsize={font_size}:fontcolor={fg}:shadowcolor=0x000000@0.6:shadowx=2:shadowy=2{box_opt}:x=(w-text_w)*{x_ratio:.3}:y=(h-text_h)*{y_ratio:.3}:enable='between(t,{t0:.3},{t1:.3})'"
+            "drawtext={font_opt}text='{escaped}':fontsize={font_size}:fontcolor={fg}:shadowcolor=0x000000@0.6:shadowx=2:shadowy=2{box_opt}:x=(w-text_w)*{x_ratio:.3}:y=(h-text_h)*{y_ratio:.3}:enable='between(t,{t0:.3},{t1:.3})':expansion=none"
         ));
     }
     result
@@ -1607,6 +1797,9 @@ pub fn build_studio_filter_complex(
     params: &TrimExportParams,
     downscale_720: bool,
 ) -> (String, bool) {
+    if segments.is_empty() {
+        return (String::new(), false);
+    }
     let mut parts = Vec::new();
     let has_audio = audio_tracks > 0;
     let gains = resolve_track_gains(audio_tracks, &params.audio_track_roles, params);
@@ -1618,21 +1811,32 @@ pub fn build_studio_filter_complex(
             "[0:v:0]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[sv{i}]"
         ));
         if has_audio {
-            if audio_tracks == 1 {
+            let active: Vec<(usize, f64)> = gains
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, gain)| *gain > 1e-6)
+                .collect();
+            if active.is_empty() {
                 parts.push(format!(
-                    "[0:a:0]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS,volume={:.2}[sa{i}]",
-                    gains[0]
+                    "[0:a:0]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS,volume=0.00[sa{i}]"
+                ));
+            } else if active.len() == 1 {
+                let (t_idx, gain) = active[0];
+                parts.push(format!(
+                    "[0:a:{t_idx}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS,volume={gain:.2}[sa{i}]"
                 ));
             } else {
                 let mut mix_inputs = String::new();
-                for (t_idx, gain) in gains.iter().enumerate() {
+                for (t_idx, gain) in &active {
                     parts.push(format!(
                         "[0:a:{t_idx}]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS,volume={gain:.2}[sa{i}_{t_idx}]"
                     ));
                     mix_inputs.push_str(&format!("[sa{i}_{t_idx}]"));
                 }
                 parts.push(format!(
-                    "{mix_inputs}amix=inputs={audio_tracks}:duration=first:dropout_transition=0[sa{i}]"
+                    "{mix_inputs}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[sa{i}]",
+                    active.len()
                 ));
             }
         }
@@ -1979,7 +2183,8 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         _ => "lossless",
     };
 
-    let output_path = next_export_clip_path(&exports_dir, &params.preset);
+    let mut output_path = next_export_clip_path(&exports_dir, &params.preset);
+    let tmp_output_path = unique_temp_asset_path(&exports_dir, "export", "mp4");
 
     let start_str = format!("{:.3}", segments[0].start_sec.max(0.0));
     let clip_duration = compute_effective_duration(&segments, params.speed);
@@ -1987,7 +2192,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
     let duration_str = format!("{raw_single_duration:.3}");
 
     let probe = probe_video(&params.input_path).ok();
-    let audio_tracks = probe.as_ref().map(|p| p.audio_tracks).unwrap_or(1);
+    let audio_tracks = probe.as_ref().map(|p| p.audio_tracks).unwrap_or(0);
     let has_studio_edits = segments.len() > 1
         || !params.text_overlays.iter().all(|t| t.text.trim().is_empty())
         || (!params.filter_preset.trim().is_empty() && params.filter_preset.trim() != "none")
@@ -2050,40 +2255,48 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
             cmd.args(["-c", "copy"]);
         }
 
-        cmd.args(["-movflags", "+faststart"]).arg(&output_path);
+        cmd.args(["-movflags", "+faststart"]).arg(&tmp_output_path);
 
         let out = cmd
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("Failed to start FFmpeg export: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_output_path);
+                format!("Failed to start FFmpeg export: {e}")
+            })?;
 
         if !out.status.success() {
+            let _ = fs::remove_file(&tmp_output_path);
             let err_msg = String::from_utf8_lossy(&out.stderr);
             return Err(format!("FFmpeg lossless export failed: {}", err_msg.trim()));
         }
     } else {
-        let target_bitrate_kbps = if preset_slug == "discord10mb" {
-            Some(calculate_target_video_bitrate_kbps(
-                10.0,
-                clip_duration,
-                128,
-            ))
+        let discord_target_mb = if preset_slug == "discord10mb" {
+            Some(10.0)
         } else if preset_slug == "discord25mb" {
-            Some(calculate_target_video_bitrate_kbps(
-                25.0,
-                clip_duration,
-                128,
-            ))
+            Some(25.0)
         } else {
             None
         };
 
-        let downscale_720 = target_bitrate_kbps.is_some_and(|kbps| kbps < 2500);
-        let audio_kbps: u32 = if target_bitrate_kbps.is_some() {
-            128
+        let audio_kbps: u32 = if let Some(target_mb) = discord_target_mb {
+            let usable_total_kbps =
+                ((target_mb * 0.92 * 8.0 * 1024.0 * 1024.0) / clip_duration.max(1.0)) / 1000.0;
+            if usable_total_kbps < 400.0 {
+                64
+            } else if usable_total_kbps < 700.0 {
+                96
+            } else {
+                128
+            }
         } else {
             192
         };
+
+        let target_bitrate_kbps = discord_target_mb
+            .map(|mb| calculate_target_video_bitrate_kbps(mb, clip_duration, audio_kbps));
+
+        let downscale_720 = target_bitrate_kbps.is_some_and(|kbps| kbps < 2500);
 
         let (studio_graph, has_mapped_audio) =
             build_studio_filter_complex(&segments, audio_tracks, params, downscale_720);
@@ -2131,7 +2344,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
                 cmd.arg("-an");
             }
 
-            cmd.args(["-movflags", "+faststart"]).arg(&output_path);
+            cmd.args(["-movflags", "+faststart"]).arg(&tmp_output_path);
 
             let out = cmd
                 .stdin(Stdio::null())
@@ -2141,6 +2354,7 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
             if out.status.success() {
                 Ok(())
             } else {
+                let _ = fs::remove_file(&tmp_output_path);
                 Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             }
         };
@@ -2148,17 +2362,38 @@ pub fn trim_and_export(params: &TrimExportParams) -> Result<ExportResult, String
         if let Err(primary_err) = run_transcode(preferred_codec) {
             if preferred_codec != "libx264" {
                 run_transcode("libx264").map_err(|fallback_err| {
+                    let _ = fs::remove_file(&tmp_output_path);
                     format!(
                         "FFmpeg export failed ({preferred_codec}: {primary_err}; libx264 fallback: {fallback_err})"
                     )
                 })?;
             } else {
+                let _ = fs::remove_file(&tmp_output_path);
                 return Err(format!("FFmpeg export failed: {primary_err}"));
             }
         }
     }
 
-    let size_bytes = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+    let tmp_size = fs::metadata(&tmp_output_path).map(|m| m.len()).unwrap_or(0);
+    if tmp_size == 0 {
+        let _ = fs::remove_file(&tmp_output_path);
+        return Err("FFmpeg produced an empty export file".to_string());
+    }
+
+    if output_path.exists() {
+        output_path = next_export_clip_path(&exports_dir, &params.preset);
+    }
+    fs::rename(&tmp_output_path, &output_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_output_path);
+        format!(
+            "Failed to finalize export file '{}': {e}",
+            output_path.display()
+        )
+    })?;
+
+    let size_bytes = fs::metadata(&output_path)
+        .map(|m| m.len())
+        .unwrap_or(tmp_size);
     let file_name = output_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -2216,11 +2451,17 @@ mod tests {
         assert_eq!(build_video_filter("original", false), None);
         assert_eq!(
             build_video_filter("9:16", false),
-            Some("crop=ih*9/16:ih:(iw-ih*9/16)/2:0".to_string())
+            Some(
+                "crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:(iw-min(iw\\,ih*9/16))/2:0"
+                    .to_string()
+            )
         );
         assert_eq!(
             build_video_filter("9:16", true),
-            Some("crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=-2:min(ih\\,720)".to_string())
+            Some(
+                "crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:(iw-min(iw\\,ih*9/16))/2:0,scale=-2:trunc(min(ih\\,720)/2)*2"
+                    .to_string()
+            )
         );
     }
 
@@ -2233,10 +2474,12 @@ mod tests {
         assert_eq!(single_muted.0, vec!["-af", "volume=0.00"]);
         assert!(!single_muted.1);
 
+        // Track 2 (mic) is muted, so only tracks 0 and 1 are mixed with normalize=0.
         let three_tracks = build_audio_filter(3, &[], 80, false, 50, false, 100, true)
             .expect("3-track mix should return filter_complex");
         assert!(three_tracks.1);
-        assert!(three_tracks.0[1].contains("amix=inputs=3"));
+        assert!(three_tracks.0[1].contains("amix=inputs=2:duration=first:dropout_transition=0:normalize=0"));
+        assert!(!three_tracks.0[1].contains("[0:a:2]"));
 
         // Explicit 2-track roles ["game", "chat"] must ignore mic_muted and apply chat volume.
         let roles_two_chat = vec!["game".to_string(), "chat".to_string()];
@@ -2244,6 +2487,19 @@ mod tests {
             .expect("2-track game+chat mix should return filter_complex");
         assert!(two_chat.1);
         assert!(two_chat.0[1].contains("[0:a:0]volume=1.00[a0];[0:a:1]volume=0.45[a1]"));
+        assert!(two_chat.0[1].contains("normalize=0"));
+
+        // When only 1 of 3 tracks is unmuted, emit direct volume filter without amix.
+        let one_active = build_audio_filter(3, &[], 0, true, 75, false, 0, true)
+            .expect("single active track should return filter_complex");
+        assert!(one_active.1);
+        assert_eq!(one_active.0[1], "[0:a:1]volume=0.75[aout]");
+
+        // When all tracks are muted, emit silent stream without amix.
+        let all_muted = build_audio_filter(2, &[], 100, true, 100, true, 100, false)
+            .expect("all muted tracks should emit silent filter");
+        assert!(all_muted.1);
+        assert_eq!(all_muted.0[1], "[0:a:0]volume=0.00[aout]");
     }
 
     #[test]
@@ -2252,7 +2508,7 @@ mod tests {
         assert!(kbps_10mb_30s > 2000 && kbps_10mb_30s < 3000);
 
         let kbps_very_long = calculate_target_video_bitrate_kbps(10.0, 600.0, 128);
-        assert_eq!(kbps_very_long, 250);
+        assert_eq!(kbps_very_long, 64);
     }
 
     #[test]
@@ -2294,7 +2550,32 @@ mod tests {
 
     #[test]
     fn escapes_drawtext_and_builds_atempo_chain() {
-        assert_eq!(escape_drawtext("100%: Bob's\\Win\nGG"), "100\\%\\: Bob\\'s\\\\Win\\nGG");
+        assert_eq!(
+            escape_drawtext("100%: Bob's\\Win\nGG"),
+            "100\\%\\: Bob'\\''s\\\\Win\\nGG"
+        );
+        assert_eq!(
+            escape_drawtext("a,b;c[d]e:f'g%h\\i"),
+            "a\\,b\\;c\\[d\\]e\\:f'\\''g\\%h\\\\i"
+        );
+        let filters = build_drawtext_filters(
+            &[ExportTextOverlay {
+                text: "Bob's 100%: [win];a,b".to_string(),
+                start_sec: 0.0,
+                end_sec: 2.0,
+                x_pct: 50.0,
+                y_pct: 50.0,
+                font_size: 48.0,
+                color: "#FFFFFF".to_string(),
+                bg_color: "#000000".to_string(),
+                bg_opacity: 0.0,
+                bold: false,
+            }],
+            1.0,
+        );
+        assert_eq!(filters.len(), 1);
+        assert!(filters[0].ends_with(":expansion=none"));
+        assert!(filters[0].contains("text='Bob'\\''s 100\\%\\: \\[win\\]\\;a\\,b'"));
         assert_eq!(build_atempo_chain(1.0), None);
         assert_eq!(build_atempo_chain(0.25), Some("atempo=0.500,atempo=0.500".to_string()));
         assert_eq!(build_atempo_chain(4.0), Some("atempo=2.000,atempo=2.000".to_string()));
@@ -2363,8 +2644,101 @@ mod tests {
         assert!(graph.contains("acrossfade=d=0.600"));
         assert!(graph.contains("drawtext="));
         assert!(graph.contains("text='ACE!'"));
+        assert!(graph.contains(":expansion=none"));
+        assert!(graph.contains("amix=inputs=2:duration=first:dropout_transition=0:normalize=0"));
         assert!(graph.contains("hflip"));
         assert!(graph.contains("fade=t=in:st=0:d=0.500"));
+
+        // Empty segments must not panic.
+        let (empty_graph, empty_audio) = build_studio_filter_complex(&[], 2, &params, false);
+        assert!(empty_graph.is_empty());
+        assert!(!empty_audio);
+    }
+
+    #[test]
+    fn parse_ffprobe_json_swaps_rotated_dimensions_and_skips_attached_pic() {
+        let rotated_display_matrix = r#"{
+            "format": { "duration": "12.5" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 500,
+                    "height": 500,
+                    "disposition": { "attached_pic": 1 }
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "avg_frame_rate": "60/1",
+                    "side_data_list": [
+                        { "side_data_type": "Display Matrix", "rotation": -90 }
+                    ]
+                },
+                { "codec_type": "audio", "codec_name": "aac" }
+            ]
+        }"#;
+        let probe = parse_ffprobe_json(rotated_display_matrix.as_bytes())
+            .expect("parse rotated display matrix JSON");
+        assert_eq!(probe.width, 1080);
+        assert_eq!(probe.height, 1920);
+        assert_eq!(probe.video_codec, "h264");
+        assert_eq!(probe.fps, 60);
+        assert_eq!(probe.audio_tracks, 1);
+
+        let rotated_tag_270 = r#"{
+            "format": { "duration": "5.0" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 1280,
+                    "height": 720,
+                    "avg_frame_rate": "30/1",
+                    "tags": { "rotate": "270" }
+                }
+            ]
+        }"#;
+        let probe_270 = parse_ffprobe_json(rotated_tag_270.as_bytes())
+            .expect("parse 270 tag rotation JSON");
+        assert_eq!(probe_270.width, 720);
+        assert_eq!(probe_270.height, 1280);
+        assert_eq!(probe_270.audio_tracks, 0);
+
+        let not_rotated_180 = r#"{
+            "format": { "duration": "5.0" },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "avg_frame_rate": "60/1",
+                    "tags": { "rotate": "180" }
+                }
+            ]
+        }"#;
+        let probe_180 = parse_ffprobe_json(not_rotated_180.as_bytes())
+            .expect("parse 180 tag rotation JSON");
+        assert_eq!(probe_180.width, 1920);
+        assert_eq!(probe_180.height, 1080);
+    }
+
+    #[test]
+    fn escapes_image2_percent_and_bounds_cache_keys() {
+        assert_eq!(
+            escape_image2_path(Path::new(r"C:\Clips\100% Win\thumb_%d.jpg")),
+            r"C:\Clips\100%% Win\thumb_%%d.jpg"
+        );
+        let dir = Path::new("thumbs");
+        let long_a = dir.join(format!("{}.mp4", "a".repeat(200)));
+        let long_b = Path::new("other").join(format!("{}.mp4", "a".repeat(200)));
+        let ca = cached_asset_path(&long_a, dir, ".jpg");
+        let cb = cached_asset_path(&long_b, dir, ".jpg");
+        assert_ne!(ca, cb);
+        assert!(ca.file_name().unwrap().to_str().unwrap().len() < 100);
     }
 
     #[test]
@@ -2387,7 +2761,7 @@ mod tests {
         let sdr = build_ddagrab_capture_filter(0, 60, true, None, false, HdrTonemapFilter::ZscaleTonemap);
         assert_eq!(
             sdr,
-            "ddagrab=output_idx=0:framerate=60:draw_mouse=1,hwdownload,format=bgra,scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuv420p[vout]"
+            "ddagrab=output_idx=0:framerate=60:draw_mouse=1,hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p[vout]"
         );
 
         let hdr_none = build_ddagrab_capture_filter(0, 60, true, None, true, HdrTonemapFilter::None);
