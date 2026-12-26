@@ -36,7 +36,9 @@ export function SpeedTab({
   const reverseBlockedByDuration = clip.duration > MAX_REVERSE_DURATION_SEC;
   const reverseTooltip = reverseBlockedByDuration
     ? "Clips über 120s erst teilen, um Rückwärts zu aktivieren"
-    : "Wiedergaberichtung umkehren";
+    : isReversingProxy
+      ? "Rückwärts-Proxy wird erstellt..."
+      : "Wiedergaberichtung umkehren";
 
   return (
     <div className="divide-y divide-rule">
@@ -115,7 +117,7 @@ export function SpeedTab({
       <InspectorSection title="Richtung">
         <button
           type="button"
-          disabled={disabled || reverseBlockedByDuration}
+          disabled={disabled || reverseBlockedByDuration || isReversingProxy}
           aria-pressed={clip.reversed}
           title={reverseTooltip}
           onClick={() => onToggleReverse?.(clip.id)}

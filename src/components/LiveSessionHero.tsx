@@ -287,7 +287,7 @@ export function LiveSessionHero({
           <span className="border-l border-rule pl-2.5">{activeEncoder}</span>
           <span className="border-l border-rule pl-2.5 text-muted">
             {isRecording
-              ? `Buffer: ${bufferSegments * 2}s / ${settings.replay_buffer_seconds}s`
+              ? `Buffer: ${Math.min(bufferSegments * 2, Math.max(0, settings.replay_buffer_seconds))}s / ${settings.replay_buffer_seconds}s`
               : `Buffer: ${settings.replay_buffer_seconds}s`}
           </span>
           {isRecording && (

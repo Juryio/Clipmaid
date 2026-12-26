@@ -182,6 +182,7 @@ const AUDIO_OPTIONS_BY_VIDEO_FORMAT: Record<
 function clampLayout(
   layout: WorkspaceLayoutState,
   containerWidth?: number,
+  containerHeight?: number,
 ): WorkspaceLayoutState {
   let leftWidthPx = Math.max(
     MIN_LEFT_PX,
@@ -207,9 +208,21 @@ function clampLayout(
     }
   }
 
+  let effectiveMaxTopPct = MAX_TOP_PCT;
+  let effectiveMinTopPct = MIN_TOP_PCT;
+  if (containerHeight && containerHeight > 0) {
+    const minTopByPx = (200 / containerHeight) * 100;
+    const maxTopByPx = ((containerHeight - 160 - 6) / containerHeight) * 100;
+    effectiveMinTopPct = Math.max(MIN_TOP_PCT, minTopByPx);
+    effectiveMaxTopPct = Math.min(MAX_TOP_PCT, maxTopByPx);
+    if (effectiveMaxTopPct < effectiveMinTopPct) {
+      effectiveMaxTopPct = effectiveMinTopPct;
+    }
+  }
+
   const topHeightPct = Math.max(
-    MIN_TOP_PCT,
-    Math.min(MAX_TOP_PCT, Math.round(layout.topHeightPct * 10) / 10),
+    effectiveMinTopPct,
+    Math.min(effectiveMaxTopPct, Math.round(layout.topHeightPct * 10) / 10),
   );
 
   return { leftWidthPx, rightWidthPx, topHeightPct };
@@ -311,6 +324,57 @@ export function EditorWorkspace({
     containerHeight: number;
   } | null>(null);
   const cleanupDragListenersRef = useRef<(() => void) | null>(null);
+  const dragRafIdRef = useRef<number | null>(null);
+
+  const openExportModal = useCallback(() => {
+    setShortcutsOpen(false);
+    setUseInOutRange(hasInOutRange);
+    setReplaceOriginal(false);
+    setExportModalOpen(true);
+  }, [hasInOutRange]);
+
+  useEffect(() => {
+    if (!exportModalOpen && !isExporting) {
+      setReplaceOriginal(false);
+    }
+  }, [exportModalOpen, isExporting]);
+
+  useEffect(() => {
+    if (!isExporting) {
+      setReplaceOriginal(false);
+    }
+  }, [projectName, isExporting]);
+
+  useEffect(() => {
+    const el = deckContainerRef.current;
+    if (!el) return;
+
+    const syncToContainerSize = (width: number, height: number) => {
+      if (width <= 0 && height <= 0) return;
+      const current = latestLayoutRef.current;
+      const clamped = clampLayout(current, width, height);
+      if (
+        clamped.leftWidthPx !== current.leftWidthPx ||
+        clamped.rightWidthPx !== current.rightWidthPx ||
+        clamped.topHeightPct !== current.topHeightPct
+      ) {
+        latestLayoutRef.current = clamped;
+        setLayout(clamped);
+      }
+    };
+
+    const rect = el.getBoundingClientRect();
+    syncToContainerSize(rect.width, rect.height);
+
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        syncToContainerSize(entry.contentRect.width, entry.contentRect.height);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (isEditingName) {
@@ -341,14 +405,18 @@ export function EditorWorkspace({
   }, [projectName]);
 
   const handleResetLayout = useCallback(() => {
-    const width = deckContainerRef.current?.getBoundingClientRect().width;
-    const reset = clampLayout(DEFAULT_LAYOUT, width);
+    const box = deckContainerRef.current?.getBoundingClientRect();
+    const reset = clampLayout(DEFAULT_LAYOUT, box?.width, box?.height);
     latestLayoutRef.current = reset;
     setLayout(reset);
     saveLayout(reset);
   }, []);
 
   const cleanupSplitterListeners = useCallback(() => {
+    if (dragRafIdRef.current !== null) {
+      window.cancelAnimationFrame(dragRafIdRef.current);
+      dragRafIdRef.current = null;
+    }
     if (cleanupDragListenersRef.current) {
       cleanupDragListenersRef.current();
       cleanupDragListenersRef.current = null;
@@ -389,6 +457,7 @@ export function EditorWorkspace({
               leftWidthPx: drag.startLayout.leftWidthPx + dx,
             },
             drag.containerWidth,
+            drag.containerHeight,
           );
         } else if (drag.kind === "right") {
           const dx = ev.clientX - drag.startX;
@@ -398,6 +467,7 @@ export function EditorWorkspace({
               rightWidthPx: drag.startLayout.rightWidthPx - dx,
             },
             drag.containerWidth,
+            drag.containerHeight,
           );
         } else {
           const dy = ev.clientY - drag.startY;
@@ -409,16 +479,27 @@ export function EditorWorkspace({
               topHeightPct: drag.startLayout.topHeightPct + pctDelta,
             },
             drag.containerWidth,
+            drag.containerHeight,
           );
         }
         latestLayoutRef.current = next;
-        setLayout(next);
+        if (dragRafIdRef.current === null) {
+          dragRafIdRef.current = window.requestAnimationFrame(() => {
+            dragRafIdRef.current = null;
+            setLayout(latestLayoutRef.current);
+          });
+        }
       };
 
       const onPointerEnd = () => {
+        if (dragRafIdRef.current !== null) {
+          window.cancelAnimationFrame(dragRafIdRef.current);
+          dragRafIdRef.current = null;
+        }
         if (dragRef.current) {
           dragRef.current = null;
           setActiveSplitter(null);
+          setLayout(latestLayoutRef.current);
           saveLayout(latestLayoutRef.current);
         }
         cleanupSplitterListeners();
@@ -457,7 +538,9 @@ export function EditorWorkspace({
         }
         if (exportModalOpen) {
           e.preventDefault();
-          setExportModalOpen(false);
+          if (!isExporting) {
+            setExportModalOpen(false);
+          }
           return;
         }
       }
@@ -471,14 +554,13 @@ export function EditorWorkspace({
 
       if (!isEditable && ctrl && e.key.toLowerCase() === "e") {
         e.preventDefault();
-        setShortcutsOpen(false);
-        setExportModalOpen(true);
+        openExportModal();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [exportModalOpen, shortcutsOpen]);
+  }, [exportModalOpen, isExporting, openExportModal, shortcutsOpen]);
 
   const groupedShortcuts = useMemo(() => {
     return SHORTCUT_CATEGORIES.map((category) => ({
@@ -502,8 +584,8 @@ export function EditorWorkspace({
   return (
     <div className="editor-studio flex h-full w-full flex-col overflow-hidden bg-editor-bg text-ink select-none">
       {/* Top Studio Bar (44px) */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-rule bg-editor-panel-2 px-3">
-        <div className="flex min-w-0 items-center gap-2">
+      <header className="flex h-11 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-rule bg-editor-panel-2 px-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           <button
             type="button"
             onClick={onBack}
@@ -567,7 +649,7 @@ export function EditorWorkspace({
                 setNameDraft(projectName);
                 setIsEditingName(true);
               }}
-              className="group inline-flex h-7 max-w-64 items-center gap-1.5 rounded-none border border-transparent px-2 text-xs font-medium text-ink transition-colors hover:border-rule hover:bg-editor-panel-3"
+              className="group inline-flex h-7 min-w-0 max-w-64 items-center gap-1.5 rounded-none border border-transparent px-2 text-xs font-medium text-ink transition-colors hover:border-rule hover:bg-editor-panel-3"
               title="Click to rename project"
             >
               <span className="truncate">{projectName}</span>
@@ -578,8 +660,8 @@ export function EditorWorkspace({
             </button>
           )}
 
-          <div className="flex items-center gap-1.5 border-l border-rule pl-2.5 text-xs text-muted">
-            <span className="whitespace-nowrap">{saveStatusText}</span>
+          <div className="flex min-w-0 shrink items-center gap-1.5 border-l border-rule pl-2.5 text-xs text-muted">
+            <span className="truncate whitespace-nowrap">{saveStatusText}</span>
             {onSaveProject ? (
               <button
                 type="button"
@@ -645,11 +727,7 @@ export function EditorWorkspace({
 
           <button
             type="button"
-            onClick={() => {
-              setShortcutsOpen(false);
-              setUseInOutRange(hasInOutRange);
-              setExportModalOpen(true);
-            }}
+            onClick={openExportModal}
             className="nowrap-btn inline-flex h-7 items-center gap-1.5 rounded-none bg-editor-accent px-3 text-xs font-semibold text-accent-ink transition-opacity hover:opacity-90"
             title="Export Project (Ctrl+E)"
           >
@@ -839,10 +917,10 @@ export function EditorWorkspace({
           }}
         >
           <div
-            className="flex w-full max-w-xl flex-col rounded-none border border-rule-2 bg-editor-panel shadow-card"
+            className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-y-auto rounded-none border border-rule-2 bg-editor-panel shadow-card"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-rule bg-editor-panel-2 px-4 py-3">
+            <div className="flex shrink-0 items-center justify-between border-b border-rule bg-editor-panel-2 px-4 py-3">
               <div className="flex items-center gap-3">
                 <Download className="h-4 w-4 text-editor-accent" aria-hidden="true" />
                 <h2
@@ -866,7 +944,7 @@ export function EditorWorkspace({
               </button>
             </div>
 
-            <div className="flex flex-col gap-4 p-4">
+            <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {EXPORT_PRESETS.map((preset) => {
                   const active = selectedPreset === preset.id;
@@ -1055,7 +1133,7 @@ export function EditorWorkspace({
               ) : null}
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-rule bg-editor-panel-2 px-4 py-3">
+            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-rule bg-editor-panel-2 px-4 py-3">
               <button
                 type="button"
                 onClick={() => setExportModalOpen(false)}

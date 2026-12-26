@@ -5,6 +5,7 @@ import {
   type WheelEvent as ReactWheelEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -270,6 +271,18 @@ interface SeamItem {
   transition?: Transition;
 }
 
+function safeSetPointerCapture(
+  target: Element | null | undefined,
+  pointerId: number,
+): void {
+  if (!target) return;
+  try {
+    target.setPointerCapture(pointerId);
+  } catch {
+    // Ignore synthetic or detached pointers that cannot be captured
+  }
+}
+
 interface ContextMenuState {
   x: number;
   y: number;
@@ -305,6 +318,15 @@ export function TimelinePanel({
 }: TimelinePanelProps) {
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragSession | null>(null);
+  const pendingZoomScrollLeftRef = useRef<number | null>(null);
+  const playheadSecRef = useRef(viewport.playheadSec);
+  playheadSecRef.current = viewport.playheadSec;
+  const onEndScrubRef = useRef(onEndScrub);
+  onEndScrubRef.current = onEndScrub;
+  const onCancelTransactionRef = useRef(onCancelTransaction);
+  onCancelTransactionRef.current = onCancelTransaction;
+  const onUpdateViewportRef = useRef(onUpdateViewport);
+  onUpdateViewportRef.current = onUpdateViewport;
   const [marqueeRect, setMarqueeRect] = useState<{
     x: number;
     y: number;
@@ -353,19 +375,53 @@ export function TimelinePanel({
   }, [onUpdateViewport]);
 
   // Sync programmatic scrollLeftPx changes (e.g. anchored zoom / Zoom to Fit)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = scrollBodyRef.current;
     if (!el) return;
+    if (pendingZoomScrollLeftRef.current !== null) {
+      const targetScroll = pendingZoomScrollLeftRef.current;
+      pendingZoomScrollLeftRef.current = null;
+      el.scrollLeft = targetScroll;
+      return;
+    }
     if (Math.abs(el.scrollLeft - viewport.scrollLeftPx) > 1.5) {
       el.scrollLeft = viewport.scrollLeftPx;
     }
-  }, [viewport.scrollLeftPx]);
+  }, [viewport.scrollLeftPx, totalWidthPx]);
+
+  // Cancel/end any active drag or scrub transaction if unmounted mid-interaction
+  useEffect(() => {
+    return () => {
+      const activeDrag = dragRef.current;
+      if (!activeDrag) return;
+      dragRef.current = null;
+      if (activeDrag.kind === "scrub") {
+        onEndScrubRef.current(playheadSecRef.current);
+      } else if (
+        activeDrag.kind === "trim" ||
+        activeDrag.kind === "move" ||
+        activeDrag.kind === "slip"
+      ) {
+        onCancelTransactionRef.current();
+        onUpdateViewportRef.current({ activeDragDraft: null, snapGuides: [] });
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!contextMenu) return;
     const close = () => setContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setContextMenu(null);
+      }
+    };
     window.addEventListener("pointerdown", close);
-    return () => window.removeEventListener("pointerdown", close);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [contextMenu]);
 
   const handleScroll = useCallback(() => {
@@ -404,8 +460,13 @@ export function TimelinePanel({
     [pps],
   );
 
-  // Adjacent seams for bow-tie transition badges
+  // Adjacent seams for bow-tie transition badges (O(N+T) via Map index)
   const seamsByTrack = useMemo(() => {
+    const transitionsBySeam = new Map<string, Transition>();
+    for (const t of Object.values(displayProject.transitions)) {
+      transitionsBySeam.set(`${t.trackId}__${t.leftClipId}__${t.rightClipId}`, t);
+    }
+
     const map = new Map<string, SeamItem[]>();
     for (const row of rows) {
       const track = row.track;
@@ -416,11 +477,8 @@ export function TimelinePanel({
         if (!left || !right) continue;
         const leftEnd = left.startTime + left.duration;
         if (Math.abs(leftEnd - right.startTime) <= 0.05) {
-          const transition = Object.values(displayProject.transitions).find(
-            (t) =>
-              t.trackId === track.id &&
-              t.leftClipId === left.id &&
-              t.rightClipId === right.id,
+          const transition = transitionsBySeam.get(
+            `${track.id}__${left.id}__${right.id}`,
           );
           items.push({
             key: `${left.id}__${right.id}`,
@@ -478,7 +536,7 @@ export function TimelinePanel({
         return;
       }
 
-      e.currentTarget.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(e.currentTarget, e.pointerId);
       dragRef.current = { kind: "scrub" };
       onBeginScrub();
       const snapped = snapToFrame(timeSec, displayProject.canvas.fps);
@@ -494,7 +552,7 @@ export function TimelinePanel({
       onSelectMarker(null);
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     dragRef.current = {
       kind: "marquee",
       startLocalX: localX,
@@ -550,7 +608,7 @@ export function TimelinePanel({
         nextSelected = [...viewport.selectedClipIds, clip.id];
       }
     } else if (viewport.selectedClipIds.includes(clip.id)) {
-      nextSelected = viewport.selectedClipIds;
+      nextSelected = [...viewport.selectedClipIds];
     } else {
       nextSelected = [clip.id];
     }
@@ -569,7 +627,7 @@ export function TimelinePanel({
 
     if (track.locked) return;
 
-    scrollBodyRef.current?.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(scrollBodyRef.current, e.pointerId);
 
     // Alt + Drag => Slip edit on video/audio
     if (e.altKey && (clip.kind === "video" || clip.kind === "audio")) {
@@ -616,7 +674,7 @@ export function TimelinePanel({
     setContextMenu(null);
 
     onSelectClips([clip.id]);
-    scrollBodyRef.current?.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(scrollBodyRef.current, e.pointerId);
 
     const candidates = viewport.snappingEnabled
       ? computeSnappingCandidates(project, viewport, [clip.id])
@@ -734,9 +792,13 @@ export function TimelinePanel({
       }
 
       const hoveredRow = rowAtLocalY(localY);
+      const orderedMovingIds = [
+        drag.primaryClipId,
+        ...drag.movingClipIds.filter((id) => id !== drag.primaryClipId),
+      ];
       const nextDraft = moveClips(
         drag.baseProject,
-        drag.movingClipIds,
+        orderedMovingIds,
         deltaSec,
         hoveredRow?.track.id,
         {
@@ -855,7 +917,7 @@ export function TimelinePanel({
         nextPps,
         pointerViewportX,
       );
-      el.scrollLeft = nextScrollLeft;
+      pendingZoomScrollLeftRef.current = nextScrollLeft;
       onUpdateViewport({
         pixelsPerSecond: nextPps,
         scrollLeftPx: nextScrollLeft,
@@ -963,6 +1025,10 @@ export function TimelinePanel({
   const contextClip = contextMenu?.clipId
     ? displayProject.clips[contextMenu.clipId]
     : undefined;
+  const contextClipTrack = contextClip
+    ? displayProject.tracks[contextClip.trackId]
+    : undefined;
+  const isContextTrackLocked = Boolean(contextClipTrack?.locked);
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-editor-bg">
@@ -1128,7 +1194,11 @@ export function TimelinePanel({
           onPointerLeave={handleBodyPointerLeave}
           onWheel={handleWheel}
           onDragOver={handleDragOver}
-          onDragLeave={() => setDropHint(null)}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropHint(null);
+            }
+          }}
           onDrop={handleDrop}
           onContextMenu={(e) => handleContextMenu(e)}
           className={`relative min-h-0 flex-1 overflow-auto bg-editor-bg ${
@@ -1458,10 +1528,10 @@ export function TimelinePanel({
           role="menu"
           onPointerDown={(e) => e.stopPropagation()}
           style={{
-            left: `${Math.min(contextMenu.x, window.innerWidth - 200)}px`,
-            top: `${Math.min(contextMenu.y, window.innerHeight - 320)}px`,
+            left: `${Math.max(8, Math.min(contextMenu.x, window.innerWidth - 208))}px`,
+            top: `${Math.max(8, Math.min(contextMenu.y, window.innerHeight - 360))}px`,
           }}
-          className="fixed z-50 w-48 border border-rule-2 bg-editor-panel-2 p-1 shadow-card"
+          className="fixed z-50 max-h-[calc(100vh-16px)] w-48 overflow-y-auto border border-rule-2 bg-editor-panel-2 p-1 shadow-card"
         >
           {contextMenu.markerId ? (
             <>
@@ -1501,11 +1571,12 @@ export function TimelinePanel({
               <button
                 type="button"
                 role="menuitem"
+                disabled={isContextTrackLocked}
                 onClick={() => {
                   onContextAction("split", contextMenu.timeSec, contextClip.id);
                   setContextMenu(null);
                 }}
-                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-ink hover:bg-editor-panel-3"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-ink hover:bg-editor-panel-3 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <span>Split</span>
                 <span className="text-muted">Ctrl+B</span>
@@ -1525,11 +1596,12 @@ export function TimelinePanel({
               <button
                 type="button"
                 role="menuitem"
+                disabled={isContextTrackLocked}
                 onClick={() => {
                   onContextAction("cut", contextMenu.timeSec, contextClip.id);
                   setContextMenu(null);
                 }}
-                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-ink hover:bg-editor-panel-3"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-ink hover:bg-editor-panel-3 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <span>Cut</span>
                 <span className="text-muted">Ctrl+X</span>
@@ -1537,12 +1609,12 @@ export function TimelinePanel({
               <button
                 type="button"
                 role="menuitem"
-                disabled={!canPaste}
+                disabled={!canPaste || isContextTrackLocked}
                 onClick={() => {
                   onContextAction("paste", contextMenu.timeSec, contextClip.id);
                   setContextMenu(null);
                 }}
-                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-ink hover:bg-editor-panel-3"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-ink hover:bg-editor-panel-3 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <span>Paste</span>
                 <span className="text-muted">Ctrl+V</span>
@@ -1550,17 +1622,18 @@ export function TimelinePanel({
               <button
                 type="button"
                 role="menuitem"
+                disabled={isContextTrackLocked}
                 onClick={() => {
                   onContextAction("duplicate", contextMenu.timeSec, contextClip.id);
                   setContextMenu(null);
                 }}
-                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-ink hover:bg-editor-panel-3"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-ink hover:bg-editor-panel-3 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <span>Duplicate</span>
                 <span className="text-muted">Ctrl+D</span>
               </button>
               <div className="my-1 h-px bg-rule" />
-              {contextClip.kind === "video" && !contextClip.audioDetached ? (
+              {contextClip.kind === "video" && !contextClip.audioDetached && !isContextTrackLocked ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -1578,7 +1651,7 @@ export function TimelinePanel({
                   <span className="text-muted">Shift+S</span>
                 </button>
               ) : null}
-              {contextClip.kind === "video" ? (
+              {contextClip.kind === "video" && !isContextTrackLocked ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -1592,7 +1665,8 @@ export function TimelinePanel({
                 </button>
               ) : null}
               {(contextClip.kind === "video" || contextClip.kind === "audio") &&
-              contextClip.duration <= 120 ? (
+              contextClip.duration <= 120 &&
+              !isContextTrackLocked ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -1605,7 +1679,7 @@ export function TimelinePanel({
                   <span>{contextClip.reversed ? "Unreverse" : "Reverse"}</span>
                 </button>
               ) : null}
-              {viewport.selectedClipIds.length >= 2 ? (
+              {viewport.selectedClipIds.length >= 2 && !isContextTrackLocked ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -1619,7 +1693,7 @@ export function TimelinePanel({
                   <span className="text-muted">Ctrl+G</span>
                 </button>
               ) : null}
-              {contextClip.groupId ? (
+              {contextClip.groupId && !isContextTrackLocked ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -1649,11 +1723,12 @@ export function TimelinePanel({
               <button
                 type="button"
                 role="menuitem"
+                disabled={isContextTrackLocked}
                 onClick={() => {
                   onContextAction("delete", contextMenu.timeSec, contextClip.id);
                   setContextMenu(null);
                 }}
-                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-error hover:bg-error-soft"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-error hover:bg-error-soft disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <span>Delete</span>
                 <span>Del</span>
@@ -1661,6 +1736,7 @@ export function TimelinePanel({
               <button
                 type="button"
                 role="menuitem"
+                disabled={isContextTrackLocked}
                 onClick={() => {
                   onContextAction(
                     "ripple-delete",
@@ -1669,7 +1745,7 @@ export function TimelinePanel({
                   );
                   setContextMenu(null);
                 }}
-                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-error hover:bg-error-soft"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs text-error hover:bg-error-soft disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <span>Ripple Delete</span>
                 <span>Shift+Del</span>

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Folder, FolderOpen, Trash2 } from "lucide-react";
 import { formatBytesCompact, formatGbGerman } from "../utils/format";
 import type { ClipmaidSettings, StorageStats } from "../types/clipmaid";
@@ -7,18 +7,37 @@ interface StorageCardProps {
   settings: ClipmaidSettings;
   usedGb: number;
   storageStats: StorageStats | null;
+  isCleaning?: boolean;
   onOpenFolder: () => void;
-  onCleanup: () => void;
+  onCleanup: () => void | Promise<void>;
 }
 
 export function StorageCard({
   settings,
   usedGb,
   storageStats,
+  isCleaning = false,
   onOpenFolder,
   onCleanup,
 }: StorageCardProps) {
   const [confirmCleanup, setConfirmCleanup] = useState(false);
+  const [isCleaningLocal, setIsCleaningLocal] = useState(false);
+  const cleaningRef = useRef(false);
+
+  const cleaning = isCleaning || isCleaningLocal;
+
+  const handleConfirmCleanup = async () => {
+    if (cleaningRef.current || isCleaning) return;
+    cleaningRef.current = true;
+    setIsCleaningLocal(true);
+    setConfirmCleanup(false);
+    try {
+      await onCleanup();
+    } finally {
+      cleaningRef.current = false;
+      setIsCleaningLocal(false);
+    }
+  };
 
   const maxGb = Math.max(1, settings.max_storage_gb);
   const freeGb = Math.max(0, maxGb - usedGb);
@@ -97,20 +116,19 @@ export function StorageCard({
         <div className="mt-3 grid grid-cols-2 gap-2">
           <button
             type="button"
-            onClick={() => {
-              setConfirmCleanup(false);
-              onCleanup();
-            }}
-            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl bg-error px-2.5 text-xs font-medium text-accent-ink transition-colors hover:opacity-90"
+            disabled={cleaning}
+            onClick={() => void handleConfirmCleanup()}
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl bg-error px-2.5 text-xs font-medium text-accent-ink transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            Wirklich bereinigen?
+            {cleaning ? "Bereinigt…" : "Wirklich bereinigen?"}
           </button>
 
           <button
             type="button"
+            disabled={cleaning}
             onClick={() => setConfirmCleanup(false)}
-            className="inline-flex h-8 items-center justify-center rounded-xl border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink"
+            className="inline-flex h-8 items-center justify-center rounded-xl border border-rule-2 bg-paper px-2.5 text-xs font-medium text-ink-2 transition-colors hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
             Abbrechen
           </button>
@@ -128,11 +146,12 @@ export function StorageCard({
 
           <button
             type="button"
+            disabled={cleaning}
             onClick={() => setConfirmCleanup(true)}
-            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 text-xs font-medium text-ink-2 transition-colors hover:border-error hover:text-error"
+            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 text-xs font-medium text-ink-2 transition-colors hover:border-error hover:text-error disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            Bereinigen
+            {cleaning ? "Bereinigt…" : "Bereinigen"}
           </button>
         </div>
       )}

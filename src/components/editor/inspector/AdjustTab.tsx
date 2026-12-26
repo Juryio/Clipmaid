@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { RotateCcw } from "lucide-react";
 import type { ClipPropertiesPatch } from "../../../editor/commands";
 import {
@@ -47,6 +48,33 @@ export function AdjustTab({
   onCommitDiscrete,
 }: AdjustTabProps) {
   const { adjustments } = clip;
+  const txActiveRef = useRef(false);
+  const onCommitTxRef = useRef(onCommitTx);
+
+  useEffect(() => {
+    onCommitTxRef.current = onCommitTx;
+  }, [onCommitTx]);
+
+  useEffect(() => {
+    return () => {
+      if (txActiveRef.current) {
+        txActiveRef.current = false;
+        onCommitTxRef.current();
+      }
+    };
+  }, []);
+
+  const beginTx = (label: string) => {
+    if (disabled || txActiveRef.current) return;
+    txActiveRef.current = true;
+    onBeginTx(label);
+  };
+
+  const commitTx = () => {
+    if (!txActiveRef.current) return;
+    txActiveRef.current = false;
+    onCommitTxRef.current();
+  };
 
   return (
     <div className="divide-y divide-rule">
@@ -58,9 +86,12 @@ export function AdjustTab({
               type="text"
               value={clip.label}
               disabled={disabled}
-              onFocus={() => onBeginTx("Ebenenname ändern")}
-              onChange={(e) => onPreviewPatch({ label: e.target.value })}
-              onBlur={() => onCommitTx()}
+              onFocus={() => beginTx("Ebenenname ändern")}
+              onChange={(e) => {
+                if (!txActiveRef.current) beginTx("Ebenenname ändern");
+                onPreviewPatch({ label: e.target.value });
+              }}
+              onBlur={commitTx}
               className="mt-1 h-8 w-full rounded-none border border-rule-2 bg-paper px-2.5 text-xs text-ink placeholder:text-muted disabled:cursor-not-allowed disabled:opacity-50"
             />
           </label>

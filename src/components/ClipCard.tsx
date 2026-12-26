@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   FolderOpen,
@@ -75,11 +75,36 @@ export function ClipCard({
 }: ClipCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!menuOpen) {
       setConfirmDelete(false);
+      return;
     }
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        event.target instanceof Node &&
+        !menuContainerRef.current.contains(event.target)
+      ) {
+        setMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [menuOpen]);
 
   return (
@@ -188,7 +213,7 @@ export function ClipCard({
             Teilen
           </button>
 
-          <div className="relative">
+          <div ref={menuContainerRef} className="relative">
             <button
               type="button"
               onClick={(e) => {
@@ -196,6 +221,7 @@ export function ClipCard({
                 setMenuOpen((prev) => !prev);
               }}
               aria-label="Weitere Aktionen"
+              aria-haspopup="menu"
               aria-expanded={menuOpen}
               className="flex h-7 w-7 items-center justify-center rounded-xl text-muted transition-colors hover:bg-paper-3 hover:text-ink"
             >
@@ -204,11 +230,13 @@ export function ClipCard({
 
             {menuOpen && (
               <div
+                role="menu"
                 onClick={(e) => e.stopPropagation()}
                 className="absolute right-0 bottom-8 z-30 w-52 rounded-xl border border-rule-2 bg-paper-3 p-1.5 shadow-card"
               >
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     setMenuOpen(false);
                     onOpenEditor(clip);
@@ -223,6 +251,7 @@ export function ClipCard({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     setMenuOpen(false);
                     onToggleFavorite(clip.id);
@@ -238,6 +267,7 @@ export function ClipCard({
                 {clip.filePath && onRevealFile && (
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => {
                       setMenuOpen(false);
                       onRevealFile(clip);
@@ -255,6 +285,7 @@ export function ClipCard({
                 {!confirmDelete ? (
                   <button
                     type="button"
+                    role="menuitem"
                     onClick={() => setConfirmDelete(true)}
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-error transition-colors hover:bg-error-soft"
                   >
@@ -265,6 +296,7 @@ export function ClipCard({
                   <div className="mt-1 flex items-center gap-1 border-t border-rule pt-1.5">
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         setMenuOpen(false);
                         onDelete(clip.id);
@@ -275,6 +307,7 @@ export function ClipCard({
                     </button>
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => setConfirmDelete(false)}
                       className="border border-rule-2 bg-paper px-2 py-1.5 text-xs text-ink-2 transition-colors hover:bg-paper-2"
                     >

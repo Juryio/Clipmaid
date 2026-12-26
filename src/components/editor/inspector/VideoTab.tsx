@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import {
   Crop,
   FlipHorizontal2,
@@ -100,12 +101,34 @@ export function VideoTab({
   const localTime = clampLocalTime(clip, playheadSec);
   const evaluated = evaluateClipTransform(clip, localTime);
   const isText = clip.kind === "text";
+  const scaleRatioRef = useRef<{ axis: "scaleX" | "scaleY"; ratio: number } | null>(null);
 
   const posXLimit = Math.max(1920, canvasWidth);
   const posYLimit = Math.max(1080, canvasHeight);
 
   const handleKeyframesCommit = (label: string, nextKeyframes: KeyframeMap) => {
     onCommitDiscrete(label, { keyframes: nextKeyframes });
+  };
+
+  const beginScaleTx = (axis: "scaleX" | "scaleY", label: string) => {
+    const otherAxis = axis === "scaleX" ? "scaleY" : "scaleX";
+    const axisVal = evaluated[axis];
+    const otherVal = evaluated[otherAxis];
+    scaleRatioRef.current = {
+      axis,
+      ratio: axisVal > 0.5 ? otherVal / axisVal : 1,
+    };
+    onBeginTx(label);
+  };
+
+  const commitScaleTx = () => {
+    scaleRatioRef.current = null;
+    onCommitTx();
+  };
+
+  const cancelScaleTx = () => {
+    scaleRatioRef.current = null;
+    onCancelTx?.();
   };
 
   const handleScaleChange = (axis: "scaleX" | "scaleY", nextVal: number) => {
@@ -116,9 +139,13 @@ export function VideoTab({
     }
 
     const otherAxis = axis === "scaleX" ? "scaleY" : "scaleX";
-    const prevAxisVal = evaluated[axis];
-    const prevOtherVal = evaluated[otherAxis];
-    const ratio = prevAxisVal > 0.5 ? prevOtherVal / prevAxisVal : 1;
+    const snap = scaleRatioRef.current;
+    const ratio =
+      snap && snap.axis === axis
+        ? snap.ratio
+        : evaluated[axis] > 0.5
+          ? evaluated[otherAxis] / evaluated[axis]
+          : 1;
     const nextOther = Math.min(400, Math.max(10, Math.round(clamped * ratio)));
 
     let workingClip: TransformableClip = clip;
@@ -317,10 +344,10 @@ export function VideoTab({
             unit="%"
             disabled={disabled}
             leadingAction={kfBtn("scaleX", "Skalierung X", evaluated.scaleX)}
-            onBeginTx={onBeginTx}
+            onBeginTx={(label) => beginScaleTx("scaleX", label)}
             onPreviewChange={(v) => handleScaleChange("scaleX", v)}
-            onCommitTx={onCommitTx}
-            onCancelTx={onCancelTx}
+            onCommitTx={commitScaleTx}
+            onCancelTx={cancelScaleTx}
           />
 
           <ScrubSlider
@@ -332,10 +359,10 @@ export function VideoTab({
             unit="%"
             disabled={disabled}
             leadingAction={kfBtn("scaleY", "Skalierung Y", evaluated.scaleY)}
-            onBeginTx={onBeginTx}
+            onBeginTx={(label) => beginScaleTx("scaleY", label)}
             onPreviewChange={(v) => handleScaleChange("scaleY", v)}
-            onCommitTx={onCommitTx}
-            onCancelTx={onCancelTx}
+            onCommitTx={commitScaleTx}
+            onCancelTx={cancelScaleTx}
           />
         </div>
 

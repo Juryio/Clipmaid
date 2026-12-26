@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -12,6 +12,19 @@ import {
 import { installGsiConfig, testAutoClip } from "../services/tauriBridge";
 import type { AutoClipConfig, AutoClipGameRule } from "../types/clipmaid";
 import { DEFAULT_AUTO_CLIP_CONFIG } from "../utils/format";
+
+function parseClampedInt(
+  raw: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(parsed)));
+}
 
 interface AutoClipSettingsSectionProps {
   config?: AutoClipConfig;
@@ -27,7 +40,89 @@ export function AutoClipSettingsSection({
     text: string;
     tone: "ok" | "err";
   } | null>(null);
-  const [installingId, setInstallingId] = useState<string | null>(null);
+  const [installingIds, setInstallingIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [defaultCooldownDraft, setDefaultCooldownDraft] = useState(() =>
+    String(cfg.default_cooldown_secs),
+  );
+  const [gameCooldownDrafts, setGameCooldownDrafts] = useState<
+    Record<string, string>
+  >(() =>
+    Object.fromEntries(cfg.games.map((g) => [g.id, String(g.cooldown_secs)])),
+  );
+  const [voiceHypeDraft, setVoiceHypeDraft] = useState(
+    cfg.voice_hype_threshold,
+  );
+  const voiceDebounceRef = useRef<number | null>(null);
+  const cfgRef = useRef(cfg);
+  const onChangeRef = useRef(onChange);
+
+  useEffect(() => {
+    cfgRef.current = cfg;
+  }, [cfg]);
+
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
+  useEffect(() => {
+    setDefaultCooldownDraft(String(cfg.default_cooldown_secs));
+  }, [cfg.default_cooldown_secs]);
+
+  useEffect(() => {
+    setGameCooldownDrafts(
+      Object.fromEntries(cfg.games.map((g) => [g.id, String(g.cooldown_secs)])),
+    );
+  }, [cfg.games]);
+
+  useEffect(() => {
+    setVoiceHypeDraft(cfg.voice_hype_threshold);
+  }, [cfg.voice_hype_threshold]);
+
+  useEffect(() => {
+    return () => {
+      if (voiceDebounceRef.current !== null) {
+        window.clearTimeout(voiceDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const commitVoiceHype = (value: number) => {
+    if (voiceDebounceRef.current !== null) {
+      window.clearTimeout(voiceDebounceRef.current);
+      voiceDebounceRef.current = null;
+    }
+    const clamped = Math.max(30, Math.min(98, Math.round(value)));
+    if (clamped !== cfgRef.current.voice_hype_threshold) {
+      onChangeRef.current({
+        ...cfgRef.current,
+        voice_hype_threshold: clamped,
+      });
+    }
+  };
+
+  const commitDefaultCooldown = () => {
+    const next = parseClampedInt(
+      defaultCooldownDraft,
+      cfg.default_cooldown_secs,
+      5,
+      120,
+    );
+    setDefaultCooldownDraft(String(next));
+    if (next !== cfg.default_cooldown_secs) {
+      onChange({ ...cfg, default_cooldown_secs: next });
+    }
+  };
+
+  const commitGameCooldown = (rule: AutoClipGameRule) => {
+    const raw = gameCooldownDrafts[rule.id] ?? String(rule.cooldown_secs);
+    const next = parseClampedInt(raw, rule.cooldown_secs, 5, 120);
+    setGameCooldownDrafts((prev) => ({ ...prev, [rule.id]: String(next) }));
+    if (next !== rule.cooldown_secs) {
+      updateGame(rule.id, (g) => ({ ...g, cooldown_secs: next }));
+    }
+  };
 
   const apiGames = cfg.games.filter((g) => !g.is_beta);
   const betaGames = cfg.games.filter((g) => g.is_beta);
@@ -43,7 +138,12 @@ export function AutoClipSettingsSection({
   };
 
   const handleInstallGsi = async (gameId: string) => {
-    setInstallingId(gameId);
+    if (installingIds.has(gameId)) return;
+    setInstallingIds((prev) => {
+      const next = new Set(prev);
+      next.add(gameId);
+      return next;
+    });
     setStatusMsg(null);
     try {
       const path = await installGsiConfig(gameId);
@@ -57,7 +157,11 @@ export function AutoClipSettingsSection({
         tone: "err",
       });
     } finally {
-      setInstallingId(null);
+      setInstallingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(gameId);
+        return next;
+      });
     }
   };
 
@@ -109,12 +213,12 @@ export function AutoClipSettingsSection({
             {canInstallGsi && (
               <button
                 type="button"
-                disabled={installingId === rule.id}
+                disabled={installingIds.has(rule.id)}
                 onClick={() => void handleInstallGsi(rule.id)}
                 className="inline-flex h-7 items-center gap-1 rounded-lg border border-rule-2 bg-paper px-2.5 text-[11px] font-medium text-ink transition-colors hover:bg-paper-2 disabled:opacity-50"
               >
                 <Download className="h-3 w-3" aria-hidden="true" />
-                {installingId === rule.id ? "Installiere…" : "GSI-Config"}
+                {installingIds.has(rule.id) ? "Installiere…" : "GSI-Config"}
               </button>
             )}
             <button
@@ -192,14 +296,21 @@ export function AutoClipSettingsSection({
               type="number"
               min={5}
               max={120}
-              value={rule.cooldown_secs}
+              step={1}
+              value={gameCooldownDrafts[rule.id] ?? String(rule.cooldown_secs)}
               disabled={!rule.enabled}
               onChange={(e) =>
-                updateGame(rule.id, (g) => ({
-                  ...g,
-                  cooldown_secs: Math.max(5, Number(e.target.value) || 20),
+                setGameCooldownDrafts((prev) => ({
+                  ...prev,
+                  [rule.id]: e.target.value,
                 }))
               }
+              onBlur={() => commitGameCooldown(rule)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.currentTarget.blur();
+                }
+              }}
               className="h-7 w-16 rounded-lg border border-rule-2 bg-paper px-2 text-xs text-ink tabular-nums disabled:opacity-50"
             />
             <span>s</span>
@@ -257,189 +368,222 @@ export function AutoClipSettingsSection({
         </div>
       </div>
 
-      {/* Global timing row */}
-      <div className="flex flex-wrap items-center gap-4 rounded-xl border border-rule/70 bg-paper-3 p-3.5 text-xs text-muted">
-        <label className="flex items-center gap-2">
-          <Zap className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-          <span>Nachlaufzeit nach Event:</span>
-          <select
-            value={cfg.post_event_delay_secs}
-            onChange={(e) =>
-              onChange({
-                ...cfg,
-                post_event_delay_secs: Number(e.target.value),
-              })
-            }
-            className="h-7 rounded-lg border border-rule-2 bg-paper px-2 text-xs text-ink"
-          >
-            <option value={0}>0s (sofort)</option>
-            <option value={2}>2s</option>
-            <option value={3}>3s (empfohlen)</option>
-            <option value={5}>5s</option>
-            <option value={8}>8s</option>
-          </select>
-        </label>
-        <label className="flex items-center gap-2">
-          <span>Standard-Cooldown:</span>
-          <input
-            type="number"
-            min={5}
-            max={120}
-            value={cfg.default_cooldown_secs}
-            onChange={(e) =>
-              onChange({
-                ...cfg,
-                default_cooldown_secs: Math.max(
-                  5,
-                  Number(e.target.value) || 20,
-                ),
-              })
-            }
-            className="h-7 w-16 rounded-lg border border-rule-2 bg-paper px-2 text-xs text-ink tabular-nums"
-          />
-          <span>s</span>
-        </label>
-        <span className="tabular-nums">
-          Lokaler GSI-Port: <strong className="text-ink">{cfg.gsi_port}</strong>
-        </span>
-      </div>
-
-      {statusMsg && (
-        <div
-          className={`rounded-xl border px-3.5 py-2 text-xs ${
-            statusMsg.tone === "ok"
-              ? "border-accent/40 bg-accent-soft text-accent"
-              : "border-amber-500/40 bg-amber-500/10 text-amber-300"
-          }`}
-        >
-          {statusMsg.text}
-        </div>
-      )}
-
-      {/* Official Live APIs & Logs */}
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-2">
-            Offizielle lokale Live-APIs &amp; Logs (Anti-Cheat-sicher, 0 FPS-Verlust)
-          </h3>
-        </div>
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          {apiGames.map(renderGameCard)}
-        </div>
-      </div>
-
-      {/* Vision OCR (BETA) */}
-      <div className="flex flex-col gap-3 border-t border-rule pt-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <Eye className="h-4 w-4 text-amber-400" aria-hidden="true" />
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-2">
-            Bilderkennung / OCR für Spiele ohne Live-API
-          </h3>
-          <span className="rounded-lg border border-amber-500/40 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
-            BETA
+      {/* Sub-controls dimmed & disabled when global Auto-Clip is OFF */}
+      <fieldset
+        disabled={!cfg.enabled}
+        aria-disabled={!cfg.enabled}
+        className={`flex min-w-0 flex-col gap-5 border-0 p-0 transition-opacity ${
+          cfg.enabled ? "" : "opacity-55"
+        }`}
+      >
+        {/* Global timing row */}
+        <div className="flex flex-wrap items-center gap-4 rounded-xl border border-rule/70 bg-paper-3 p-3.5 text-xs text-muted">
+          <label className="flex items-center gap-2">
+            <Zap className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <span>Nachlaufzeit nach Event:</span>
+            <select
+              value={cfg.post_event_delay_secs}
+              onChange={(e) =>
+                onChange({
+                  ...cfg,
+                  post_event_delay_secs: Number(e.target.value),
+                })
+              }
+              className="h-7 rounded-lg border border-rule-2 bg-paper px-2 text-xs text-ink disabled:opacity-50"
+            >
+              <option value={0}>0s (sofort)</option>
+              <option value={2}>2s</option>
+              <option value={3}>3s (empfohlen)</option>
+              <option value={5}>5s</option>
+              <option value={8}>8s</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-2">
+            <span>Standard-Cooldown:</span>
+            <input
+              type="number"
+              min={5}
+              max={120}
+              step={1}
+              value={defaultCooldownDraft}
+              onChange={(e) => setDefaultCooldownDraft(e.target.value)}
+              onBlur={commitDefaultCooldown}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.currentTarget.blur();
+                }
+              }}
+              className="h-7 w-16 rounded-lg border border-rule-2 bg-paper px-2 text-xs text-ink tabular-nums disabled:opacity-50"
+            />
+            <span>s</span>
+          </label>
+          <span className="tabular-nums">
+            Lokaler GSI-Port:{" "}
+            <strong className="text-ink">{cfg.gsi_port}</strong>
           </span>
         </div>
 
-        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
-          <AlertTriangle
-            className="mt-0.5 h-4 w-4 shrink-0 text-amber-400"
-            aria-hidden="true"
-          />
-          <p>
-            <strong>Beta-Hinweis:</strong> Valorant, Fortnite, Call of Duty,
-            Apex Legends, Overwatch 2, Rainbow Six Siege und PUBG bieten keine
-            freie lokale Live-API. Clipmaid nutzt dafür lokale
-            Windows-Bilderkennung (OCR) des Bildschirm-HUDs. Dies ist{" "}
-            <strong>Anti-Cheat-sicher</strong>, kann aber je nach Auflösung,
-            Sprache oder Patch ungenau sein und etwas CPU beanspruchen.
-          </p>
-        </div>
+        {statusMsg && (
+          <div
+            className={`rounded-xl border px-3.5 py-2 text-xs ${
+              statusMsg.tone === "ok"
+                ? "border-accent/40 bg-accent-soft text-accent"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+            }`}
+          >
+            {statusMsg.text}
+          </div>
+        )}
 
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          {betaGames.map(renderGameCard)}
-        </div>
-      </div>
-
-      {/* Universal Voice / Audio-Hype (BETA) */}
-      <div className="flex flex-col gap-3 border-t border-rule pt-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Mic className="h-4 w-4 text-amber-400" aria-hidden="true" />
+        {/* Official Live APIs & Logs */}
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-2">
-              Universeller Voice- &amp; Audio-Hype-Trigger (alle Spiele)
+              Offizielle lokale Live-APIs &amp; Logs (Anti-Cheat-sicher, 0
+              FPS-Verlust)
+            </h3>
+          </div>
+          {cfg.games.length === 0 ? (
+            <div className="rounded-xl border border-rule/70 bg-paper-3/60 p-4 text-center text-xs text-muted">
+              Keine Auto-Clip-Spielregeln konfiguriert.
+            </div>
+          ) : apiGames.length > 0 ? (
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              {apiGames.map(renderGameCard)}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-rule/70 bg-paper-3/60 p-4 text-center text-xs text-muted">
+              Keine Live-API-Spiele verfügbar.
+            </div>
+          )}
+        </div>
+
+        {/* Vision OCR (BETA) */}
+        <div className="flex flex-col gap-3 border-t border-rule pt-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <Eye className="h-4 w-4 text-amber-400" aria-hidden="true" />
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-2">
+              Bilderkennung / OCR für Spiele ohne Live-API
             </h3>
             <span className="rounded-lg border border-amber-500/40 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
               BETA
             </span>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={cfg.voice_hype_enabled}
-            aria-label="Voice-Hype Auto-Clip"
-            onClick={() =>
-              onChange({
-                ...cfg,
-                voice_hype_enabled: !cfg.voice_hype_enabled,
-              })
-            }
-            className={`relative h-5 w-9 rounded-full transition-colors ${
-              cfg.voice_hype_enabled ? "bg-accent" : "bg-rule-2"
-            }`}
-          >
-            <span
-              className={`absolute top-0.5 h-4 w-4 rounded-full bg-paper transition-transform ${
-                cfg.voice_hype_enabled ? "left-[18px]" : "left-0.5"
+
+          <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+            <AlertTriangle
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-400"
+              aria-hidden="true"
+            />
+            <p>
+              <strong>Beta-Hinweis:</strong> Valorant, Fortnite, Call of Duty,
+              Apex Legends, Overwatch 2, Rainbow Six Siege und PUBG bieten keine
+              freie lokale Live-API. Clipmaid nutzt dafür lokale
+              Windows-Bilderkennung (OCR) des Bildschirm-HUDs. Dies ist{" "}
+              <strong>Anti-Cheat-sicher</strong>, kann aber je nach Auflösung,
+              Sprache oder Patch ungenau sein und etwas CPU beanspruchen.
+            </p>
+          </div>
+
+          {betaGames.length > 0 ? (
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              {betaGames.map(renderGameCard)}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-rule/70 bg-paper-3/60 p-4 text-center text-xs text-muted">
+              Keine OCR-Spiele konfiguriert.
+            </div>
+          )}
+        </div>
+
+        {/* Universal Voice / Audio-Hype (BETA) */}
+        <div className="flex flex-col gap-3 border-t border-rule pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Mic className="h-4 w-4 text-amber-400" aria-hidden="true" />
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-2">
+                Universeller Voice- &amp; Audio-Hype-Trigger (alle Spiele)
+              </h3>
+              <span className="rounded-lg border border-amber-500/40 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
+                BETA
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={cfg.voice_hype_enabled}
+              aria-label="Voice-Hype Auto-Clip"
+              onClick={() =>
+                onChange({
+                  ...cfg,
+                  voice_hype_enabled: !cfg.voice_hype_enabled,
+                })
+              }
+              className={`relative h-5 w-9 rounded-full transition-colors disabled:opacity-50 ${
+                cfg.voice_hype_enabled ? "bg-accent" : "bg-rule-2"
               }`}
-            />
-          </button>
-        </div>
-        <p className="text-xs text-muted">
-          Clippt automatisch bei lauten Reaktionen (z. B. Jubel/Lachen in REPO,
-          Farming Simulator oder Horror-Spielen).
-        </p>
-        <div className="flex flex-wrap items-center gap-5 rounded-xl border border-rule/70 bg-paper-3 p-3.5 text-xs text-muted">
-          <label className="flex items-center gap-2">
-            <span>Empfindlichkeit:</span>
-            <input
-              type="range"
-              min={30}
-              max={98}
-              value={cfg.voice_hype_threshold}
-              disabled={!cfg.voice_hype_enabled}
-              onChange={(e) =>
-                onChange({
-                  ...cfg,
-                  voice_hype_threshold: Number(e.target.value),
-                })
-              }
-              className="accent-accent"
-            />
-            <span className="w-9 tabular-nums text-ink">
-              {cfg.voice_hype_threshold}%
-            </span>
-          </label>
-          <label className="flex items-center gap-1.5">
-            <span>Clip-Länge:</span>
-            <select
-              value={cfg.voice_hype_duration_sec}
-              disabled={!cfg.voice_hype_enabled}
-              onChange={(e) =>
-                onChange({
-                  ...cfg,
-                  voice_hype_duration_sec: Number(e.target.value),
-                })
-              }
-              className="h-7 rounded-lg border border-rule-2 bg-paper px-2 text-xs text-ink disabled:opacity-50"
             >
-              <option value={15}>15s</option>
-              <option value={30}>30s</option>
-              <option value={45}>45s</option>
-              <option value={60}>60s</option>
-            </select>
-          </label>
+              <span
+                className={`absolute top-0.5 h-4 w-4 rounded-full bg-paper transition-transform ${
+                  cfg.voice_hype_enabled ? "left-[18px]" : "left-0.5"
+                }`}
+              />
+            </button>
+          </div>
+          <p className="text-xs text-muted">
+            Clippt automatisch bei lauten Reaktionen (z. B. Jubel/Lachen in
+            REPO, Farming Simulator oder Horror-Spielen).
+          </p>
+          <div className="flex flex-wrap items-center gap-5 rounded-xl border border-rule/70 bg-paper-3 p-3.5 text-xs text-muted">
+            <label className="flex items-center gap-2">
+              <span>Empfindlichkeit:</span>
+              <input
+                type="range"
+                min={30}
+                max={98}
+                value={voiceHypeDraft}
+                disabled={!cfg.voice_hype_enabled}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setVoiceHypeDraft(next);
+                  if (voiceDebounceRef.current !== null) {
+                    window.clearTimeout(voiceDebounceRef.current);
+                  }
+                  voiceDebounceRef.current = window.setTimeout(() => {
+                    commitVoiceHype(next);
+                  }, 250);
+                }}
+                onPointerUp={() => commitVoiceHype(voiceHypeDraft)}
+                onKeyUp={() => commitVoiceHype(voiceHypeDraft)}
+                onBlur={() => commitVoiceHype(voiceHypeDraft)}
+                className="accent-accent"
+              />
+              <span className="w-9 tabular-nums text-ink">
+                {voiceHypeDraft}%
+              </span>
+            </label>
+            <label className="flex items-center gap-1.5">
+              <span>Clip-Länge:</span>
+              <select
+                value={cfg.voice_hype_duration_sec}
+                disabled={!cfg.voice_hype_enabled}
+                onChange={(e) =>
+                  onChange({
+                    ...cfg,
+                    voice_hype_duration_sec: Number(e.target.value),
+                  })
+                }
+                className="h-7 rounded-lg border border-rule-2 bg-paper px-2 text-xs text-ink disabled:opacity-50"
+              >
+                <option value={15}>15s</option>
+                <option value={30}>30s</option>
+                <option value={45}>45s</option>
+                <option value={60}>60s</option>
+              </select>
+            </label>
+          </div>
         </div>
-      </div>
+      </fieldset>
     </section>
   );
 }

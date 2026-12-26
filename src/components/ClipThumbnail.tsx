@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Film } from "lucide-react";
 
 interface ClipThumbnailProps {
@@ -13,27 +14,40 @@ export function ClipThumbnail({
   alt = "Clip Vorschaubild",
   priority = false,
 }: ClipThumbnailProps) {
-  if (thumbnailUrl) {
+  const [thumbFailed, setThumbFailed] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [thumbnailUrl]);
+
+  useEffect(() => {
+    setVideoFailed(false);
+  }, [videoUrl]);
+
+  if (thumbnailUrl && !thumbFailed) {
     return (
       <img
         src={thumbnailUrl}
         alt={alt}
         loading={priority ? "eager" : "lazy"}
         fetchPriority={priority ? "high" : "auto"}
+        onError={() => setThumbFailed(true)}
         className="h-full w-full bg-frame object-cover"
       />
     );
   }
 
-  if (videoUrl) {
+  if (videoUrl && !videoFailed) {
     return (
       <video
         src={videoUrl}
-        poster={thumbnailUrl}
+        poster={thumbFailed ? undefined : thumbnailUrl}
         muted
         playsInline
         preload="metadata"
         aria-label={alt}
+        onError={() => setVideoFailed(true)}
         className="h-full w-full bg-frame object-cover"
       />
     );

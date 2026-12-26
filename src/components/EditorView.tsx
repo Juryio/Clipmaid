@@ -202,6 +202,8 @@ function muteProjectForPreview(project: ProjectState): ProjectState {
   return { ...project, tracks: mutedTracks };
 }
 
+const PROBE_TIMEOUT_MS = 10_000;
+
 async function probeBrowserFile(file: File): Promise<{
   kind: "video" | "audio" | "image";
   durationSec: number;
@@ -213,34 +215,93 @@ async function probeBrowserFile(file: File): Promise<{
   if (file.type.startsWith("image/")) {
     const dims = await new Promise<{ w: number; h: number }>((resolve) => {
       const img = new Image();
-      img.onload = () => resolve({ w: img.naturalWidth || 1920, h: img.naturalHeight || 1080 });
-      img.onerror = () => resolve({ w: 1920, h: 1080 });
+      let settled = false;
+      const done = (res: { w: number; h: number }) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        img.onload = null;
+        img.onerror = null;
+        resolve(res);
+      };
+      const timer = window.setTimeout(
+        () => done({ w: 1920, h: 1080 }),
+        PROBE_TIMEOUT_MS,
+      );
+      img.onload = () =>
+        done({ w: img.naturalWidth || 1920, h: img.naturalHeight || 1080 });
+      img.onerror = () => done({ w: 1920, h: 1080 });
       img.src = url;
     });
-    return { kind: "image", durationSec: 5, width: dims.w, height: dims.h, assetUrl: url };
+    return {
+      kind: "image",
+      durationSec: 5,
+      width: dims.w,
+      height: dims.h,
+      assetUrl: url,
+    };
   }
   if (file.type.startsWith("audio/")) {
     const dur = await new Promise<number>((resolve) => {
       const aud = document.createElement("audio");
       aud.preload = "metadata";
-      aud.onloadedmetadata = () => resolve(Math.max(0.5, aud.duration || 5));
-      aud.onerror = () => resolve(5);
+      let settled = false;
+      const done = (val: number) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        aud.onloadedmetadata = null;
+        aud.onerror = null;
+        resolve(val);
+      };
+      const timer = window.setTimeout(() => done(5), PROBE_TIMEOUT_MS);
+      aud.onloadedmetadata = () =>
+        done(
+          Number.isFinite(aud.duration) && aud.duration > 0
+            ? Math.max(0.5, aud.duration)
+            : 5,
+        );
+      aud.onerror = () => done(5);
       aud.src = url;
     });
-    return { kind: "audio", durationSec: dur, width: 1920, height: 1080, assetUrl: url };
+    return {
+      kind: "audio",
+      durationSec: dur,
+      width: 1920,
+      height: 1080,
+      assetUrl: url,
+    };
   }
-  const meta = await new Promise<{ dur: number; w: number; h: number }>((resolve) => {
-    const vid = document.createElement("video");
-    vid.preload = "metadata";
-    vid.onloadedmetadata = () =>
-      resolve({
-        dur: Math.max(0.5, vid.duration || 5),
-        w: vid.videoWidth || 1920,
-        h: vid.videoHeight || 1080,
-      });
-    vid.onerror = () => resolve({ dur: 5, w: 1920, h: 1080 });
-    vid.src = url;
-  });
+  const meta = await new Promise<{ dur: number; w: number; h: number }>(
+    (resolve) => {
+      const vid = document.createElement("video");
+      vid.preload = "metadata";
+      let settled = false;
+      const done = (res: { dur: number; w: number; h: number }) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        vid.onloadedmetadata = null;
+        vid.onerror = null;
+        resolve(res);
+      };
+      const timer = window.setTimeout(
+        () => done({ dur: 5, w: 1920, h: 1080 }),
+        PROBE_TIMEOUT_MS,
+      );
+      vid.onloadedmetadata = () =>
+        done({
+          dur:
+            Number.isFinite(vid.duration) && vid.duration > 0
+              ? Math.max(0.5, vid.duration)
+              : 5,
+          w: vid.videoWidth || 1920,
+          h: vid.videoHeight || 1080,
+        });
+      vid.onerror = () => done({ dur: 5, w: 1920, h: 1080 });
+      vid.src = url;
+    },
+  );
   return {
     kind: "video",
     durationSec: meta.dur,
@@ -324,6 +385,58 @@ export function EditorView({
   const loadedAudioPreviewAssetsRef = useRef<Set<string>>(new Set());
   const clipRef = useRef(clip);
   clipRef.current = clip;
+  const onSaveClipDetailsRef = useRef(onSaveClipDetails);
+  onSaveClipDetailsRef.current = onSaveClipDetails;
+  const skipFirstAutosaveRef = useRef(true);
+  const hasLocalEditsRef = useRef(false);
+  const loadGenerationRef = useRef(0);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const pendingAutosaveRef = useRef<{
+    clip: ClipItem;
+    project: ProjectState;
+  } | null>(null);
+  const exportInFlightRef = useRef(false);
+  const activeExportClipIdRef = useRef<string | null>(null);
+  const createdObjectUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeAllObjectUrls = useCallback(() => {
+    for (const url of createdObjectUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    createdObjectUrlsRef.current.clear();
+  }, []);
+
+  const flushPendingAutosave = useCallback(() => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const pending = pendingAutosaveRef.current;
+    if (!pending) return;
+    pendingAutosaveRef.current = null;
+    const patch = projectToMetadataPatch(pending.project, pending.clip);
+    onSaveClipDetailsRef.current(pending.clip.id, patch);
+    const savedClipId = pending.clip.id;
+    void saveEditorProject(savedClipId, JSON.stringify(pending.project))
+      .then(() => {
+        if (clipRef.current?.id === savedClipId) {
+          setSaveStatusText("Auto-saved");
+        }
+      })
+      .catch((err) => {
+        console.error("[EditorView] saveEditorProject failed:", err);
+        if (clipRef.current?.id === savedClipId) {
+          setSaveStatusText("Save failed");
+        }
+      });
+  }, []);
+
+  // Revoke any browser blob URLs created by probeBrowserFile on unmount
+  useEffect(() => {
+    return () => {
+      revokeAllObjectUrls();
+    };
+  }, [revokeAllObjectUrls]);
 
   const displayProject = viewport.activeDragDraft ?? project;
   const projectDurationSec = useMemo(
@@ -383,6 +496,11 @@ export function EditorView({
   useEffect(() => {
     if (!clip) return;
     let cancelled = false;
+    flushPendingAutosave();
+    const requestGen = ++loadGenerationRef.current;
+    const requestClipId = clip.id;
+    skipFirstAutosaveRef.current = true;
+    hasLocalEditsRef.current = false;
     loadedAudioPreviewAssetsRef.current.clear();
 
     const initial = clipItemToInitialProject(clip);
@@ -404,30 +522,54 @@ export function EditorView({
     );
     setCropMode(false);
     setHiddenClipId(null);
+    playbackEngine.setHiddenClipId(null);
     setLastExportResult(null);
     setExportError(null);
+    setExportProgressPct(null);
     setSaveStatusText("Auto-saved");
     playbackEngine.pause();
     playbackEngine.seek(0, false);
 
-    void loadEditorProject(clip.id).then((rawJson) => {
-      if (cancelled || !rawJson) return;
-      try {
-        const parsed = JSON.parse(rawJson) as ProjectState;
-        if (parsed && parsed.version === 1 && parsed.tracks && parsed.clips) {
-          const hydrated = hydrateLoadedProject(parsed, clip);
-          setProject(hydrated);
-          setHistory(createHistoryState());
-          setViewport((prev) => ({
-            ...prev,
-            selectedClipIds: Object.keys(hydrated.clips).slice(0, 1),
-          }));
-          setSaveStatusText("Restored");
+    void loadEditorProject(requestClipId)
+      .then((rawJson) => {
+        if (
+          cancelled ||
+          requestGen !== loadGenerationRef.current ||
+          clipRef.current?.id !== requestClipId ||
+          hasLocalEditsRef.current ||
+          !rawJson
+        ) {
+          return;
         }
-      } catch {
-        // Ignore malformed saved project JSON
-      }
-    });
+        try {
+          const parsed = JSON.parse(rawJson) as ProjectState;
+          if (parsed && parsed.version === 1 && parsed.tracks && parsed.clips) {
+            const hydrated = hydrateLoadedProject(parsed, clip);
+            skipFirstAutosaveRef.current = true;
+            setProject(hydrated);
+            setHistory(createHistoryState());
+            setViewport((prev) => ({
+              ...prev,
+              selectedClipIds: Object.keys(hydrated.clips).slice(0, 1),
+            }));
+            setSaveStatusText("Restored");
+          }
+        } catch (err) {
+          console.error("[EditorView] Failed to parse saved project JSON:", err);
+          setSaveStatusText("Load failed");
+        }
+      })
+      .catch((err) => {
+        if (
+          cancelled ||
+          requestGen !== loadGenerationRef.current ||
+          clipRef.current?.id !== requestClipId
+        ) {
+          return;
+        }
+        console.error("[EditorView] loadEditorProject failed:", err);
+        setSaveStatusText("Load failed");
+      });
 
     return () => {
       cancelled = true;
@@ -446,18 +588,19 @@ export function EditorView({
       }
       loadedAudioPreviewAssetsRef.current.add(asset.id);
       const assetId = asset.id;
-      void fetchClipAudioPreviewTracks(asset.filePath, asset.audioStreams.length).then(
-        (urls) => {
+      void fetchClipAudioPreviewTracks(asset.filePath, asset.audioStreams.length)
+        .then((urls) => {
           if (urls.length > 0) {
             playbackEngine.setAudioPreviewTracks(assetId, urls);
           }
-        },
-      );
+        })
+        .catch((err) => {
+          console.error("[EditorView] fetchClipAudioPreviewTracks failed:", err);
+        });
     }
   }, [playbackEngine, project.assets]);
 
   // Debounced autosave + metadata sync to RightPanel / ClipCard
-  const skipFirstAutosaveRef = useRef(true);
   useEffect(() => {
     if (!clip) return;
     if (skipFirstAutosaveRef.current) {
@@ -465,29 +608,30 @@ export function EditorView({
       return;
     }
 
+    hasLocalEditsRef.current = true;
+    pendingAutosaveRef.current = { clip, project };
     setSaveStatusText("Unsaved changes");
-    const timer = window.setTimeout(() => {
-      const currentClip = clipRef.current;
-      if (!currentClip) return;
-      const currentProj = projectRef.current;
-      const patch = projectToMetadataPatch(currentProj, currentClip);
-      onSaveClipDetails(currentClip.id, patch);
-
-      void saveEditorProject(currentClip.id, JSON.stringify(currentProj))
-        .then(() => {
-          setSaveStatusText("Auto-saved");
-        })
-        .catch(() => {
-          setSaveStatusText("Synced");
-        });
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+    }
+    autosaveTimerRef.current = window.setTimeout(() => {
+      flushPendingAutosave();
     }, 1100);
 
-    return () => window.clearTimeout(timer);
-  }, [clip?.id, project, onSaveClipDetails]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+    };
+  }, [clip, project, flushPendingAutosave]);
 
+  // Flush any pending dirty autosave on unmount
   useEffect(() => {
-    skipFirstAutosaveRef.current = true;
-  }, [clip?.id]);
+    return () => {
+      flushPendingAutosave();
+    };
+  }, [flushPendingAutosave]);
 
   // Subscribe to export progress events while exporting
   useEffect(() => {
@@ -495,13 +639,17 @@ export function EditorView({
     let active = true;
     let unlisten: (() => void) | null = null;
     void onExportProgress((payload) => {
-      if (active) {
+      if (active && clipRef.current?.id === activeExportClipIdRef.current) {
         setExportProgressPct(payload.progress_pct);
       }
-    }).then((fn) => {
-      if (active) unlisten = fn;
-      else fn();
-    });
+    })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch((err) => {
+        console.error("[EditorView] onExportProgress subscription failed:", err);
+      });
     return () => {
       active = false;
       if (unlisten) unlisten();
@@ -940,37 +1088,42 @@ export function EditorView({
   // Import media from AssetToolPanel
   const handleImportMedia = useCallback(async () => {
     if (onImportDesktopFiles) {
-      const importedItems = await onImportDesktopFiles();
-      if (importedItems.length > 0) {
-        let next = projectRef.current;
-        for (const item of importedItems) {
-          const base = libraryClipToAsset(item);
-          const path = (item.filePath ?? "").toLowerCase();
-          let asset: MediaAsset = base;
-          if (/\.(mp3|wav|ogg|flac|m4a|aac)$/.test(path)) {
-            asset = {
-              ...base,
-              kind: "audio",
-              hasVideo: false,
-              audioStreams:
-                base.audioStreams.length > 0
-                  ? base.audioStreams
-                  : [{ index: 0, role: "game", channels: 2, sampleRate: 48000 }],
-            };
-          } else if (/\.(png|jpe?g|webp)$/.test(path)) {
-            asset = {
-              ...base,
-              kind: "image",
-              hasVideo: false,
-              durationSec: 5,
-              audioStreams: [],
-            };
+      try {
+        const importedItems = await onImportDesktopFiles();
+        if (importedItems.length > 0) {
+          let next = projectRef.current;
+          for (const item of importedItems) {
+            const base = libraryClipToAsset(item);
+            const path = (item.filePath ?? "").toLowerCase();
+            let asset: MediaAsset = base;
+            if (/\.(mp3|wav|ogg|flac|m4a|aac)$/.test(path)) {
+              asset = {
+                ...base,
+                kind: "audio",
+                hasVideo: false,
+                audioStreams:
+                  base.audioStreams.length > 0
+                    ? base.audioStreams
+                    : [{ index: 0, role: "game", channels: 2, sampleRate: 48000 }],
+              };
+            } else if (/\.(png|jpe?g|webp)$/.test(path)) {
+              asset = {
+                ...base,
+                kind: "image",
+                hasVideo: false,
+                durationSec: 5,
+                audioStreams: [],
+              };
+            }
+            next = addMediaAsset(next, asset);
           }
-          next = addMediaAsset(next, asset);
+          setProject(next);
         }
-        setProject(next);
-        return;
+      } catch (err) {
+        console.error("[EditorView] onImportDesktopFiles failed:", err);
+        setSaveStatusText("Import failed");
       }
+      return;
     }
     onTriggerImport();
   }, [onImportDesktopFiles, onTriggerImport]);
@@ -987,13 +1140,20 @@ export function EditorView({
       },
     ) => {
       let next = addMediaAsset(projectRef.current, asset);
-      const effectiveAsset: MediaAsset = options?.audioOnly
-        ? { ...asset, kind: "audio", hasVideo: false }
-        : asset;
-      if (options?.audioOnly) {
-        next = addMediaAsset(next, effectiveAsset);
+      let targetAssetId = asset.id;
+      if (options?.audioOnly && asset.kind !== "audio") {
+        const audioAssetId = `${asset.id}__audio`;
+        if (!next.assets[audioAssetId]) {
+          next = addMediaAsset(next, {
+            ...asset,
+            id: audioAssetId,
+            kind: "audio",
+            hasVideo: false,
+          });
+        }
+        targetAssetId = audioAssetId;
       }
-      next = addClipFromAsset(next, effectiveAsset.id, {
+      next = addClipFromAsset(next, targetAssetId, {
         trackId: options?.trackId,
         startTime: options?.startTime,
         audioStreamIndex: options?.audioStreamIndex,
@@ -1193,20 +1353,34 @@ export function EditorView({
 
   const handleDropExternalFiles = useCallback(
     async (files: FileList, ctx: TimelineDropContext) => {
+      const dropClipId = clipRef.current?.id;
       for (const file of Array.from(files)) {
         const nativePath = (file as File & { path?: string }).path;
         if (nativePath) {
-          const info = await probeMediaAsset(nativePath);
-          if (info) {
-            const asset = importedMediaToAsset(info, toAssetUrl(info.file_path));
-            handleAddAssetToTimeline(asset, {
-              trackId: ctx.trackId,
-              startTime: ctx.timeSec,
-            });
-            continue;
+          try {
+            const info = await probeMediaAsset(nativePath);
+            if (info) {
+              if (clipRef.current?.id !== dropClipId) return;
+              const asset = importedMediaToAsset(info, toAssetUrl(info.file_path));
+              handleAddAssetToTimeline(asset, {
+                trackId: ctx.trackId,
+                startTime: ctx.timeSec,
+              });
+              continue;
+            }
+          } catch (err) {
+            console.error("[EditorView] probeMediaAsset failed:", err);
+            if (clipRef.current?.id === dropClipId) {
+              setSaveStatusText("Probe failed");
+            }
           }
         }
         const probed = await probeBrowserFile(file);
+        if (clipRef.current?.id !== dropClipId) {
+          URL.revokeObjectURL(probed.assetUrl);
+          return;
+        }
+        createdObjectUrlsRef.current.add(probed.assetUrl);
         const asset: MediaAsset = {
           id: `asset_drop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
           kind: probed.kind,
@@ -1569,7 +1743,10 @@ export function EditorView({
       videoFormat: ExportVideoFormat,
       audioFormat: ExportAudioFormat,
     ) => {
-      if (!clip || isExporting) return;
+      if (!clip || exportInFlightRef.current) return;
+      const exportClipId = clip.id;
+      exportInFlightRef.current = true;
+      activeExportClipIdRef.current = exportClipId;
       setIsExporting(true);
       setExportProgressPct(0);
       setExportError(null);
@@ -1586,6 +1763,8 @@ export function EditorView({
           rasterizeTextClip: async (pngBytes, clipId) =>
             await writeTempOverlayPng(`txt_${clipId}`, pngBytes),
         });
+
+        if (clipRef.current?.id !== exportClipId) return;
 
         const patch = projectToMetadataPatch(currentProj, clip);
         const totalDur = Math.max(0.2, computeProjectDuration(currentProj));
@@ -1610,16 +1789,20 @@ export function EditorView({
           payload,
           replaceOriginal,
         );
-        if (result) {
+        if (result && clipRef.current?.id === exportClipId) {
           setLastExportResult(result);
         }
       } catch (err) {
-        setExportError(err instanceof Error ? err.message : String(err));
+        if (clipRef.current?.id === exportClipId) {
+          setExportError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
+        exportInFlightRef.current = false;
+        activeExportClipIdRef.current = null;
         setIsExporting(false);
       }
     },
-    [clip, isExporting, onExport],
+    [clip, onExport],
   );
 
   // Toolbar capability derivations
@@ -1647,123 +1830,253 @@ export function EditorView({
     return undefined;
   }, [firstSelected]);
 
-  const toolbarProps: TimelineToolbarProps = {
-    cursorMode: viewport.cursorMode,
-    onChangeCursorMode: (cursorMode) => updateViewport({ cursorMode }),
-    canUndo: history.past.length > 0,
-    canRedo: history.future.length > 0,
-    undoLabel: history.past[history.past.length - 1]?.label,
-    redoLabel: history.future[history.future.length - 1]?.label,
-    onUndo: handleUndo,
-    onRedo: handleRedo,
-
-    canSplit: splittableAtPlayhead,
-    canDeleteLeft: splittableAtPlayhead,
-    canDeleteRight: splittableAtPlayhead,
-    canDelete: selectedClips.length > 0 || Boolean(viewport.selectedMarkerId),
-    canRippleDelete: selectedClips.length > 0,
-    canFreeze: Boolean(
-      (firstSelected?.kind === "video" &&
-        viewport.playheadSec >= firstSelected.startTime &&
-        viewport.playheadSec <= firstSelected.startTime + firstSelected.duration) ||
-        resolveTargetClipAtPlayhead(displayProject, viewport)?.kind === "video",
-    ),
-    canReverse:
-      Boolean(firstSelected) &&
-      (firstSelected!.kind === "video" || firstSelected!.kind === "audio") &&
-      firstSelected!.duration <= 120 &&
-      !displayProject.tracks[firstSelected!.trackId]?.locked,
-    isReversedActive: Boolean(
-      firstSelected &&
-        (firstSelected.kind === "video" || firstSelected.kind === "audio") &&
-        firstSelected.reversed,
-    ),
-    isReversingBusy: Boolean(firstSelected && reversingClipIds.has(firstSelected.id)),
-    reverseDisabledReason,
-    canFlipH: Boolean(
-      firstSelected &&
-        (firstSelected.kind === "video" ||
-          firstSelected.kind === "image" ||
-          firstSelected.kind === "freeze" ||
-          firstSelected.kind === "text"),
-    ),
-    isFlipHActive: Boolean(
-      firstSelected &&
-        (firstSelected.kind === "video" ||
-          firstSelected.kind === "image" ||
-          firstSelected.kind === "freeze" ||
-          firstSelected.kind === "text") &&
-        firstSelected.transform.flipH,
-    ),
-    canRotate90: Boolean(
-      firstSelected &&
-        (firstSelected.kind === "video" ||
-          firstSelected.kind === "image" ||
-          firstSelected.kind === "freeze" ||
-          firstSelected.kind === "text"),
-    ),
-    canCrop: Boolean(
-      firstSelected &&
-        (firstSelected.kind === "video" ||
-          firstSelected.kind === "image" ||
-          firstSelected.kind === "freeze"),
-    ),
-    isCropActive: cropMode,
-    canExtractAudio: Boolean(
-      firstSelected &&
-        firstSelected.kind === "video" &&
-        !firstSelected.audioDetached,
-    ),
-    canGroup: selectedClips.length >= 2,
-    canUngroup: selectedClips.some((c) => Boolean(c.groupId)),
-
-    onSplit: handleSplitSelected,
-    onDeleteLeft: handleRippleTrimLeft,
-    onDeleteRight: handleRippleTrimRight,
-    onDelete: () => handleDeleteSelected(false),
-    onRippleDelete: () => handleDeleteSelected(true),
-    onAddMarker: () => handleAddMarkerAt(viewport.playheadSec, false),
-    onFreezeFrame: handleFreezeFrame,
-    onToggleReverse: () => void handleToggleReverse(),
-    onToggleFlipH: handleToggleFlipH,
-    onRotate90: handleRotate90,
-    onToggleCrop: () => setCropMode((v) => !v),
-    onExtractAudio: () => handleExtractAudio(),
-    onGroup: handleGroup,
-    onUngroup: handleUngroup,
-
-    previewAxisEnabled: viewport.previewAxisEnabled,
-    magnetEnabled: viewport.magnetEnabled,
-    snappingEnabled: viewport.snappingEnabled,
-    linkageEnabled: viewport.linkageEnabled,
-    onTogglePreviewAxis: () =>
+  const handleChangeCursorMode = useCallback(
+    (cursorMode: TimelineViewportState["cursorMode"]) =>
+      updateViewport({ cursorMode }),
+    [updateViewport],
+  );
+  const handleToolbarDelete = useCallback(
+    () => handleDeleteSelected(false),
+    [handleDeleteSelected],
+  );
+  const handleToolbarRippleDelete = useCallback(
+    () => handleDeleteSelected(true),
+    [handleDeleteSelected],
+  );
+  const handleToolbarAddMarker = useCallback(
+    () => handleAddMarkerAt(viewportRef.current.playheadSec, false),
+    [handleAddMarkerAt],
+  );
+  const handleToolbarToggleReverse = useCallback(
+    () => void handleToggleReverse(),
+    [handleToggleReverse],
+  );
+  const handleToolbarToggleCrop = useCallback(
+    () => setCropMode((v) => !v),
+    [],
+  );
+  const handleToolbarExtractAudio = useCallback(
+    () => handleExtractAudio(),
+    [handleExtractAudio],
+  );
+  const handleToolbarTogglePreviewAxis = useCallback(
+    () =>
       updateViewport({
-        previewAxisEnabled: !viewport.previewAxisEnabled,
+        previewAxisEnabled: !viewportRef.current.previewAxisEnabled,
         previewAxisSec: null,
       }),
-    onToggleMagnet: () =>
-      updateViewport({ magnetEnabled: !viewport.magnetEnabled }),
-    onToggleSnapping: () =>
-      updateViewport({ snappingEnabled: !viewport.snappingEnabled }),
-    onToggleLinkage: () =>
-      updateViewport({ linkageEnabled: !viewport.linkageEnabled }),
-
-    pixelsPerSecond: viewport.pixelsPerSecond,
-    minPps,
-    maxPps: MAX_ZOOM_PPS,
-    onZoomToFit: handleZoomToFit,
-    onZoomOut: () => handleZoomStep(0.8),
-    onZoomIn: () => handleZoomStep(1.25),
-    onZoomChange: (nextPps) => {
+    [updateViewport],
+  );
+  const handleToolbarToggleMagnet = useCallback(
+    () => updateViewport({ magnetEnabled: !viewportRef.current.magnetEnabled }),
+    [updateViewport],
+  );
+  const handleToolbarToggleSnapping = useCallback(
+    () =>
+      updateViewport({ snappingEnabled: !viewportRef.current.snappingEnabled }),
+    [updateViewport],
+  );
+  const handleToolbarToggleLinkage = useCallback(
+    () =>
+      updateViewport({ linkageEnabled: !viewportRef.current.linkageEnabled }),
+    [updateViewport],
+  );
+  const handleToolbarZoomOut = useCallback(
+    () => handleZoomStep(0.8),
+    [handleZoomStep],
+  );
+  const handleToolbarZoomIn = useCallback(
+    () => handleZoomStep(1.25),
+    [handleZoomStep],
+  );
+  const handleToolbarZoomChange = useCallback(
+    (nextPps: number) => {
+      const vp = viewportRef.current;
       const clamped = Math.max(minPps, Math.min(MAX_ZOOM_PPS, nextPps));
       const scrollLeftPx = computeZoomScrollLeft(
-        viewport.playheadSec,
+        vp.playheadSec,
         clamped,
-        viewport.viewportWidthPx * 0.5,
+        vp.viewportWidthPx * 0.5,
       );
       updateViewport({ pixelsPerSecond: clamped, scrollLeftPx });
     },
-  };
+    [minPps, updateViewport],
+  );
+
+  const canFreeze = Boolean(
+    (firstSelected?.kind === "video" &&
+      viewport.playheadSec >= firstSelected.startTime &&
+      viewport.playheadSec <= firstSelected.startTime + firstSelected.duration) ||
+      (splittableAtPlayhead &&
+        resolveTargetClipAtPlayhead(displayProject, viewport)?.kind === "video"),
+  );
+  const canReverse =
+    Boolean(firstSelected) &&
+    (firstSelected!.kind === "video" || firstSelected!.kind === "audio") &&
+    firstSelected!.duration <= 120 &&
+    !displayProject.tracks[firstSelected!.trackId]?.locked;
+  const isReversedActive = Boolean(
+    firstSelected &&
+      (firstSelected.kind === "video" || firstSelected.kind === "audio") &&
+      firstSelected.reversed,
+  );
+  const isReversingBusy = Boolean(
+    firstSelected && reversingClipIds.has(firstSelected.id),
+  );
+  const canFlipH = Boolean(
+    firstSelected &&
+      (firstSelected.kind === "video" ||
+        firstSelected.kind === "image" ||
+        firstSelected.kind === "freeze" ||
+        firstSelected.kind === "text"),
+  );
+  const isFlipHActive = Boolean(
+    firstSelected &&
+      (firstSelected.kind === "video" ||
+        firstSelected.kind === "image" ||
+        firstSelected.kind === "freeze" ||
+        firstSelected.kind === "text") &&
+      firstSelected.transform.flipH,
+  );
+  const canRotate90 = canFlipH;
+  const canCrop = Boolean(
+    firstSelected &&
+      (firstSelected.kind === "video" ||
+        firstSelected.kind === "image" ||
+        firstSelected.kind === "freeze"),
+  );
+  const canExtractAudio = Boolean(
+    firstSelected &&
+      firstSelected.kind === "video" &&
+      !firstSelected.audioDetached,
+  );
+  const canGroup = selectedClips.length >= 2;
+  const canUngroup = selectedClips.some((c) => Boolean(c.groupId));
+  const undoLabel = history.past[history.past.length - 1]?.label;
+  const redoLabel = history.future[history.future.length - 1]?.label;
+  const canUndo = history.past.length > 0;
+  const canRedo = history.future.length > 0;
+  const canDelete =
+    selectedClips.length > 0 || Boolean(viewport.selectedMarkerId);
+  const canRippleDelete = selectedClips.length > 0;
+
+  const toolbarProps: TimelineToolbarProps = useMemo(
+    () => ({
+      cursorMode: viewport.cursorMode,
+      onChangeCursorMode: handleChangeCursorMode,
+      canUndo,
+      canRedo,
+      undoLabel,
+      redoLabel,
+      onUndo: handleUndo,
+      onRedo: handleRedo,
+
+      canSplit: splittableAtPlayhead,
+      canDeleteLeft: splittableAtPlayhead,
+      canDeleteRight: splittableAtPlayhead,
+      canDelete,
+      canRippleDelete,
+      canFreeze,
+      canReverse,
+      isReversedActive,
+      isReversingBusy,
+      reverseDisabledReason,
+      canFlipH,
+      isFlipHActive,
+      canRotate90,
+      canCrop,
+      isCropActive: cropMode,
+      canExtractAudio,
+      canGroup,
+      canUngroup,
+
+      onSplit: handleSplitSelected,
+      onDeleteLeft: handleRippleTrimLeft,
+      onDeleteRight: handleRippleTrimRight,
+      onDelete: handleToolbarDelete,
+      onRippleDelete: handleToolbarRippleDelete,
+      onAddMarker: handleToolbarAddMarker,
+      onFreezeFrame: handleFreezeFrame,
+      onToggleReverse: handleToolbarToggleReverse,
+      onToggleFlipH: handleToggleFlipH,
+      onRotate90: handleRotate90,
+      onToggleCrop: handleToolbarToggleCrop,
+      onExtractAudio: handleToolbarExtractAudio,
+      onGroup: handleGroup,
+      onUngroup: handleUngroup,
+
+      previewAxisEnabled: viewport.previewAxisEnabled,
+      magnetEnabled: viewport.magnetEnabled,
+      snappingEnabled: viewport.snappingEnabled,
+      linkageEnabled: viewport.linkageEnabled,
+      onTogglePreviewAxis: handleToolbarTogglePreviewAxis,
+      onToggleMagnet: handleToolbarToggleMagnet,
+      onToggleSnapping: handleToolbarToggleSnapping,
+      onToggleLinkage: handleToolbarToggleLinkage,
+
+      pixelsPerSecond: viewport.pixelsPerSecond,
+      minPps,
+      maxPps: MAX_ZOOM_PPS,
+      onZoomToFit: handleZoomToFit,
+      onZoomOut: handleToolbarZoomOut,
+      onZoomIn: handleToolbarZoomIn,
+      onZoomChange: handleToolbarZoomChange,
+    }),
+    [
+      canCrop,
+      canDelete,
+      canExtractAudio,
+      canFlipH,
+      canFreeze,
+      canGroup,
+      canRedo,
+      canReverse,
+      canRippleDelete,
+      canRotate90,
+      canUndo,
+      canUngroup,
+      cropMode,
+      handleChangeCursorMode,
+      handleFreezeFrame,
+      handleGroup,
+      handleRedo,
+      handleRippleTrimLeft,
+      handleRippleTrimRight,
+      handleRotate90,
+      handleSplitSelected,
+      handleToggleFlipH,
+      handleToolbarAddMarker,
+      handleToolbarDelete,
+      handleToolbarExtractAudio,
+      handleToolbarRippleDelete,
+      handleToolbarToggleCrop,
+      handleToolbarToggleLinkage,
+      handleToolbarToggleMagnet,
+      handleToolbarTogglePreviewAxis,
+      handleToolbarToggleReverse,
+      handleToolbarToggleSnapping,
+      handleToolbarZoomChange,
+      handleToolbarZoomIn,
+      handleToolbarZoomOut,
+      handleUndo,
+      handleUngroup,
+      handleZoomToFit,
+      isFlipHActive,
+      isReversedActive,
+      isReversingBusy,
+      minPps,
+      redoLabel,
+      reverseDisabledReason,
+      splittableAtPlayhead,
+      undoLabel,
+      viewport.cursorMode,
+      viewport.linkageEnabled,
+      viewport.magnetEnabled,
+      viewport.pixelsPerSecond,
+      viewport.previewAxisEnabled,
+      viewport.snappingEnabled,
+    ],
+  );
 
   if (!clip) {
     return (
@@ -1816,11 +2129,26 @@ export function EditorView({
       }
       saveStatusText={saveStatusText}
       onSaveProject={() => {
+        if (autosaveTimerRef.current !== null) {
+          window.clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        pendingAutosaveRef.current = null;
+        const savedClipId = clip.id;
         const patch = projectToMetadataPatch(projectRef.current, clip);
-        onSaveClipDetails(clip.id, patch);
-        void saveEditorProject(clip.id, JSON.stringify(projectRef.current)).then(
-          () => setSaveStatusText("Saved"),
-        );
+        onSaveClipDetails(savedClipId, patch);
+        void saveEditorProject(savedClipId, JSON.stringify(projectRef.current))
+          .then(() => {
+            if (clipRef.current?.id === savedClipId) {
+              setSaveStatusText("Saved");
+            }
+          })
+          .catch((err) => {
+            console.error("[EditorView] saveEditorProject failed:", err);
+            if (clipRef.current?.id === savedClipId) {
+              setSaveStatusText("Save failed");
+            }
+          });
       }}
       hasPrevClip={hasPrev}
       hasNextClip={hasNext}
@@ -2045,7 +2373,7 @@ export function EditorView({
             switch (action) {
               case "split":
                 if (targetClipId) {
-                  handleSplitClipAt(targetClipId, viewportRef.current.playheadSec);
+                  handleSplitClipAt(targetClipId, contextTimeSec);
                 }
                 break;
               case "copy":
@@ -2074,7 +2402,7 @@ export function EditorView({
                   const next = insertFreezeFrame(
                     projectRef.current,
                     targetClipId,
-                    viewportRef.current.playheadSec,
+                    contextTimeSec,
                     2.0,
                   );
                   commitDiscrete("Insert Freeze Frame", next);

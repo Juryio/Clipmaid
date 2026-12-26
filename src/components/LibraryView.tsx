@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Film,
@@ -22,7 +22,7 @@ interface LibraryViewProps {
   onShare: (clip: ClipItem) => void;
   onDelete: (clipId: string) => void;
   onRevealFile: (clip: ClipItem) => void;
-  onDeleteScreenshot: (screenshot: ScreenshotItem) => void;
+  onDeleteScreenshot: (screenshot: ScreenshotItem) => void | Promise<void>;
   onRevealScreenshot: (screenshot: ScreenshotItem) => void;
   onTriggerImport: () => void;
 }
@@ -43,10 +43,30 @@ export function LibraryView({
   onTriggerImport,
 }: LibraryViewProps) {
   const [section, setSection] = useState<"clips" | "screenshots">("clips");
-  const [selectedGame, setSelectedGame] = useState<string>("Alle");
-  const [selectedShotGame, setSelectedShotGame] = useState<string>("Alle");
+  const [selectedGame, setSelectedGame] = useState<string | null>(null);
+  const [selectedShotGame, setSelectedShotGame] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<"recent" | "size" | "duration">("recent");
-  const [lightboxShot, setLightboxShot] = useState<ScreenshotItem | null>(null);
+  const [lightboxShotId, setLightboxShotId] = useState<string | null>(null);
+  const [confirmDeleteShotId, setConfirmDeleteShotId] = useState<string | null>(
+    null,
+  );
+  const [deletingShotIds, setDeletingShotIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [brokenShotIds, setBrokenShotIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const deletingShotIdsRef = useRef<Set<string>>(new Set());
+  const lightboxCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+
+  const lightboxShot = useMemo(
+    () =>
+      lightboxShotId
+        ? screenshots.find((s) => s.id === lightboxShotId) ?? null
+        : null,
+    [lightboxShotId, screenshots],
+  );
 
   const gameCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -66,34 +86,89 @@ export function LibraryView({
 
   useEffect(() => {
     if (
-      selectedGame !== "Alle" &&
+      selectedGame !== null &&
       !gameCounts.some(([game]) => game === selectedGame)
     ) {
-      setSelectedGame("Alle");
+      setSelectedGame(null);
     }
   }, [gameCounts, selectedGame]);
 
   useEffect(() => {
     if (
-      selectedShotGame !== "Alle" &&
+      selectedShotGame !== null &&
       !shotGameCounts.some(([game]) => game === selectedShotGame)
     ) {
-      setSelectedShotGame("Alle");
+      setSelectedShotGame(null);
     }
   }, [shotGameCounts, selectedShotGame]);
 
   useEffect(() => {
+    if (
+      lightboxShotId !== null &&
+      !screenshots.some((s) => s.id === lightboxShotId)
+    ) {
+      setLightboxShotId(null);
+    }
+    if (
+      confirmDeleteShotId !== null &&
+      !screenshots.some((s) => s.id === confirmDeleteShotId)
+    ) {
+      setConfirmDeleteShotId(null);
+    }
+  }, [confirmDeleteShotId, lightboxShotId, screenshots]);
+
+  useEffect(() => {
     if (!lightboxShot) return;
+    lastFocusedRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    lightboxCloseBtnRef.current?.focus();
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightboxShot(null);
+      if (e.key === "Escape") setLightboxShotId(null);
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      lastFocusedRef.current?.focus();
+    };
   }, [lightboxShot]);
+
+  const handleConfirmDeleteScreenshot = async (shot: ScreenshotItem) => {
+    if (deletingShotIdsRef.current.has(shot.id)) return;
+    deletingShotIdsRef.current.add(shot.id);
+    setDeletingShotIds((prev) => {
+      const next = new Set(prev);
+      next.add(shot.id);
+      return next;
+    });
+    setConfirmDeleteShotId(null);
+    try {
+      await onDeleteScreenshot(shot);
+    } finally {
+      deletingShotIdsRef.current.delete(shot.id);
+      setDeletingShotIds((prev) => {
+        if (!prev.has(shot.id)) return prev;
+        const next = new Set(prev);
+        next.delete(shot.id);
+        return next;
+      });
+    }
+  };
+
+  const markShotBroken = (shotId: string) => {
+    setBrokenShotIds((prev) => {
+      if (prev.has(shotId)) return prev;
+      const next = new Set(prev);
+      next.add(shotId);
+      return next;
+    });
+  };
 
   const sortedClips = useMemo(() => {
     const filtered =
-      selectedGame === "Alle"
+      selectedGame === null
         ? clips
         : clips.filter((c) => c.game === selectedGame);
 
@@ -106,7 +181,7 @@ export function LibraryView({
 
   const filteredScreenshots = useMemo(() => {
     const filtered =
-      selectedShotGame === "Alle"
+      selectedShotGame === null
         ? screenshots
         : screenshots.filter((s) => s.game === selectedShotGame);
     return [...filtered].sort((a, b) => b.createdAtMs - a.createdAtMs);
@@ -198,9 +273,9 @@ export function LibraryView({
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setSelectedGame("Alle")}
+                onClick={() => setSelectedGame(null)}
                 className={`rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
-                  selectedGame === "Alle"
+                  selectedGame === null
                     ? "bg-ink text-paper"
                     : "border border-rule-2 bg-paper text-muted hover:bg-paper-2 hover:text-ink"
                 }`}
@@ -289,9 +364,9 @@ export function LibraryView({
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setSelectedShotGame("Alle")}
+                onClick={() => setSelectedShotGame(null)}
                 className={`rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
-                  selectedShotGame === "Alle"
+                  selectedShotGame === null
                     ? "bg-ink text-paper"
                     : "border border-rule-2 bg-paper text-muted hover:bg-paper-2 hover:text-ink"
                 }`}
@@ -317,71 +392,109 @@ export function LibraryView({
 
           {filteredScreenshots.length > 0 ? (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-[repeat(2,minmax(0,1fr))] xl:grid-cols-[repeat(3,minmax(0,1fr))]">
-              {filteredScreenshots.map((shot) => (
-                <div
-                  key={shot.id}
-                  className="group flex flex-col overflow-hidden rounded-2xl border border-rule bg-paper-2 transition-colors hover:border-rule-2"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setLightboxShot(shot)}
-                    className="relative aspect-video w-full overflow-hidden bg-frame text-left"
+              {filteredScreenshots.map((shot) => {
+                const isDeleting = deletingShotIds.has(shot.id);
+                const isConfirmingDelete = confirmDeleteShotId === shot.id;
+                const isBroken = brokenShotIds.has(shot.id);
+                return (
+                  <div
+                    key={shot.id}
+                    className="group flex flex-col overflow-hidden rounded-2xl border border-rule bg-paper-2 transition-colors hover:border-rule-2"
                   >
-                    {shot.imageUrl ? (
-                      <img
-                        src={shot.imageUrl}
-                        alt={shot.fileName}
-                        loading="lazy"
-                        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-muted">
-                        <Camera className="h-6 w-6" aria-hidden="true" />
-                      </div>
-                    )}
-                    <span className="absolute left-2.5 top-2.5 rounded-lg bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
-                      {shot.game}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setLightboxShotId(shot.id)}
+                      className="relative aspect-video w-full overflow-hidden bg-frame text-left"
+                    >
+                      {shot.imageUrl && !isBroken ? (
+                        <img
+                          src={shot.imageUrl}
+                          alt={shot.fileName}
+                          loading="lazy"
+                          onError={() => markShotBroken(shot.id)}
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-muted">
+                          <Camera className="h-6 w-6" aria-hidden="true" />
+                        </div>
+                      )}
+                      <span className="absolute left-2.5 top-2.5 rounded-lg bg-black/65 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
+                        {shot.game}
+                      </span>
+                    </button>
 
-                  <div className="flex items-center justify-between gap-2 p-3">
-                    <div className="min-w-0">
-                      <p
-                        className="truncate text-xs font-medium text-ink"
-                        title={shot.fileName}
-                      >
-                        {shot.fileName}
-                      </p>
-                      <p className="text-[11px] text-muted tabular-nums">
-                        {formatRelativeTime(shot.createdAtMs)} ·{" "}
-                        {shot.sizeKb >= 1024
-                          ? `${(shot.sizeKb / 1024).toFixed(1)} MB`
-                          : `${shot.sizeKb} KB`}
-                      </p>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => onRevealScreenshot(shot)}
-                        title="Im Ordner anzeigen"
-                        aria-label="Im Ordner anzeigen"
-                        className="flex h-7 w-7 items-center justify-center rounded-lg border border-rule bg-paper text-muted transition-colors hover:bg-paper-3 hover:text-ink"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteScreenshot(shot)}
-                        title="Screenshot löschen"
-                        aria-label="Screenshot löschen"
-                        className="flex h-7 w-7 items-center justify-center rounded-lg border border-rule bg-paper text-muted transition-colors hover:bg-paper-3 hover:text-ink"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                    <div className="flex items-center justify-between gap-2 p-3">
+                      <div className="min-w-0">
+                        <p
+                          className="truncate text-xs font-medium text-ink"
+                          title={shot.fileName}
+                        >
+                          {shot.fileName}
+                        </p>
+                        <p className="text-[11px] text-muted tabular-nums">
+                          {formatRelativeTime(shot.createdAtMs)} ·{" "}
+                          {shot.sizeKb >= 1024
+                            ? `${(shot.sizeKb / 1024).toFixed(1)} MB`
+                            : `${shot.sizeKb} KB`}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {isConfirmingDelete ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() =>
+                                void handleConfirmDeleteScreenshot(shot)
+                              }
+                              className="h-7 rounded-lg bg-error px-2 text-[11px] font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {isDeleting ? "Löscht…" : "Löschen"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteShotId(null)}
+                              className="h-7 rounded-lg border border-rule bg-paper px-2 text-[11px] text-ink-2 transition-colors hover:bg-paper-3 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              Nein
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onRevealScreenshot(shot)}
+                              title="Im Ordner anzeigen"
+                              aria-label="Im Ordner anzeigen"
+                              className="flex h-7 w-7 items-center justify-center rounded-lg border border-rule bg-paper text-muted transition-colors hover:bg-paper-3 hover:text-ink"
+                            >
+                              <FolderOpen
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteShotId(shot.id)}
+                              title="Screenshot löschen"
+                              aria-label="Screenshot löschen"
+                              className="flex h-7 w-7 items-center justify-center rounded-lg border border-rule bg-paper text-muted transition-colors hover:border-error hover:bg-error-soft hover:text-error disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              <Trash2
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-rule-2 bg-paper-2 p-10 text-center">
@@ -404,7 +517,7 @@ export function LibraryView({
           role="dialog"
           aria-modal="true"
           aria-label={lightboxShot.fileName}
-          onClick={() => setLightboxShot(null)}
+          onClick={() => setLightboxShotId(null)}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
         >
           <div
@@ -431,8 +544,9 @@ export function LibraryView({
                   Ordner
                 </button>
                 <button
+                  ref={lightboxCloseBtnRef}
                   type="button"
-                  onClick={() => setLightboxShot(null)}
+                  onClick={() => setLightboxShotId(null)}
                   aria-label="Schließen"
                   className="flex h-8 w-8 items-center justify-center rounded-xl border border-rule-2 bg-paper-2 text-ink hover:bg-paper-3"
                 >
@@ -440,12 +554,17 @@ export function LibraryView({
                 </button>
               </div>
             </div>
-            {lightboxShot.imageUrl && (
+            {lightboxShot.imageUrl && !brokenShotIds.has(lightboxShot.id) ? (
               <img
                 src={lightboxShot.imageUrl}
                 alt={lightboxShot.fileName}
+                onError={() => markShotBroken(lightboxShot.id)}
                 className="max-h-[78vh] w-auto object-contain bg-black"
               />
+            ) : (
+              <div className="flex h-64 w-96 max-w-full items-center justify-center bg-black text-muted">
+                <Camera className="h-10 w-10" aria-hidden="true" />
+              </div>
             )}
           </div>
         </div>

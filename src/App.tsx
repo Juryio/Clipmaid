@@ -203,10 +203,20 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const blobUrlsRef = useRef<Set<string>>(new Set());
+  const clipsRef = useRef<ClipItem[]>(clips);
   const isSavingClipRef = useRef(false);
   const isTogglingReplayRef = useRef(false);
   const isTogglingManualRecRef = useRef(false);
   const isTakingScreenshotRef = useRef(false);
+  const deletingIdsRef = useRef<Set<string>>(new Set());
+  const isCleaningRef = useRef(false);
+  const isExportingRef = useRef(false);
+  const isSavingSettingsRef = useRef(false);
+  const captureStatusGenRef = useRef(0);
+
+  useEffect(() => {
+    clipsRef.current = clips;
+  }, [clips]);
 
   // Apply selected theme, font, radius, border & density immediately to document root
   useEffect(() => {
@@ -292,16 +302,19 @@ export default function App() {
       ]);
       const items = records.map(clipRecordToItem);
       setScreenshots(shotRecords.map(screenshotRecordToItem));
-      setClips((prev) => {
-        const localUrls = prev.filter((c) => !c.filePath && c.videoUrl);
-        const merged = [...items, ...localUrls];
-        setSelectedClipId((currentId) => {
-          if (currentId && merged.some((c) => c.id === currentId)) {
-            return currentId;
-          }
-          return merged[0]?.id ?? null;
-        });
-        return merged;
+      const localUrls = clipsRef.current.filter((c) => !c.filePath && c.videoUrl);
+      const itemIds = new Set(items.map((c) => c.id));
+      const merged = [
+        ...items,
+        ...localUrls.filter((c) => !itemIds.has(c.id)),
+      ];
+      clipsRef.current = merged;
+      setClips(merged);
+      setSelectedClipId((currentId) => {
+        if (currentId && merged.some((c) => c.id === currentId)) {
+          return currentId;
+        }
+        return merged[0]?.id ?? null;
       });
       if (stats) {
         setStorageStats(stats);
@@ -344,28 +357,63 @@ export default function App() {
 
   // Load Tauri backend info, settings, monitors, audio devices, drives, capture status, and clips on mount
   useEffect(() => {
-    void fetchAppInfo().then(setAppInfo);
-    void checkForUpdates().then((info) => {
-      if (info?.update_available) setUpdateInfo(info);
+    let cancelled = false;
+    const initialCaptureGen = captureStatusGenRef.current;
+    void fetchAppInfo().then((info) => {
+      if (!cancelled) setAppInfo(info);
     });
-    void fetchSettings().then(setSettings);
+    void checkForUpdates().then((info) => {
+      if (!cancelled && info?.update_available) setUpdateInfo(info);
+    });
+    void fetchSettings()
+      .then((loaded) => {
+        if (!cancelled) setSettings(loaded);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.error("[App] fetchSettings failed:", err);
+          pushToast(
+            `Einstellungen konnten nicht geladen werden: ${formatErrorMessage(err)}`,
+            "warning",
+          );
+        }
+      });
     void refreshMonitors(true);
     void refreshAudio();
     void refreshDrives();
-    void fetchCaptureStatus().then((status) => {
-      if (status) {
-        setCaptureStatus(status);
-        setIsArmed(status.is_armed);
-        setIsRecording(status.is_recording);
-      }
-    });
-    void fetchManualRecordingStatus().then((status) => {
-      if (status) {
-        setIsManualRecording(status.is_recording);
-      }
-    });
+    void fetchCaptureStatus()
+      .then((status) => {
+        if (
+          !cancelled &&
+          initialCaptureGen === captureStatusGenRef.current &&
+          status
+        ) {
+          setCaptureStatus(status);
+          setIsArmed(status.is_armed);
+          setIsRecording(status.is_recording);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.error("[App] fetchCaptureStatus failed:", err);
+        }
+      });
+    void fetchManualRecordingStatus()
+      .then((status) => {
+        if (!cancelled && status) {
+          setIsManualRecording(status.is_recording);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.error("[App] fetchManualRecordingStatus failed:", err);
+        }
+      });
     void refreshLibrary();
-  }, [refreshAudio, refreshDrives, refreshLibrary, refreshMonitors]);
+    return () => {
+      cancelled = true;
+    };
+  }, [pushToast, refreshAudio, refreshDrives, refreshLibrary, refreshMonitors]);
 
   // Poll capture status while armed (for fullscreen detection transitions) and tick clock while recording
   useEffect(() => {
@@ -375,20 +423,70 @@ export default function App() {
       return;
     }
 
-    const statusInterval = window.setInterval(() => {
-      void fetchCaptureStatus().then((status) => {
-        if (!status) return;
+    let cancelled = false;
+    let inFlight = false;
+    let timerId: number | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      timerId = window.setTimeout(() => {
+        void poll();
+      }, delayMs);
+    };
+
+    const poll = async () => {
+      if (cancelled || document.hidden) return;
+      if (inFlight) {
+        scheduleNext(1500);
+        return;
+      }
+      inFlight = true;
+      const gen = captureStatusGenRef.current;
+      try {
+        const status = await fetchCaptureStatus();
+        if (cancelled || gen !== captureStatusGenRef.current || !status) {
+          return;
+        }
         setCaptureStatus(status);
         setIsArmed(status.is_armed);
         setIsRecording(status.is_recording);
         if (!status.is_recording) {
           setSessionSeconds(0);
         }
-      });
-    }, 1500);
+      } catch {
+        // Ignore transient poll errors; next tick will retry
+      } finally {
+        inFlight = false;
+        if (!cancelled && !document.hidden) {
+          scheduleNext(1500);
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+      } else {
+        scheduleNext(0);
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    scheduleNext(1500);
 
     return () => {
-      window.clearInterval(statusInterval);
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [isArmed]);
 
@@ -428,7 +526,7 @@ export default function App() {
       try {
         const record = await saveReplayClip(durationToSave);
         const item = clipRecordToItem(record);
-        setClips((prev) => [item, ...prev]);
+        setClips((prev) => [item, ...prev.filter((c) => c.id !== item.id)]);
         setSelectedClipId(item.id);
         const status = await fetchCaptureStatus();
         if (status) setCaptureStatus(status);
@@ -452,17 +550,24 @@ export default function App() {
     if (isTogglingReplayRef.current) return;
     isTogglingReplayRef.current = true;
     setIsTogglingReplay(true);
+    captureStatusGenRef.current += 1;
     try {
       if (isArmed) {
         const status = await stopReplayBuffer();
+        captureStatusGenRef.current += 1;
         setCaptureStatus(status);
-        setIsArmed(false);
-        setIsRecording(false);
-        pushToast("Replay-Buffer beendet.", "info");
+        setIsArmed(status.is_armed);
+        setIsRecording(status.is_recording);
+        if (!status.is_armed) {
+          pushToast("Replay-Buffer beendet.", "info");
+        } else {
+          pushToast("Replay-Buffer läuft weiterhin.", "warning");
+        }
         return;
       }
 
       const status = await startReplayBuffer();
+      captureStatusGenRef.current += 1;
       setCaptureStatus(status);
       setIsArmed(status.is_armed);
       setIsRecording(status.is_recording);
@@ -471,9 +576,18 @@ export default function App() {
         "success",
       );
     } catch (err) {
-      setIsArmed(false);
-      setIsRecording(false);
       pushToast(formatErrorMessage(err), "warning");
+      try {
+        const actualStatus = await fetchCaptureStatus();
+        if (actualStatus) {
+          captureStatusGenRef.current += 1;
+          setCaptureStatus(actualStatus);
+          setIsArmed(actualStatus.is_armed);
+          setIsRecording(actualStatus.is_recording);
+        }
+      } catch {
+        // Preserve current UI state if backend status re-query also fails
+      }
     } finally {
       isTogglingReplayRef.current = false;
       setIsTogglingReplay(false);
@@ -489,7 +603,7 @@ export default function App() {
         const record = await stopManualRecording();
         setIsManualRecording(false);
         const item = clipRecordToItem(record);
-        setClips((prev) => [item, ...prev]);
+        setClips((prev) => [item, ...prev.filter((c) => c.id !== item.id)]);
         setSelectedClipId(item.id);
         const stats = await fetchStorageStats();
         if (stats) {
@@ -517,9 +631,9 @@ export default function App() {
     setIsTakingScreenshot(true);
     try {
       const res = await take4kScreenshot();
-      void fetchScreenshots().then((rows) =>
-        setScreenshots(rows.map(screenshotRecordToItem)),
-      );
+      void fetchScreenshots()
+        .then((rows) => setScreenshots(rows.map(screenshotRecordToItem)))
+        .catch(() => {});
       pushToast(
         res.copied_to_clipboard
           ? `4K Screenshot in Zwischenablage kopiert (${res.file_name})`
@@ -536,12 +650,17 @@ export default function App() {
 
   const handleDeleteScreenshot = useCallback(
     async (shot: ScreenshotItem) => {
+      const lockKey = `screenshot:${shot.id}`;
+      if (deletingIdsRef.current.has(lockKey)) return;
+      deletingIdsRef.current.add(lockKey);
       try {
         await deleteScreenshotFile(shot.filePath);
         setScreenshots((prev) => prev.filter((s) => s.id !== shot.id));
         pushToast(`Screenshot gelöscht: ${shot.fileName}`, "info");
       } catch (err) {
         pushToast(formatErrorMessage(err), "warning");
+      } finally {
+        deletingIdsRef.current.delete(lockKey);
       }
     },
     [pushToast],
@@ -706,6 +825,8 @@ export default function App() {
   };
 
   const handleCleanup = async () => {
+    if (isCleaningRef.current) return;
+    isCleaningRef.current = true;
     try {
       const result = await cleanupOldClips();
       if (result.deleted_count === 0) {
@@ -723,13 +844,16 @@ export default function App() {
       }
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
+    } finally {
+      isCleaningRef.current = false;
     }
   };
 
   const handleToggleFavorite = async (clipId: string) => {
     const target = clips.find((c) => c.id === clipId);
     if (!target) return;
-    const nextFavorite = !target.isFavorite;
+    const prevFavorite = target.isFavorite;
+    const nextFavorite = !prevFavorite;
 
     setClips((prev) =>
       prev.map((c) =>
@@ -744,6 +868,11 @@ export default function App() {
           is_favorite: nextFavorite,
         });
       } catch (err) {
+        setClips((prev) =>
+          prev.map((c) =>
+            c.id === clipId ? { ...c, isFavorite: prevFavorite } : c,
+          ),
+        );
         pushToast(formatErrorMessage(err), "warning");
       }
     }
@@ -775,40 +904,44 @@ export default function App() {
   };
 
   const handleDeleteClip = async (clipId: string) => {
-    const target = clips.find((c) => c.id === clipId);
+    const lockKey = `clip:${clipId}`;
+    if (deletingIdsRef.current.has(lockKey)) return;
+    const target = clipsRef.current.find((c) => c.id === clipId);
     if (!target) return;
 
-    if (target.filePath) {
-      try {
+    deletingIdsRef.current.add(lockKey);
+    try {
+      if (target.filePath) {
         await deleteClipFile(target.filePath);
         await refreshLibrary();
         pushToast(`Clip gelöscht: "${target.title}"`, "info");
-      } catch (err) {
-        pushToast(formatErrorMessage(err), "warning");
+        return;
       }
-      return;
-    }
 
-    if (target.videoUrl?.startsWith("blob:")) {
-      URL.revokeObjectURL(target.videoUrl);
-      blobUrlsRef.current.delete(target.videoUrl);
-    }
-
-    setClips((prev) => {
-      const next = prev.filter((c) => c.id !== clipId);
-      if (selectedClipId === clipId) {
-        setSelectedClipId(next[0]?.id ?? null);
+      if (target.videoUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(target.videoUrl);
+        blobUrlsRef.current.delete(target.videoUrl);
       }
-      return next;
-    });
-    pushToast("Clip aus der Ansicht entfernt.", "info");
+
+      const nextClips = clipsRef.current.filter((c) => c.id !== clipId);
+      clipsRef.current = nextClips;
+      setClips(nextClips);
+      setSelectedClipId((currentId) =>
+        currentId === clipId ? (nextClips[0]?.id ?? null) : currentId,
+      );
+      pushToast("Clip aus der Ansicht entfernt.", "info");
+    } catch (err) {
+      pushToast(formatErrorMessage(err), "warning");
+    } finally {
+      deletingIdsRef.current.delete(lockKey);
+    }
   };
 
   const handleSaveClipDetails = async (
     clipId: string,
     patch: Omit<UpdateClipMetadataRequest, "file_path">,
   ) => {
-    const target = clips.find((c) => c.id === clipId);
+    const target = clipsRef.current.find((c) => c.id === clipId);
     setClips((prev) =>
       prev.map((c) => {
         if (c.id !== clipId) return c;
@@ -843,6 +976,9 @@ export default function App() {
           pushToast("Clip-Änderungen gespeichert.", "success");
         }
       } catch (err) {
+        setClips((prev) =>
+          prev.map((c) => (c.id === clipId ? target : c)),
+        );
         pushToast(formatErrorMessage(err), "warning");
       }
     }
@@ -874,24 +1010,28 @@ export default function App() {
     timelinePayload?: TimelineExportPayload,
     replaceOriginal = false,
   ): Promise<ExportResult | null> => {
-    const maybeDeleteOriginal = async (outputPath: string): Promise<boolean> => {
-      if (!replaceOriginal || !clip.filePath || outputPath === clip.filePath) {
-        return false;
-      }
-      try {
-        await deleteClipFile(clip.filePath);
-        return true;
-      } catch (err) {
-        pushToast(
-          `Original-Clip konnte nicht gelöscht werden: ${formatErrorMessage(err)}`,
-          "warning",
-        );
-        return false;
-      }
-    };
+    if (isExportingRef.current) return null;
+    isExportingRef.current = true;
+    try {
+      const maybeDeleteOriginal = async (
+        outputPath: string,
+      ): Promise<boolean> => {
+        if (!replaceOriginal || !clip.filePath || outputPath === clip.filePath) {
+          return false;
+        }
+        try {
+          await deleteClipFile(clip.filePath);
+          return true;
+        } catch (err) {
+          pushToast(
+            `Original-Clip konnte nicht gelöscht werden: ${formatErrorMessage(err)}`,
+            "warning",
+          );
+          return false;
+        }
+      };
 
-    if (timelinePayload) {
-      try {
+      if (timelinePayload) {
         const result = await exportTimelineProject(timelinePayload);
         const replaced = await maybeDeleteOriginal(result.output_path);
         const copied = await copyFileToClipboard(result.output_path);
@@ -901,30 +1041,21 @@ export default function App() {
           : copied
             ? `Export fertig & in Zwischenablage (Strg+V in Discord): ${result.file_name}`
             : `Export abgeschlossen: ${result.file_name}`;
-        pushToast(
-          exportMsg,
-          "success",
-          {
-            label: "Im Ordner anzeigen",
-            onClick: () => void handleRevealFilePath(result.output_path),
-          },
-        );
+        pushToast(exportMsg, "success", {
+          label: "Im Ordner anzeigen",
+          onClick: () => void handleRevealFilePath(result.output_path),
+        });
         return result;
-      } catch (err) {
-        pushToast(formatErrorMessage(err), "warning");
+      }
+
+      if (!clip.filePath) {
+        pushToast(
+          "FFmpeg-Export erfordert eine lokale Clip-Datei in der Desktop-App.",
+          "warning",
+        );
         return null;
       }
-    }
 
-    if (!clip.filePath) {
-      pushToast(
-        "FFmpeg-Export erfordert eine lokale Clip-Datei in der Desktop-App.",
-        "warning",
-      );
-      return null;
-    }
-
-    try {
       const result = await trimAndExportClip({
         file_path: clip.filePath,
         start_sec: params.startSec,
@@ -959,18 +1090,16 @@ export default function App() {
         : copied
           ? `Export fertig & in Zwischenablage (Strg+V in Discord): ${result.file_name}`
           : `Export abgeschlossen: ${result.file_name}`;
-      pushToast(
-        exportMsg,
-        "success",
-        {
-          label: "Im Ordner anzeigen",
-          onClick: () => void handleRevealFilePath(result.output_path),
-        },
-      );
+      pushToast(exportMsg, "success", {
+        label: "Im Ordner anzeigen",
+        onClick: () => void handleRevealFilePath(result.output_path),
+      });
       return result;
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
       return null;
+    } finally {
+      isExportingRef.current = false;
     }
   };
 
@@ -979,55 +1108,78 @@ export default function App() {
       fileInputRef.current?.click();
       return [];
     }
-    const infos = await pickMediaFiles();
-    if (infos.length === 0) return [];
+    try {
+      const infos = await pickMediaFiles();
+      if (infos.length === 0) return [];
 
-    const created: ClipItem[] = infos.map((info, idx) => {
-      const cleanTitle = info.file_name.replace(/\.[^/.]+$/, "");
-      const resolution =
-        info.width > 0 && info.height > 0 ? `${info.width}x${info.height}` : "-";
-      const assetUrl = toAssetUrl(info.file_path);
-      return {
-        id: `import-${Date.now()}-${idx}`,
-        game: "Importierte Medien",
-        gameColor: "desktop",
-        title: cleanTitle,
-        category: "desktop",
-        durationSec: Math.max(0.1, info.duration_sec),
-        trimStartSec: 0,
-        trimEndSec: Math.max(0.1, info.duration_sec),
-        resolution,
-        fps: info.fps > 0 ? info.fps : 60,
-        sizeMb: 1,
-        createdAtMs: Date.now(),
-        isFavorite: false,
-        badges: [{ label: "Import", tone: "desktop" }],
-        filePath: info.file_path,
-        videoUrl: assetUrl,
-        audioTracks: info.audio_tracks,
-        audioTrackRoles: info.audio_track_roles ?? [],
-        description: "",
-        aspectRatio: "original",
-        gameVolumePct: 100,
-        chatVolumePct: 100,
-        micVolumePct: 100,
-        gameMuted: false,
-        chatMuted: false,
-        micMuted: false,
-        trackVolumes: {},
-        trackMutes: {},
-      };
-    });
+      const created: ClipItem[] = infos.map((info, idx) => {
+        const cleanTitle = info.file_name.replace(/\.[^/.]+$/, "");
+        const resolution =
+          info.width > 0 && info.height > 0
+            ? `${info.width}x${info.height}`
+            : "-";
+        const assetUrl = toAssetUrl(info.file_path);
+        const safeDuration =
+          Number.isFinite(info.duration_sec) && info.duration_sec > 0
+            ? info.duration_sec
+            : 0.1;
+        return {
+          id: `import-${Date.now()}-${idx}`,
+          game: "Importierte Medien",
+          gameColor: "desktop",
+          title: cleanTitle,
+          category: "desktop",
+          durationSec: Math.max(0.1, safeDuration),
+          trimStartSec: 0,
+          trimEndSec: Math.max(0.1, safeDuration),
+          resolution,
+          fps: info.fps > 0 ? info.fps : 60,
+          sizeMb: 1,
+          createdAtMs: Date.now(),
+          isFavorite: false,
+          badges: [{ label: "Import", tone: "desktop" }],
+          filePath: info.file_path,
+          videoUrl: assetUrl,
+          audioTracks: info.audio_tracks,
+          audioTrackRoles: info.audio_track_roles ?? [],
+          description: "",
+          aspectRatio: "original",
+          gameVolumePct: 100,
+          chatVolumePct: 100,
+          micVolumePct: 100,
+          gameMuted: false,
+          chatMuted: false,
+          micMuted: false,
+          trackVolumes: {},
+          trackMutes: {},
+        };
+      });
 
-    const videoClips = created.filter((c) =>
-      /\.(mp4|mkv|webm|mov)$/i.test(c.filePath ?? ""),
-    );
-    if (videoClips.length > 0) {
-      setClips((prev) => [...videoClips, ...prev]);
+      const videoClips = created.filter((c) =>
+        /\.(mp4|mkv|webm|mov)$/i.test(c.filePath ?? ""),
+      );
+      if (videoClips.length > 0) {
+        const videoIds = new Set(videoClips.map((c) => c.id));
+        setClips((prev) => [
+          ...videoClips,
+          ...prev.filter((c) => !videoIds.has(c.id)),
+        ]);
+      }
+      pushToast(`${created.length} Mediendatei(en) importiert.`, "success");
+      return created;
+    } catch (err) {
+      pushToast(formatErrorMessage(err), "warning");
+      return [];
     }
-    pushToast(`${created.length} Mediendatei(en) importiert.`, "success");
-    return created;
   }, [pushToast]);
+
+  const handleTriggerImport = useCallback(() => {
+    if (isTauri()) {
+      void handleImportDesktopFiles();
+      return;
+    }
+    fileInputRef.current?.click();
+  }, [handleImportDesktopFiles]);
 
   const handleOpenEditor = (clip: ClipItem) => {
     setPreviewClipId(null);
@@ -1036,6 +1188,11 @@ export default function App() {
   };
 
   const handleImportFile = (e: ChangeEvent<HTMLInputElement>) => {
+    if (isTauri()) {
+      e.target.value = "";
+      void handleImportDesktopFiles();
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -1048,18 +1205,26 @@ export default function App() {
     const probe = document.createElement("video");
     probe.preload = "metadata";
     probe.src = url;
+    let settled = false;
     probe.onerror = () => {
+      if (settled) return;
+      settled = true;
+      probe.removeAttribute("src");
       URL.revokeObjectURL(url);
       blobUrlsRef.current.delete(url);
       pushToast("Videodatei konnte nicht geladen werden.", "warning");
     };
     probe.onloadedmetadata = () => {
-      const durationSec = Math.max(
-        1,
-        Math.round((probe.duration || 0) * 10) / 10,
-      );
+      if (settled) return;
+      settled = true;
+      const rawDuration =
+        Number.isFinite(probe.duration) && probe.duration > 0
+          ? probe.duration
+          : 0;
+      const durationSec = Math.max(1, Math.round(rawDuration * 10) / 10);
       const resolution =
         probe.videoHeight > 0 ? `${probe.videoHeight}p` : "-";
+      probe.removeAttribute("src");
 
       const imported: ClipItem = {
         id: clipId,
@@ -1090,7 +1255,10 @@ export default function App() {
         trackMutes: {},
       };
 
-      setClips((prev) => [imported, ...prev]);
+      setClips((prev) => [
+        imported,
+        ...prev.filter((c) => c.id !== imported.id),
+      ]);
       setSelectedClipId(imported.id);
       pushToast(`Video importiert: "${cleanTitle}"`, "success");
     };
@@ -1099,12 +1267,16 @@ export default function App() {
   };
 
   const handleSaveSettings = async (next: ClipmaidSettings) => {
+    if (isSavingSettingsRef.current) return;
+    isSavingSettingsRef.current = true;
     const prevFolder = settings.clips_folder;
     try {
       const saved = await persistSettings(next);
       setSettings(saved);
+      captureStatusGenRef.current += 1;
       const status = await fetchCaptureStatus();
       if (status) {
+        captureStatusGenRef.current += 1;
         setCaptureStatus(status);
         setIsArmed(status.is_armed);
         setIsRecording(status.is_recording);
@@ -1125,6 +1297,8 @@ export default function App() {
       }
     } catch (err) {
       pushToast(formatErrorMessage(err), "warning");
+    } finally {
+      isSavingSettingsRef.current = false;
     }
   };
 
@@ -1300,7 +1474,7 @@ export default function App() {
                   {/* Import Video Card */}
                   <button
                     type="button"
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={handleTriggerImport}
                     className="nowrap-btn group flex min-h-[248px] flex-col items-center justify-center gap-2.5 whitespace-nowrap rounded-2xl border border-dashed border-rule-2 bg-paper-2 p-6 text-muted transition-colors hover:border-accent hover:bg-paper-3 hover:text-ink"
                   >
                     <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-rule bg-paper-3 text-muted transition-colors group-hover:border-accent group-hover:text-accent">
@@ -1339,7 +1513,7 @@ export default function App() {
               onRevealScreenshot={(s) =>
                 s.filePath ? void handleRevealFilePath(s.filePath) : undefined
               }
-              onTriggerImport={() => fileInputRef.current?.click()}
+              onTriggerImport={handleTriggerImport}
             />
           )}
 
@@ -1365,7 +1539,7 @@ export default function App() {
                 }
               }}
               onBack={() => setActiveTab("dashboard")}
-              onTriggerImport={() => fileInputRef.current?.click()}
+              onTriggerImport={handleTriggerImport}
               onImportDesktopFiles={handleImportDesktopFiles}
               onSaveClipDetails={(id, patch) =>
                 void handleSaveClipDetails(id, patch)

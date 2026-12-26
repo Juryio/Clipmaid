@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import {
   AlignCenter,
   AlignLeft,
@@ -61,6 +62,33 @@ export function TextTab({
   onCommitDiscrete,
 }: TextTabProps) {
   const { style } = clip;
+  const txActiveRef = useRef(false);
+  const onCommitTxRef = useRef(onCommitTx);
+
+  useEffect(() => {
+    onCommitTxRef.current = onCommitTx;
+  }, [onCommitTx]);
+
+  useEffect(() => {
+    return () => {
+      if (txActiveRef.current) {
+        txActiveRef.current = false;
+        onCommitTxRef.current();
+      }
+    };
+  }, []);
+
+  const beginTx = (label: string) => {
+    if (disabled || txActiveRef.current) return;
+    txActiveRef.current = true;
+    onBeginTx(label);
+  };
+
+  const commitTx = () => {
+    if (!txActiveRef.current) return;
+    txActiveRef.current = false;
+    onCommitTxRef.current();
+  };
 
   return (
     <div className="divide-y divide-rule">
@@ -71,9 +99,12 @@ export function TextTab({
           disabled={disabled}
           aria-label="Textinhalt"
           placeholder="Text eingeben"
-          onFocus={() => onBeginTx("Textinhalt bearbeiten")}
-          onChange={(e) => onPreviewPatch({ style: { content: e.target.value } })}
-          onBlur={() => onCommitTx()}
+          onFocus={() => beginTx("Textinhalt bearbeiten")}
+          onChange={(e) => {
+            if (!txActiveRef.current) beginTx("Textinhalt bearbeiten");
+            onPreviewPatch({ style: { content: e.target.value } });
+          }}
+          onBlur={commitTx}
           className="w-full resize-y rounded-none border border-rule-2 bg-paper px-2.5 py-2 text-xs text-ink placeholder:text-muted disabled:cursor-not-allowed disabled:opacity-50"
         />
       </InspectorSection>
@@ -205,9 +236,12 @@ export function TextTab({
               value={style.color}
               disabled={disabled}
               aria-label="Textfarbe wählen"
-              onFocus={() => onBeginTx("Textfarbe ändern")}
-              onChange={(e) => onPreviewPatch({ style: { color: e.target.value } })}
-              onBlur={() => onCommitTx()}
+              onFocus={() => beginTx("Textfarbe ändern")}
+              onChange={(e) => {
+                if (!txActiveRef.current) beginTx("Textfarbe ändern");
+                onPreviewPatch({ style: { color: e.target.value } });
+              }}
+              onBlur={commitTx}
               className="h-6 w-9 cursor-pointer rounded-none border border-rule-2 bg-paper p-0.5 disabled:cursor-not-allowed disabled:opacity-50"
             />
           </div>
@@ -244,11 +278,12 @@ export function TextTab({
             value={style.outlineColor}
             disabled={disabled}
             aria-label="Konturfarbe wählen"
-            onFocus={() => onBeginTx("Konturfarbe ändern")}
-            onChange={(e) =>
-              onPreviewPatch({ style: { outlineColor: e.target.value } })
-            }
-            onBlur={() => onCommitTx()}
+            onFocus={() => beginTx("Konturfarbe ändern")}
+            onChange={(e) => {
+              if (!txActiveRef.current) beginTx("Konturfarbe ändern");
+              onPreviewPatch({ style: { outlineColor: e.target.value } });
+            }}
+            onBlur={commitTx}
             className="h-6 w-9 cursor-pointer rounded-none border border-rule-2 bg-paper p-0.5 disabled:cursor-not-allowed disabled:opacity-50"
           />
         </div>
@@ -279,11 +314,12 @@ export function TextTab({
             value={style.bgColor}
             disabled={disabled}
             aria-label="Hintergrundbox-Farbe wählen"
-            onFocus={() => onBeginTx("Boxfarbe ändern")}
-            onChange={(e) =>
-              onPreviewPatch({ style: { bgColor: e.target.value } })
-            }
-            onBlur={() => onCommitTx()}
+            onFocus={() => beginTx("Boxfarbe ändern")}
+            onChange={(e) => {
+              if (!txActiveRef.current) beginTx("Boxfarbe ändern");
+              onPreviewPatch({ style: { bgColor: e.target.value } });
+            }}
+            onBlur={commitTx}
             className="h-6 w-9 cursor-pointer rounded-none border border-rule-2 bg-paper p-0.5 disabled:cursor-not-allowed disabled:opacity-50"
           />
         </div>
@@ -304,7 +340,7 @@ export function TextTab({
           onCancelTx={onCancelTx}
         />
 
-        <div className="grid grid-cols-2 gap-2.5">
+        <div className="space-y-2.5">
           <ScrubSlider
             label="Innenabstand"
             value={Math.round(style.bgPadding)}
@@ -346,11 +382,12 @@ export function TextTab({
             value={style.shadowColor}
             disabled={disabled}
             aria-label="Schattenfarbe wählen"
-            onFocus={() => onBeginTx("Schattenfarbe ändern")}
-            onChange={(e) =>
-              onPreviewPatch({ style: { shadowColor: e.target.value } })
-            }
-            onBlur={() => onCommitTx()}
+            onFocus={() => beginTx("Schattenfarbe ändern")}
+            onChange={(e) => {
+              if (!txActiveRef.current) beginTx("Schattenfarbe ändern");
+              onPreviewPatch({ style: { shadowColor: e.target.value } });
+            }}
+            onBlur={commitTx}
             className="h-6 w-9 cursor-pointer rounded-none border border-rule-2 bg-paper p-0.5 disabled:cursor-not-allowed disabled:opacity-50"
           />
         </div>
@@ -369,7 +406,7 @@ export function TextTab({
           onCancelTx={onCancelTx}
         />
 
-        <div className="grid grid-cols-2 gap-2.5">
+        <div className="space-y-2.5">
           <ScrubSlider
             label="Versatz X"
             value={Math.round(style.shadowOffsetX)}

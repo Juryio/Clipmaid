@@ -252,6 +252,11 @@ export function TransformOverlay({
   const [textDraft, setTextDraft] = useState("");
   const textDraftRef = useRef("");
   const originalTextRef = useRef("");
+  const textCancelledRef = useRef(false);
+  const textCommittedRef = useRef(false);
+  const lastHiddenClipIdRef = useRef<string | null>(hiddenClipId);
+  const onCancelTransformDragRef = useRef(onCancelTransformDrag);
+  onCancelTransformDragRef.current = onCancelTransformDrag;
 
   const canvasW = project.canvas.width;
   const canvasH = project.canvas.height;
@@ -311,16 +316,25 @@ export function TransformOverlay({
 
   // Sync text draft if hiddenClipId is driven externally
   useEffect(() => {
+    const prevHiddenClipId = lastHiddenClipIdRef.current;
+    lastHiddenClipIdRef.current = hiddenClipId;
+
     if (
       activeClip?.kind === "text" &&
       hiddenClipId === activeClip.id &&
       editingTextClipId !== activeClip.id
     ) {
+      textCancelledRef.current = false;
+      textCommittedRef.current = false;
       setEditingTextClipId(activeClip.id);
       setTextDraft(activeClip.style.content);
       textDraftRef.current = activeClip.style.content;
       originalTextRef.current = activeClip.style.content;
-    } else if (hiddenClipId === null && editingTextClipId !== null) {
+    } else if (
+      hiddenClipId === null &&
+      editingTextClipId !== null &&
+      prevHiddenClipId === editingTextClipId
+    ) {
       setEditingTextClipId(null);
     }
   }, [activeClip, hiddenClipId, editingTextClipId]);
@@ -332,10 +346,13 @@ export function TransformOverlay({
     }
   }, [isInlineEditing]);
 
-  // Cancel inline editing cleanly if active clip disappears or crop mode starts
+  // Commit inline editing cleanly if active clip disappears or crop mode starts
   useEffect(() => {
     if (editingTextClipId && (!activeClip || activeClip.id !== editingTextClipId || cropMode)) {
-      onCommitInlineTextEdit(editingTextClipId, textDraftRef.current);
+      if (!textCancelledRef.current && !textCommittedRef.current) {
+        textCommittedRef.current = true;
+        onCommitInlineTextEdit(editingTextClipId, textDraftRef.current);
+      }
       setEditingTextClipId(null);
     }
   }, [activeClip, cropMode, editingTextClipId, onCommitInlineTextEdit]);
@@ -345,8 +362,29 @@ export function TransformOverlay({
     dragRef.current = null;
     setSnapGuides([]);
     setLiveReadout(null);
-    onCancelTransformDrag();
-  }, [onCancelTransformDrag]);
+    onCancelTransformDragRef.current();
+  }, []);
+
+  // Cancel any active drag transaction on unmount
+  useEffect(() => {
+    return () => {
+      if (dragRef.current) {
+        dragRef.current = null;
+        onCancelTransformDragRef.current();
+      }
+    };
+  }, []);
+
+  // Cancel any active drag transaction if the active clip is lost or changes
+  const activeClipId = activeClip?.id ?? null;
+  useEffect(() => {
+    if (dragRef.current && dragRef.current.clipId !== activeClipId) {
+      dragRef.current = null;
+      setSnapGuides([]);
+      setLiveReadout(null);
+      onCancelTransformDragRef.current();
+    }
+  }, [activeClipId]);
 
   // Escape cancels an active drag (or exits crop mode when idle)
   useEffect(() => {
@@ -778,6 +816,8 @@ export function TransformOverlay({
 
   const handleDoubleClickBox = () => {
     if (!activeClip || activeClip.kind !== "text" || cropMode) return;
+    textCancelledRef.current = false;
+    textCommittedRef.current = false;
     originalTextRef.current = activeClip.style.content;
     textDraftRef.current = activeClip.style.content;
     setTextDraft(activeClip.style.content);
@@ -787,13 +827,18 @@ export function TransformOverlay({
 
   const commitInlineText = () => {
     if (!editingTextClipId) return;
+    if (textCancelledRef.current || textCommittedRef.current) return;
+    textCommittedRef.current = true;
     const id = editingTextClipId;
+    const draft = textDraftRef.current;
     setEditingTextClipId(null);
-    onCommitInlineTextEdit(id, textDraft);
+    onCommitInlineTextEdit(id, draft);
   };
 
   const cancelInlineText = () => {
     if (!editingTextClipId) return;
+    if (textCancelledRef.current || textCommittedRef.current) return;
+    textCancelledRef.current = true;
     const id = editingTextClipId;
     setEditingTextClipId(null);
     if (onCancelInlineTextEdit) {
@@ -842,13 +887,28 @@ export function TransformOverlay({
   return (
     <div
       ref={overlayRef}
-      className="pointer-events-none absolute inset-0 overflow-hidden select-none"
+      className="pointer-events-none absolute inset-0 select-none"
       aria-label="Canvas transform overlay"
     >
-      {/* Alignment snap guides */}
-      {snapGuides.map((guide, index) => {
-        if (guide.axis === "canvas-x") {
-          const leftCss =
+      {/* Alignment snap guides (clipped strictly to canvas bounds) */}
+      <div className="pointer-events-none absolute inset-0 overflow-hidden">
+        {snapGuides.map((guide, index) => {
+          if (guide.axis === "canvas-x") {
+            const leftCss =
+              guide.position <= 0
+                ? "0px"
+                : guide.position >= 1
+                  ? "calc(100% - 1px)"
+                  : `${guide.position * 100}%`;
+            return (
+              <div
+                key={`gx-${index}`}
+                className="pointer-events-none absolute top-0 bottom-0 w-px bg-[var(--color-editor-accent-blue,var(--color-accent))]"
+                style={{ left: leftCss }}
+              />
+            );
+          }
+          const topCss =
             guide.position <= 0
               ? "0px"
               : guide.position >= 1
@@ -856,26 +916,13 @@ export function TransformOverlay({
                 : `${guide.position * 100}%`;
           return (
             <div
-              key={`gx-${index}`}
-              className="pointer-events-none absolute top-0 bottom-0 w-px bg-[var(--color-editor-accent-blue,var(--color-accent))]"
-              style={{ left: leftCss }}
+              key={`gy-${index}`}
+              className="pointer-events-none absolute left-0 right-0 h-px bg-[var(--color-editor-accent-blue,var(--color-accent))]"
+              style={{ top: topCss }}
             />
           );
-        }
-        const topCss =
-          guide.position <= 0
-            ? "0px"
-            : guide.position >= 1
-              ? "calc(100% - 1px)"
-              : `${guide.position * 100}%`;
-        return (
-          <div
-            key={`gy-${index}`}
-            className="pointer-events-none absolute left-0 right-0 h-px bg-[var(--color-editor-accent-blue,var(--color-accent))]"
-            style={{ top: topCss }}
-          />
-        );
-      })}
+        })}
+      </div>
 
       {/* Inline Text Editor */}
       {isInlineEditing && activeClip.kind === "text" ? (

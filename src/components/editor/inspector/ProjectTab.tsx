@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Monitor, Smartphone, Square } from "lucide-react";
 import {
   computeProjectDuration,
@@ -73,10 +73,41 @@ export function ProjectTab({
   const [descriptionDraft, setDescriptionDraft] = useState(
     sourceClip?.description ?? "",
   );
+  const txActiveRef = useRef(false);
+  const onCommitTxRef = useRef(onCommitTx);
+  const initialTitleRef = useRef<string | null>(null);
+  const savedDescriptionRef = useRef(sourceClip?.description ?? "");
 
   useEffect(() => {
-    setDescriptionDraft(sourceClip?.description ?? "");
+    onCommitTxRef.current = onCommitTx;
+  }, [onCommitTx]);
+
+  useEffect(() => {
+    return () => {
+      if (txActiveRef.current) {
+        txActiveRef.current = false;
+        onCommitTxRef.current();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const desc = sourceClip?.description ?? "";
+    setDescriptionDraft(desc);
+    savedDescriptionRef.current = desc;
   }, [sourceClip?.id, sourceClip?.description]);
+
+  const beginTx = (label: string) => {
+    if (txActiveRef.current) return;
+    txActiveRef.current = true;
+    onBeginTx(label);
+  };
+
+  const commitTx = () => {
+    if (!txActiveRef.current) return;
+    txActiveRef.current = false;
+    onCommitTxRef.current();
+  };
 
   return (
     <div className="divide-y divide-rule">
@@ -173,17 +204,18 @@ export function ProjectTab({
                 type="color"
                 value={canvas.backgroundColor}
                 aria-label="Hintergrundfarbe wählen"
-                onFocus={() => onBeginTx("Hintergrundfarbe ändern")}
-                onChange={(e) =>
+                onFocus={() => beginTx("Hintergrundfarbe ändern")}
+                onChange={(e) => {
+                  if (!txActiveRef.current) beginTx("Hintergrundfarbe ändern");
                   onPreviewProject({
                     ...project,
                     canvas: {
                       ...project.canvas,
                       backgroundColor: e.target.value,
                     },
-                  })
-                }
-                onBlur={() => onCommitTx()}
+                  });
+                }}
+                onBlur={commitTx}
                 className="h-6 w-9 cursor-pointer rounded-none border border-rule-2 bg-paper p-0.5"
               />
             </div>
@@ -223,16 +255,30 @@ export function ProjectTab({
             <input
               type="text"
               value={project.name}
-              onFocus={() => onBeginTx("Projekttitel ändern")}
-              onChange={(e) =>
+              onFocus={() => {
+                initialTitleRef.current = project.name;
+                beginTx("Projekttitel ändern");
+              }}
+              onChange={(e) => {
+                if (!txActiveRef.current) {
+                  initialTitleRef.current = project.name;
+                  beginTx("Projekttitel ändern");
+                }
                 onPreviewProject({
                   ...project,
                   name: e.target.value,
-                })
-              }
+                });
+              }}
               onBlur={(e) => {
-                onCommitTx();
-                onSaveClipDetails?.({ title: e.target.value });
+                commitTx();
+                const nextTitle = e.target.value;
+                if (
+                  initialTitleRef.current !== null &&
+                  nextTitle !== initialTitleRef.current
+                ) {
+                  onSaveClipDetails?.({ title: nextTitle });
+                }
+                initialTitleRef.current = null;
               }}
               placeholder="Projekttitel"
               className="mt-1 h-8 w-full rounded-none border border-rule-2 bg-paper px-2.5 text-xs text-ink placeholder:text-muted"
@@ -246,9 +292,12 @@ export function ProjectTab({
                 rows={3}
                 value={descriptionDraft}
                 onChange={(e) => setDescriptionDraft(e.target.value)}
-                onBlur={() =>
-                  onSaveClipDetails?.({ description: descriptionDraft })
-                }
+                onBlur={() => {
+                  if (descriptionDraft !== savedDescriptionRef.current) {
+                    savedDescriptionRef.current = descriptionDraft;
+                    onSaveClipDetails?.({ description: descriptionDraft });
+                  }
+                }}
                 placeholder="Beschreibung hier eingeben"
                 className="mt-1 w-full resize-none rounded-none border border-rule-2 bg-paper px-2.5 py-2 text-xs text-ink placeholder:text-muted"
               />

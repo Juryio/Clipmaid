@@ -50,12 +50,12 @@ export function TransitionTab({
     leftClip && rightClip
       ? 0.45 * Math.min(leftClip.duration, rightClip.duration)
       : 2.0;
-  const maxDuration = Math.max(0.05, Number(rawMax.toFixed(2)));
-  const minDuration = Math.min(0.05, maxDuration);
+  const maxDuration = Math.max(0, Number(rawMax.toFixed(2)));
+  const minDuration = maxDuration <= 0 ? 0 : Math.min(0.05, maxDuration);
   const clampedValue =
     leftClip && rightClip
       ? clampTransitionDuration(transition.durationSec, leftClip, rightClip)
-      : transition.durationSec;
+      : Math.min(maxDuration, Math.max(minDuration, transition.durationSec));
 
   return (
     <div className="divide-y divide-rule">

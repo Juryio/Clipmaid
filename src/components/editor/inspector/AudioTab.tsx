@@ -115,7 +115,6 @@ export function AudioTab({
         0.02,
       );
       onPreviewPatch({
-        audio: { volumeDb: nextDb },
         keyframes: nextClip.keyframes,
       });
     } else {
@@ -129,7 +128,8 @@ export function AudioTab({
     onCommitDiscrete(label, { keyframes: nextKeyframes });
   };
 
-  const maxFade = Math.min(5, Math.max(0.1, Number(clip.duration.toFixed(2))));
+  const safeDur = Number.isFinite(clip.duration) && clip.duration > 0 ? clip.duration : 0;
+  const maxFade = Math.min(5, Math.max(0, Number(safeDur.toFixed(2))));
 
   if (isDetached) {
     return (
@@ -248,32 +248,32 @@ export function AudioTab({
         <div className="grid grid-cols-2 gap-2.5 pt-1">
           <ScrubSlider
             label="Fade In"
-            value={Number(clip.audio.fadeInSec.toFixed(2))}
+            value={Math.min(maxFade, Number(clip.audio.fadeInSec.toFixed(2)))}
             min={0}
             max={maxFade}
             step={0.05}
             decimals={2}
             unit="s"
-            disabled={disabled}
+            disabled={disabled || maxFade <= 0}
             onBeginTx={onBeginTx}
             onPreviewChange={(v) =>
-              onPreviewPatch({ audio: { fadeInSec: v } })
+              onPreviewPatch({ audio: { fadeInSec: Math.min(maxFade, Math.max(0, v)) } })
             }
             onCommitTx={onCommitTx}
             onCancelTx={onCancelTx}
           />
           <ScrubSlider
             label="Fade Out"
-            value={Number(clip.audio.fadeOutSec.toFixed(2))}
+            value={Math.min(maxFade, Number(clip.audio.fadeOutSec.toFixed(2)))}
             min={0}
             max={maxFade}
             step={0.05}
             decimals={2}
             unit="s"
-            disabled={disabled}
+            disabled={disabled || maxFade <= 0}
             onBeginTx={onBeginTx}
             onPreviewChange={(v) =>
-              onPreviewPatch({ audio: { fadeOutSec: v } })
+              onPreviewPatch({ audio: { fadeOutSec: Math.min(maxFade, Math.max(0, v)) } })
             }
             onCommitTx={onCommitTx}
             onCancelTx={onCancelTx}
@@ -306,7 +306,7 @@ export function AudioTab({
 
               return (
                 <div
-                  key={`${stream.index}-${role}`}
+                  key={`stream-${stream.index}`}
                   className="space-y-1.5 border border-rule bg-paper p-2.5"
                 >
                   <div className="flex items-center justify-between gap-2">
