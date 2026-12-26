@@ -2151,68 +2151,72 @@ pub async fn save_replay_clip(
     let probe_cache_arc = Arc::clone(&state.probe_cache);
 
     let clip_duration = duration_sec.unwrap_or(current_settings.replay_buffer_seconds);
-    let handle_for_notify = app_handle.clone();
-    let settings_for_notify = current_settings.clone();
+    let clips_dir = PathBuf::from(&current_settings.clips_folder);
+
+    // Prepare the clip snapshot immediately (fast buffer validation + manifest write)
+    // so we can play the clip sound and display the overlay before FFmpeg runs.
+    let prepared = {
+        let mut manager = capture_arc
+            .lock()
+            .map_err(|_| "Failed to acquire capture lock".to_string())?;
+        manager.prepare_clip_save(&clips_dir, clip_duration, None)?
+    };
+
+    if current_settings.sound_enabled {
+        sound::play_sound_with_custom(
+            SoundKind::Clip,
+            Some(&current_settings.custom_clip_sound_path),
+        );
+    }
+    notify::show_overlay(
+        &app_handle,
+        &current_settings,
+        "Clipmaid hat geclippt!",
+        &format!("{}s · {} (wird gespeichert…)", clip_duration, prepared.game_name),
+        "clip",
+    );
+
+    let hotkey_badge = current_settings
+        .clip_hotkeys
+        .iter()
+        .find(|p| p.duration_sec == clip_duration)
+        .map(|p| p.hotkey.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            current_settings
+                .hotkey
+                .split('/')
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| format!("{clip_duration}s"));
+
+    let category = if prepared.is_game {
+        "gaming"
+    } else {
+        "desktop"
+    };
 
     let record = tauri::async_runtime::spawn_blocking(move || {
-        let clips_dir = PathBuf::from(&current_settings.clips_folder);
-        let (saved_path, game_label, is_game, audio_roles) = {
-            let mut manager = capture_arc
-                .lock()
-                .map_err(|_| "Failed to acquire capture lock".to_string())?;
-            let status_before = manager.status();
-            let audio_roles = manager.active_audio_roles();
-            let (game_name, is_game) =
-                capture::resolve_current_game(status_before.active_game.as_deref());
-            let path = manager.save_clip(&clips_dir, clip_duration, &game_name)?;
-            (path, game_name, is_game, audio_roles)
-        };
-
-        let hotkey_badge = current_settings
-            .clip_hotkeys
-            .iter()
-            .find(|p| p.duration_sec == clip_duration)
-            .map(|p| p.hotkey.clone())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                current_settings
-                    .hotkey
-                    .split('/')
-                    .next()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| format!("{clip_duration}s"));
-
-        let category = if is_game { "gaming" } else { "desktop" };
+        let saved_path = capture::ReplayBufferManager::execute_prepared_clip_save(&prepared)?;
+        if let Ok(mut manager) = capture_arc.lock() {
+            manager.record_saved_clip(prepared.epoch);
+        }
 
         finalize_recorded_file(
             &saved_path,
             &clips_dir,
-            game_label,
+            prepared.game_name,
             category,
             hotkey_badge,
-            audio_roles,
+            prepared.audio_roles,
             &meta_arc,
             &probe_cache_arc,
         )
     })
     .await
     .map_err(|e| format!("Failed to save replay clip: {e}"))??;
-
-    if settings_for_notify.sound_enabled {
-        sound::play_sound_with_custom(
-            SoundKind::Clip,
-            Some(&settings_for_notify.custom_clip_sound_path),
-        );
-    }
-    notify::show_overlay(
-        &handle_for_notify,
-        &settings_for_notify,
-        "Clipmaid hat geclippt!",
-        &format!("{}s Clip gespeichert · {}", clip_duration, record.resolution),
-        "clip",
-    );
 
     Ok(record)
 }

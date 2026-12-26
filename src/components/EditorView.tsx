@@ -28,6 +28,8 @@ import {
 } from "../editor/commands";
 import {
   buildTimelineExportPayload,
+  type ExportAudioFormat,
+  type ExportVideoFormat,
   renderTextClipToPngBytes,
   type StudioExportPreset,
 } from "../editor/exportBuilder";
@@ -1564,6 +1566,8 @@ export function EditorView({
       preset: StudioExportPreset,
       useInOutRange: boolean,
       replaceOriginal: boolean,
+      videoFormat: ExportVideoFormat,
+      audioFormat: ExportAudioFormat,
     ) => {
       if (!clip || isExporting) return;
       setIsExporting(true);
@@ -1574,6 +1578,8 @@ export function EditorView({
         const currentProj = projectRef.current;
         const payload = await buildTimelineExportPayload(currentProj, {
           preset,
+          videoFormat,
+          audioFormat,
           inPointSec: useInOutRange ? viewportRef.current.inPointSec : null,
           outPointSec: useInOutRange ? viewportRef.current.outPointSec : null,
           renderTextPngBytes: renderTextClipToPngBytes,
@@ -1835,8 +1841,20 @@ export function EditorView({
         viewport.outPointSec > viewport.inPointSec
       }
       projectDurationSec={projectDurationSec}
-      onStartExport={(preset, useInOut, replaceOriginal) =>
-        void handleStartExport(preset, useInOut, replaceOriginal)
+      onStartExport={(
+        preset,
+        useInOut,
+        replaceOriginal,
+        videoFormat,
+        audioFormat,
+      ) =>
+        void handleStartExport(
+          preset,
+          useInOut,
+          replaceOriginal,
+          videoFormat,
+          audioFormat,
+        )
       }
       onRevealLastExport={
         lastExportResult

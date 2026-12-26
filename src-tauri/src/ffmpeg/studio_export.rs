@@ -245,6 +245,10 @@ pub struct TimelineExportPayload {
     pub output_dir_hint: Option<String>,
     pub preset: String,
     #[serde(default)]
+    pub video_format: Option<String>,
+    #[serde(default)]
+    pub audio_format: Option<String>,
+    #[serde(default)]
     pub in_point_sec: Option<f64>,
     #[serde(default)]
     pub out_point_sec: Option<f64>,
@@ -371,11 +375,160 @@ fn has_no_keyframes(kf: &ExportKeyframeChannels) -> bool {
         && is_empty(&kf.volume_db)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedExportFormat {
+    pub extension: &'static str,
+    pub audio_only: bool,
+    pub is_webm: bool,
+    pub use_faststart: bool,
+    pub audio_codec: &'static str,
+    pub audio_is_lossless: bool,
+    pub default_audio_kbps: u32,
+}
+
+/// Resolves user-selected video container and audio codec options into concrete FFmpeg parameters.
+pub fn resolve_export_format(
+    video_format: Option<&str>,
+    audio_format: Option<&str>,
+) -> ResolvedExportFormat {
+    let v = video_format
+        .unwrap_or("mp4")
+        .trim()
+        .to_ascii_lowercase();
+    let a = audio_format
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    match v.as_str() {
+        "none" | "audio" | "audio_only" => match a.as_str() {
+            "mp3" => ResolvedExportFormat {
+                extension: "mp3",
+                audio_only: true,
+                is_webm: false,
+                use_faststart: false,
+                audio_codec: "libmp3lame",
+                audio_is_lossless: false,
+                default_audio_kbps: 192,
+            },
+            "wav" | "pcm" => ResolvedExportFormat {
+                extension: "wav",
+                audio_only: true,
+                is_webm: false,
+                use_faststart: false,
+                audio_codec: "pcm_s16le",
+                audio_is_lossless: true,
+                default_audio_kbps: 0,
+            },
+            "flac" => ResolvedExportFormat {
+                extension: "flac",
+                audio_only: true,
+                is_webm: false,
+                use_faststart: false,
+                audio_codec: "flac",
+                audio_is_lossless: true,
+                default_audio_kbps: 0,
+            },
+            "ogg" | "opus" => ResolvedExportFormat {
+                extension: "ogg",
+                audio_only: true,
+                is_webm: false,
+                use_faststart: false,
+                audio_codec: "libopus",
+                audio_is_lossless: false,
+                default_audio_kbps: 160,
+            },
+            _ => ResolvedExportFormat {
+                extension: "m4a",
+                audio_only: true,
+                is_webm: false,
+                use_faststart: true,
+                audio_codec: "aac",
+                audio_is_lossless: false,
+                default_audio_kbps: 192,
+            },
+        },
+        "webm" => ResolvedExportFormat {
+            extension: "webm",
+            audio_only: false,
+            is_webm: true,
+            use_faststart: false,
+            audio_codec: "libopus",
+            audio_is_lossless: false,
+            default_audio_kbps: 160,
+        },
+        "mkv" => {
+            let (audio_codec, audio_is_lossless, default_audio_kbps) = match a.as_str() {
+                "mp3" => ("libmp3lame", false, 192),
+                "opus" | "ogg" => ("libopus", false, 160),
+                "flac" => ("flac", true, 0),
+                "wav" | "pcm" => ("pcm_s16le", true, 0),
+                _ => ("aac", false, 192),
+            };
+            ResolvedExportFormat {
+                extension: "mkv",
+                audio_only: false,
+                is_webm: false,
+                use_faststart: false,
+                audio_codec,
+                audio_is_lossless,
+                default_audio_kbps,
+            }
+        }
+        "mov" => {
+            let (audio_codec, audio_is_lossless, default_audio_kbps) = match a.as_str() {
+                "mp3" => ("libmp3lame", false, 192),
+                "flac" => ("flac", true, 0),
+                "wav" | "pcm" => ("pcm_s16le", true, 0),
+                _ => ("aac", false, 192),
+            };
+            ResolvedExportFormat {
+                extension: "mov",
+                audio_only: false,
+                is_webm: false,
+                use_faststart: true,
+                audio_codec,
+                audio_is_lossless,
+                default_audio_kbps,
+            }
+        }
+        _ => {
+            let (audio_codec, audio_is_lossless, default_audio_kbps) = match a.as_str() {
+                "mp3" => ("libmp3lame", false, 192),
+                "opus" | "ogg" => ("libopus", false, 160),
+                "flac" => ("flac", true, 0),
+                _ => ("aac", false, 192),
+            };
+            ResolvedExportFormat {
+                extension: "mp4",
+                audio_only: false,
+                is_webm: false,
+                use_faststart: true,
+                audio_codec,
+                audio_is_lossless,
+                default_audio_kbps,
+            }
+        }
+    }
+}
+
 /// Returns `true` ONLY when the timeline can be exported via fast FFmpeg lossless stream copy
 /// without re-encoding, compositing, audio remixing, or transitions.
 pub fn can_lossless_stream_copy(payload: &TimelineExportPayload) -> bool {
     if payload.preset.trim() != "lossless" {
         return false;
+    }
+    if let Some(vf) = payload.video_format.as_deref() {
+        let trimmed = vf.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("mp4") {
+            return false;
+        }
+    }
+    if let Some(af) = payload.audio_format.as_deref() {
+        let trimmed = af.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("aac") {
+            return false;
+        }
     }
     if payload.canvas.aspect_ratio.trim() != "original" {
         return false;
@@ -807,20 +960,28 @@ pub fn build_timeline_filter_complex(
         resolved_by_id.insert(resolved.id.clone(), resolved);
     }
 
+    let skip_video = resolve_export_format(
+        payload.video_format.as_deref(),
+        payload.audio_format.as_deref(),
+    )
+    .audio_only;
+
     let mut text_input_idx_by_clip: HashMap<String, usize> = HashMap::new();
-    for clip in &payload.clips {
-        if clip.kind == "text" {
-            let png = clip
-                .raster_png_path
-                .as_ref()
-                .filter(|p| !p.trim().is_empty())
-                .ok_or_else(|| format!("Text clip '{}' is missing raster_png_path", clip.id))?;
-            let idx = input_args.len();
-            input_args.push(FfmpegInputArg {
-                path: PathBuf::from(png),
-                is_image_loop: true,
-            });
-            text_input_idx_by_clip.insert(clip.id.clone(), idx);
+    if !skip_video {
+        for clip in &payload.clips {
+            if clip.kind == "text" {
+                let png = clip
+                    .raster_png_path
+                    .as_ref()
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or_else(|| format!("Text clip '{}' is missing raster_png_path", clip.id))?;
+                let idx = input_args.len();
+                input_args.push(FfmpegInputArg {
+                    path: PathBuf::from(png),
+                    is_image_loop: true,
+                });
+                text_input_idx_by_clip.insert(clip.id.clone(), idx);
+            }
         }
     }
 
@@ -830,7 +991,7 @@ pub fn build_timeline_filter_complex(
         .map(|c| c.start_sec.max(0.0) + c.duration_sec.max(0.05))
         .fold(0.1_f64, f64::max);
 
-    let blur_bg_clip = if payload.canvas.background_mode == "blur" {
+    let blur_bg_clip = if !skip_video && payload.canvas.background_mode == "blur" {
         payload
             .clips
             .iter()
@@ -868,7 +1029,7 @@ pub fn build_timeline_filter_complex(
                     .ok_or_else(|| format!("Unknown input_id '{}' on clip '{}'", input_id, clip.id))?;
                 let resolved = resolved_by_id[input_id];
 
-                if resolved.has_video || clip.kind == "image" {
+                if !skip_video && (resolved.has_video || clip.kind == "image") {
                     *stream_counts
                         .entry(StreamKey {
                             input_idx: idx,
@@ -932,21 +1093,24 @@ pub fn build_timeline_filter_complex(
     let mut parts: Vec<String> = Vec::new();
     let mut splitter = StreamSplitter::new(&stream_counts, &mut parts);
 
-    let has_any_visual = payload
-        .clips
-        .iter()
-        .any(|c| matches!(c.kind.as_str(), "video" | "image" | "freeze" | "text" | "adjustment"));
+    let has_any_visual = !skip_video
+        && payload
+            .clips
+            .iter()
+            .any(|c| matches!(c.kind.as_str(), "video" | "image" | "freeze" | "text" | "adjustment"));
 
-    // 1. Canvas background
-    let bg_color = if payload.canvas.background_mode == "color" {
-        sanitize_hex_color(&payload.canvas.background_color, "0x000000")
-    } else {
-        "black".to_string()
-    };
+    // 1. Canvas background (skipped for audio-only exports)
     let mut cur_v_stack = "bg0".to_string();
-    parts.push(format!(
-        "color=c={bg_color}:s={out_w}x{out_h}:r={out_fps}:d={raw_timeline_end:.3},format=yuva420p[{cur_v_stack}]"
-    ));
+    if !skip_video {
+        let bg_color = if payload.canvas.background_mode == "color" {
+            sanitize_hex_color(&payload.canvas.background_color, "0x000000")
+        } else {
+            "black".to_string()
+        };
+        parts.push(format!(
+            "color=c={bg_color}:s={out_w}x{out_h}:r={out_fps}:d={raw_timeline_end:.3},format=yuva420p[{cur_v_stack}]"
+        ));
+    }
 
     if let Some(bg_clip) = blur_bg_clip {
         if let Some(input_id) = &bg_clip.input_id {
@@ -1304,6 +1468,9 @@ pub fn build_timeline_filter_complex(
     let mut consumed_in_chain: HashSet<&str> = HashSet::new();
 
     for &idx in &ordered_indices {
+        if skip_video {
+            break;
+        }
         let clip = &payload.clips[idx];
         if clip.kind == "audio" {
             continue;
@@ -1776,12 +1943,13 @@ fn allocate_export_output_path(
     _project_name: &str,
     preset: &str,
     _aspect_ratio: &str,
+    ext: &str,
 ) -> Result<PathBuf, String> {
     let exports_dir = output_dir.join("Exports");
     fs::create_dir_all(&exports_dir)
         .map_err(|e| format!("Failed to create exports directory: {e}"))?;
 
-    Ok(super::next_export_clip_path(&exports_dir, preset))
+    Ok(super::next_export_clip_path_with_ext(&exports_dir, preset, ext))
 }
 
 fn parse_ffmpeg_progress_line(line: &str) -> Option<(Option<f64>, bool)> {
@@ -1923,12 +2091,17 @@ where
         allowed_root: cache_dir.to_path_buf(),
     };
 
+    let fmt = resolve_export_format(
+        payload.video_format.as_deref(),
+        payload.audio_format.as_deref(),
+    );
     let resolved_inputs = resolve_inputs_from_payload(payload)?;
     let output_path = allocate_export_output_path(
         output_dir,
         &payload.project_name,
         &payload.preset,
         &payload.canvas.aspect_ratio,
+        fmt.extension,
     )?;
 
     let out_duration_sec: f64;
@@ -1972,15 +2145,29 @@ where
                 .fold(0.1_f64, f64::max),
         };
 
-        let target_bitrate_kbps = match payload.preset.as_str() {
-            "discord_10mb" => Some(calculate_target_video_bitrate_kbps(10.0, estimated_dur, 128)),
-            "discord_25mb" => Some(calculate_target_video_bitrate_kbps(25.0, estimated_dur, 128)),
-            _ => None,
+        let target_bitrate_kbps = if fmt.audio_only {
+            None
+        } else {
+            match payload.preset.as_str() {
+                "discord_10mb" => Some(calculate_target_video_bitrate_kbps(10.0, estimated_dur, 128)),
+                "discord_25mb" => Some(calculate_target_video_bitrate_kbps(25.0, estimated_dur, 128)),
+                _ => None,
+            }
         };
         let downscale_720 = target_bitrate_kbps.is_some_and(|kbps| kbps < 2500);
-        let audio_kbps: u32 = if target_bitrate_kbps.is_some() { 128 } else { 192 };
+        let audio_kbps: u32 = if target_bitrate_kbps.is_some() {
+            128
+        } else {
+            fmt.default_audio_kbps
+        };
 
         let plan = build_timeline_filter_complex(payload, &resolved_inputs, downscale_720)?;
+        if fmt.audio_only && !plan.has_audio {
+            return Err(
+                "Dieses Projekt enthält keine Audiospur für einen reinen Audio-Export."
+                    .to_string(),
+            );
+        }
         out_duration_sec = plan.total_duration_sec;
 
         let filter_script_path = if plan.filter_complex.len() > 6000 {
@@ -1996,7 +2183,11 @@ where
         };
 
         let available_encoders = detect_hardware_encoders();
-        let preferred_codec = map_encoder_label_to_codec(encoder_label, &available_encoders);
+        let preferred_codec = if fmt.is_webm {
+            "libvpx-vp9"
+        } else {
+            map_encoder_label_to_codec(encoder_label, &available_encoders)
+        };
 
         let mut run_transcode = |codec: &str| -> Result<(), String> {
             let mut cmd = new_command("ffmpeg");
@@ -2015,9 +2206,16 @@ where
                 cmd.args(["-filter_complex", &plan.filter_complex]);
             }
 
-            if plan.has_video {
+            if plan.has_video && !fmt.audio_only {
                 cmd.args(["-map", "[vout]", "-c:v", codec]);
-                if let Some(video_kbps) = target_bitrate_kbps {
+                if codec == "libvpx-vp9" {
+                    if let Some(video_kbps) = target_bitrate_kbps {
+                        let bitrate_str = format!("{video_kbps}k");
+                        cmd.args(["-b:v", &bitrate_str, "-deadline", "good", "-cpu-used", "4", "-pix_fmt", "yuv420p"]);
+                    } else {
+                        cmd.args(["-crf", "30", "-b:v", "0", "-deadline", "good", "-cpu-used", "4", "-pix_fmt", "yuv420p"]);
+                    }
+                } else if let Some(video_kbps) = target_bitrate_kbps {
                     let bitrate_str = format!("{video_kbps}k");
                     let maxrate_str = format!("{}k", (video_kbps * 115) / 100);
                     let bufsize_str = format!("{}k", video_kbps * 2);
@@ -2042,19 +2240,35 @@ where
             }
 
             if plan.has_audio {
-                let audio_br = format!("{audio_kbps}k");
-                cmd.args(["-map", "[aout]", "-c:a", "aac", "-b:a", &audio_br, "-ac", "2"]);
+                if fmt.audio_is_lossless {
+                    cmd.args(["-map", "[aout]", "-c:a", fmt.audio_codec, "-ac", "2"]);
+                } else {
+                    let audio_br = format!("{audio_kbps}k");
+                    cmd.args([
+                        "-map",
+                        "[aout]",
+                        "-c:a",
+                        fmt.audio_codec,
+                        "-b:a",
+                        &audio_br,
+                        "-ac",
+                        "2",
+                    ]);
+                }
             } else {
                 cmd.arg("-an");
             }
 
-            cmd.args(["-movflags", "+faststart"]).arg(&output_path);
+            if fmt.use_faststart {
+                cmd.args(["-movflags", "+faststart"]);
+            }
+            cmd.arg(&output_path);
 
             run_ffmpeg_with_progress(&mut cmd, plan.total_duration_sec, &mut on_progress)
         };
 
         if let Err(primary_err) = run_transcode(preferred_codec) {
-            if preferred_codec != "libx264" {
+            if !fmt.is_webm && !fmt.audio_only && preferred_codec != "libx264" {
                 run_transcode("libx264").map_err(|fallback_err| {
                     format!(
                         "FFmpeg export failed ({preferred_codec}: {primary_err}; libx264 fallback: {fallback_err})"
@@ -2498,6 +2712,8 @@ mod tests {
             project_name: "Test".to_string(),
             output_dir_hint: None,
             preset: "lossless".to_string(),
+            video_format: None,
+            audio_format: None,
             in_point_sec: None,
             out_point_sec: None,
             canvas: ExportCanvasSettings {
@@ -2893,5 +3109,84 @@ mod tests {
 
         p.inputs[0].audio_streams = 2;
         assert!(!can_lossless_stream_copy(&p));
+    }
+
+    #[test]
+    fn resolves_video_and_audio_export_formats() {
+        let mp4_aac = resolve_export_format(Some("mp4"), Some("aac"));
+        assert_eq!(mp4_aac.extension, "mp4");
+        assert!(!mp4_aac.audio_only);
+        assert!(mp4_aac.use_faststart);
+        assert_eq!(mp4_aac.audio_codec, "aac");
+
+        let webm = resolve_export_format(Some("webm"), Some("mp3"));
+        assert_eq!(webm.extension, "webm");
+        assert!(webm.is_webm);
+        assert!(!webm.use_faststart);
+        assert_eq!(webm.audio_codec, "libopus");
+
+        let mkv_flac = resolve_export_format(Some("mkv"), Some("flac"));
+        assert_eq!(mkv_flac.extension, "mkv");
+        assert!(!mkv_flac.use_faststart);
+        assert_eq!(mkv_flac.audio_codec, "flac");
+        assert!(mkv_flac.audio_is_lossless);
+
+        let mov_wav = resolve_export_format(Some("mov"), Some("wav"));
+        assert_eq!(mov_wav.extension, "mov");
+        assert!(mov_wav.use_faststart);
+        assert_eq!(mov_wav.audio_codec, "pcm_s16le");
+        assert!(mov_wav.audio_is_lossless);
+
+        let only_mp3 = resolve_export_format(Some("none"), Some("mp3"));
+        assert_eq!(only_mp3.extension, "mp3");
+        assert!(only_mp3.audio_only);
+        assert!(!only_mp3.use_faststart);
+        assert_eq!(only_mp3.audio_codec, "libmp3lame");
+
+        let only_wav = resolve_export_format(Some("none"), Some("wav"));
+        assert_eq!(only_wav.extension, "wav");
+        assert!(only_wav.audio_only);
+        assert!(only_wav.audio_is_lossless);
+
+        let only_m4a = resolve_export_format(Some("none"), Some("m4a"));
+        assert_eq!(only_m4a.extension, "m4a");
+        assert!(only_m4a.audio_only);
+        assert!(only_m4a.use_faststart);
+
+        let only_ogg = resolve_export_format(Some("none"), Some("ogg"));
+        assert_eq!(only_ogg.extension, "ogg");
+        assert!(only_ogg.audio_only);
+        assert_eq!(only_ogg.audio_codec, "libopus");
+    }
+
+    #[test]
+    fn lossless_stream_copy_rejects_non_default_format() {
+        let mut p = base_payload();
+        assert!(can_lossless_stream_copy(&p));
+
+        p.video_format = Some("mkv".to_string());
+        assert!(!can_lossless_stream_copy(&p));
+        p.video_format = Some("mp4".to_string());
+        assert!(can_lossless_stream_copy(&p));
+
+        p.audio_format = Some("mp3".to_string());
+        assert!(!can_lossless_stream_copy(&p));
+    }
+
+    #[test]
+    fn audio_only_filter_graph_omits_video_output() {
+        let mut p = base_payload();
+        p.preset = "high_quality".to_string();
+        p.video_format = Some("none".to_string());
+        p.audio_format = Some("mp3".to_string());
+
+        let resolved = vec![base_resolved("in1", "video", 1)];
+        let plan = build_timeline_filter_complex(&p, &resolved, false)
+            .expect("audio-only graph should build");
+
+        assert!(!plan.has_video);
+        assert!(plan.has_audio);
+        assert!(!plan.filter_complex.contains("[vout]"));
+        assert!(plan.filter_complex.contains("[aout]"));
     }
 }

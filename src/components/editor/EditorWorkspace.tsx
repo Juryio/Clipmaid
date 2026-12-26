@@ -26,6 +26,10 @@ import {
   SHORTCUT_DEFINITIONS,
   type ShortcutDefinition,
 } from "../../editor/shortcuts";
+import type {
+  ExportAudioFormat,
+  ExportVideoFormat,
+} from "../../editor/exportBuilder";
 import { formatDuration } from "../../utils/format";
 
 export type StudioExportPreset =
@@ -58,6 +62,8 @@ export interface EditorWorkspaceProps {
     preset: StudioExportPreset,
     useInOutRange: boolean,
     replaceOriginal: boolean,
+    videoFormat: ExportVideoFormat,
+    audioFormat: ExportAudioFormat,
   ) => void;
   onRevealLastExport?: () => void;
   assetPanel: ReactNode;
@@ -128,6 +134,50 @@ const EXPORT_PRESETS: ReadonlyArray<{
     description: "Target bitrate calculated for Nitro Basic upload limit",
   },
 ];
+
+const VIDEO_FORMAT_OPTIONS: ReadonlyArray<{
+  id: ExportVideoFormat;
+  label: string;
+}> = [
+  { id: "mp4", label: "MP4 (.mp4)" },
+  { id: "mkv", label: "MKV (.mkv)" },
+  { id: "webm", label: "WebM (.webm)" },
+  { id: "mov", label: "MOV (.mov)" },
+  { id: "none", label: "Nur Audio (kein Video)" },
+];
+
+const AUDIO_OPTIONS_BY_VIDEO_FORMAT: Record<
+  ExportVideoFormat,
+  ReadonlyArray<{ id: ExportAudioFormat; label: string }>
+> = {
+  mp4: [
+    { id: "aac", label: "AAC (Standard)" },
+    { id: "mp3", label: "MP3" },
+    { id: "opus", label: "Opus" },
+    { id: "flac", label: "FLAC" },
+  ],
+  mkv: [
+    { id: "aac", label: "AAC" },
+    { id: "mp3", label: "MP3" },
+    { id: "opus", label: "Opus" },
+    { id: "flac", label: "FLAC (Verlustfrei)" },
+    { id: "wav", label: "WAV / PCM" },
+  ],
+  mov: [
+    { id: "aac", label: "AAC" },
+    { id: "mp3", label: "MP3" },
+    { id: "flac", label: "FLAC" },
+    { id: "wav", label: "WAV / PCM" },
+  ],
+  webm: [{ id: "opus", label: "Opus (WebM-Standard)" }],
+  none: [
+    { id: "mp3", label: "MP3 (.mp3)" },
+    { id: "wav", label: "WAV (.wav)" },
+    { id: "m4a", label: "M4A / AAC (.m4a)" },
+    { id: "flac", label: "FLAC (.flac)" },
+    { id: "ogg", label: "OGG / Opus (.ogg)" },
+  ],
+};
 
 function clampLayout(
   layout: WorkspaceLayoutState,
@@ -238,8 +288,19 @@ export function EditorWorkspace({
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [selectedPreset, setSelectedPreset] =
     useState<StudioExportPreset>("high_quality");
+  const [videoFormat, setVideoFormat] = useState<ExportVideoFormat>("mp4");
+  const [audioFormat, setAudioFormat] = useState<ExportAudioFormat>("aac");
   const [useInOutRange, setUseInOutRange] = useState(false);
   const [replaceOriginal, setReplaceOriginal] = useState(false);
+
+  const availableAudioFormats = AUDIO_OPTIONS_BY_VIDEO_FORMAT[videoFormat];
+  const handleVideoFormatChange = useCallback((nextVideo: ExportVideoFormat) => {
+    setVideoFormat(nextVideo);
+    const valid = AUDIO_OPTIONS_BY_VIDEO_FORMAT[nextVideo];
+    setAudioFormat((prev) =>
+      valid.some((opt) => opt.id === prev) ? prev : valid[0].id,
+    );
+  }, []);
 
   const dragRef = useRef<{
     kind: "left" | "right" | "horizontal";
@@ -843,6 +904,57 @@ export function EditorWorkspace({
                 })}
               </div>
 
+              <div className="flex flex-col gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-ink-2">
+                      Videoformat
+                    </span>
+                    <select
+                      value={videoFormat}
+                      disabled={isExporting}
+                      onChange={(e) =>
+                        handleVideoFormatChange(
+                          e.target.value as ExportVideoFormat,
+                        )
+                      }
+                      className="h-8 rounded-none border border-rule bg-editor-bg px-2 text-xs text-ink focus:border-editor-accent focus:outline-none disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {VIDEO_FORMAT_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-ink-2">
+                      Audioformat
+                    </span>
+                    <select
+                      value={audioFormat}
+                      disabled={isExporting}
+                      onChange={(e) =>
+                        setAudioFormat(e.target.value as ExportAudioFormat)
+                      }
+                      className="h-8 rounded-none border border-rule bg-editor-bg px-2 text-xs text-ink focus:border-editor-accent focus:outline-none disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {availableAudioFormats.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <span className="text-[11px] text-muted">
+                  Zieldatei:{" "}
+                  {videoFormat === "none"
+                    ? `.${audioFormat} (Nur Audio)`
+                    : `.${videoFormat} (${audioFormat.toUpperCase()})`}
+                </span>
+              </div>
+
               {hasInOutRange ? (
                 <label className="flex cursor-pointer items-center gap-2 rounded-none border border-rule bg-editor-bg px-3 py-2 text-xs text-ink-2">
                   <input
@@ -956,7 +1068,13 @@ export function EditorWorkspace({
                 type="button"
                 disabled={isExporting}
                 onClick={() =>
-                  onStartExport(selectedPreset, useInOutRange, replaceOriginal)
+                  onStartExport(
+                    selectedPreset,
+                    useInOutRange,
+                    replaceOriginal,
+                    videoFormat,
+                    audioFormat,
+                  )
                 }
                 className="inline-flex h-8 items-center gap-1.5 rounded-none bg-editor-accent px-4 text-xs font-semibold text-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
               >

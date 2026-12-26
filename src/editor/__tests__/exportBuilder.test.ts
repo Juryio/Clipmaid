@@ -608,4 +608,31 @@ describe("CanvasCompositor geometry & text rendering", () => {
     expect(ops).toContain("strokeText:CLUTCH!");
     expect(ops).toContain("fillText:CLUTCH!");
   });
+
+  it("forwards video_format and audio_format and skips text rasterization for audio-only", async () => {
+    const project = makeTestProject();
+    const rasterize = vi.fn(async (_bytes: Uint8Array, id: string) => `/tmp/${id}.png`);
+
+    const videoPayload = await buildTimelineExportPayload(project, {
+      preset: "high_quality",
+      videoFormat: "mkv",
+      audioFormat: "flac",
+      rasterizeTextClip: rasterize,
+    });
+    expect(videoPayload.video_format).toBe("mkv");
+    expect(videoPayload.audio_format).toBe("flac");
+    expect(rasterize).toHaveBeenCalled();
+
+    rasterize.mockClear();
+    const audioPayload = await buildTimelineExportPayload(project, {
+      preset: "high_quality",
+      videoFormat: "none",
+      audioFormat: "mp3",
+      rasterizeTextClip: rasterize,
+    });
+    expect(audioPayload.video_format).toBe("none");
+    expect(audioPayload.audio_format).toBe("mp3");
+    expect(audioPayload.clips.some((c) => c.kind === "text")).toBe(false);
+    expect(rasterize).not.toHaveBeenCalled();
+  });
 });
