@@ -140,7 +140,6 @@ pub(crate) fn compute_pcm_peak_scaled(slice: &[u8], format: AudioPcmFormat) -> u
 mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -187,10 +186,7 @@ mod imp {
         WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::Storage::FileSystem::WriteFile;
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_NONE, OPEN_EXISTING,
-        PIPE_ACCESS_OUTBOUND,
-    };
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_OUTBOUND;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, BLOB, CLSCTX_ALL,
         COINIT_MULTITHREADED, STGM_READ,
@@ -209,6 +205,7 @@ mod imp {
     use super::{
         compute_pcm_peak_scaled, determine_audio_pcm_format, AudioAppSession, AudioPcmFormat,
     };
+    use crate::capture::{to_wide_null, wake_named_pipe};
 
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
@@ -440,32 +437,6 @@ mod imp {
     fn is_device_lost_error(err: &windows::core::Error) -> bool {
         let code = err.code();
         code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn wake_named_pipe(pipe_path: &str) {
-        let wide = to_wide_null(pipe_path);
-        unsafe {
-            if let Ok(h) = CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                FILE_GENERIC_READ.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                HANDLE::default(),
-            ) {
-                if h != INVALID_HANDLE_VALUE {
-                    let _ = CloseHandle(h);
-                }
-            }
-        }
     }
 
     unsafe fn select_endpoint(

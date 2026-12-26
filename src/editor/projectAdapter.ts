@@ -18,7 +18,6 @@ import type {
   VideoClip,
 } from "./types";
 
-export const resolveCanvasDimensions = resolveAspectDimensions;
 
 export function parseResolutionString(
   resolution: string,
@@ -156,7 +155,7 @@ export function clipItemToInitialProject(
   const asset = libraryClipToAsset(clip, options.assetUrl);
   const fps = sanitizePositiveFinite(options.fps, asset.fps);
   const aspectRatio: StudioAspectRatio = clip.aspectRatio || "original";
-  const canvasDims = resolveCanvasDimensions(aspectRatio, asset.width, asset.height);
+  const canvasDims = resolveAspectDimensions(aspectRatio, asset.width, asset.height);
 
   let project = createInitialProject({
     name: clip.title || "Untitled Clip",
@@ -248,8 +247,6 @@ export function clipItemToInitialProject(
 }
 
 function toSupportedAspectRatioMode(aspect: StudioAspectRatio): AspectRatioMode {
-  // Backend accepts Option<String> for aspect_ratio; preserve all StudioAspectRatio
-  // values until AspectRatioMode in src/types/clipmaid.ts is widened.
   switch (aspect) {
     case "original":
     case "16:9":
@@ -257,7 +254,7 @@ function toSupportedAspectRatioMode(aspect: StudioAspectRatio): AspectRatioMode 
     case "9:16":
     case "1:1":
     case "4:5":
-      return aspect as AspectRatioMode;
+      return aspect;
     default:
       return "original";
   }

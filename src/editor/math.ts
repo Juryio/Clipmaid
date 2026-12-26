@@ -16,12 +16,21 @@ function safeFps(fps: number): number {
   return Number.isFinite(fps) && fps > 0 ? fps : 60;
 }
 
-function clamp(val: number, min: number, max: number): number {
+export function clamp(val: number, min: number, max: number): number {
   const hi = Math.max(min, max);
   if (!Number.isFinite(val)) return min;
   if (val <= min) return min;
   if (val >= hi) return hi;
   return val;
+}
+
+export function clampLocalTime(
+  clip: Pick<Clip, "startTime" | "duration">,
+  playheadSec: number,
+): Seconds {
+  const raw = playheadSec - clip.startTime;
+  const maxDur = Math.max(0, clip.duration);
+  return clamp(raw, 0, maxDur);
 }
 
 function toEvenDimension(val: number, fallback: number): number {

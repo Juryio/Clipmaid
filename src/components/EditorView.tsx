@@ -87,6 +87,7 @@ import type {
   AspectRatioMode,
   ClipItem,
   ExportResult,
+  StudioExportParams,
   TimelineExportPayload,
   TrimExportRequest,
   UpdateClipMetadataRequest,
@@ -104,30 +105,7 @@ import {
 } from "./editor/TimelinePanel";
 import type { TimelineToolbarProps } from "./editor/TimelineToolbar";
 
-export interface StudioExportParams {
-  startSec: number;
-  endSec: number;
-  aspectRatio: AspectRatioMode;
-  gameVolumePct: number;
-  gameMuted: boolean;
-  chatVolumePct: number;
-  chatMuted: boolean;
-  micVolumePct: number;
-  micMuted: boolean;
-  trackVolumes?: Record<string, number>;
-  trackMutes?: Record<string, boolean>;
-  segments?: TrimExportRequest["segments"];
-  textOverlays?: TrimExportRequest["text_overlays"];
-  filterPreset?: TrimExportRequest["filter_preset"];
-  brightness?: number;
-  contrast?: number;
-  saturation?: number;
-  speed?: number;
-  fadeInSec?: number;
-  fadeOutSec?: number;
-  zoomPct?: number;
-  flipH?: boolean;
-}
+export type { StudioExportParams };
 
 export interface EditorViewProps {
   clip: ClipItem | null;

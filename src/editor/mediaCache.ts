@@ -16,12 +16,6 @@ export interface ClosableBitmap {
   close(): void;
 }
 
-export interface FilmstripTileKeyParts {
-  assetId: string;
-  intervalSec: FilmstripLodInterval;
-  timestampBucket: number;
-}
-
 export function selectFilmstripLodInterval(
   pixelsPerSecond: number,
   targetMinTilePx = 64,

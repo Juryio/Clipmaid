@@ -13,6 +13,7 @@ import {
   hasKeyframeAt,
   upsertKeyframe,
 } from "../../../editor/keyframes";
+import { clampLocalTime } from "../../../editor/math";
 import {
   type AnimatableProperty,
   type ClipTransform,
@@ -45,13 +46,6 @@ export interface VideoTabProps {
   onCancelTx?: () => void;
   onCommitDiscrete: (label: string, patch: ClipPropertiesPatch) => void;
   onSeekToTime?: (timelineSec: number) => void;
-}
-
-function clampLocalTime(clip: TransformableClip, playheadSec: number): number {
-  const raw = playheadSec - clip.startTime;
-  const maxDur = Math.max(0, clip.duration);
-  if (!Number.isFinite(raw)) return 0;
-  return Math.min(maxDur, Math.max(0, raw));
 }
 
 function buildAnimatablePatch(

@@ -21,6 +21,41 @@ use crate::capture::wasapi_loopback::WasapiLoopbackPipe;
 use crate::ffmpeg;
 use crate::settings::ClipmaidSettings;
 
+#[cfg(target_os = "windows")]
+pub(super) fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn wake_named_pipe(pipe_path: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_NONE, OPEN_EXISTING,
+    };
+
+    let wide = to_wide_null(pipe_path);
+    unsafe {
+        if let Ok(h) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            HANDLE::default(),
+        ) {
+            if h != INVALID_HANDLE_VALUE {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct DriveInfo {
     pub letter: String,
@@ -562,28 +597,6 @@ impl ReplayBufferManager {
         self.is_armed = false;
         self.reset_active_session();
         self.build_status_snapshot()
-    }
-
-    pub fn set_desktop_capture(
-        &mut self,
-        enabled: bool,
-        settings: &ClipmaidSettings,
-    ) -> Result<CaptureStatus, String> {
-        let mode_changed = self.desktop_capture_enabled != enabled;
-        self.desktop_capture_enabled = enabled;
-        self.last_settings = Some(settings.clone());
-        self.fullscreen_lost_since = None;
-
-        if self.is_armed && mode_changed {
-            self.reset_active_session();
-        }
-
-        if self.is_armed {
-            #[cfg(target_os = "windows")]
-            self.sync_capture_state()?;
-        }
-
-        Ok(self.build_status_snapshot())
     }
 
     pub fn apply_settings(&mut self, settings: &ClipmaidSettings) -> Result<CaptureStatus, String> {
@@ -1433,11 +1446,6 @@ pub fn query_monitor_hdr_info(device_name: &str) -> MonitorHdrInfo {
             sdr_white_scale: 1.0,
         }
     }
-}
-
-/// Detects whether Windows HDR (Advanced Color) is currently enabled on the given GDI display device.
-pub fn is_monitor_hdr_active(device_name: &str) -> bool {
-    query_monitor_hdr_info(device_name).is_hdr
 }
 
 #[cfg(target_os = "windows")]

@@ -246,41 +246,6 @@ export async function fetchClipWaveform(
   }
 }
 
-export async function fetchClipTrackWaveforms(
-  filePath?: string,
-  trackCount = 0,
-  bars = 64,
-): Promise<number[][]> {
-  if (!filePath || !isTauri()) return [];
-  try {
-    return await invoke<number[][]>("get_clip_track_waveforms", {
-      filePath,
-      trackCount,
-      bars,
-    });
-  } catch (error) {
-    console.error("[tauriBridge] fetchClipTrackWaveforms failed:", error);
-    return [];
-  }
-}
-
-export async function fetchClipFilmstrip(
-  filePath?: string,
-  frames = 10,
-): Promise<string | undefined> {
-  if (!filePath || !isTauri()) return undefined;
-  try {
-    const path = await invoke<string>("get_clip_filmstrip", {
-      filePath,
-      frames,
-    });
-    return toAssetUrl(path);
-  } catch (error) {
-    console.error("[tauriBridge] fetchClipFilmstrip failed:", error);
-    return undefined;
-  }
-}
-
 export async function fetchClipAudioPreviewTracks(
   filePath?: string,
   trackCount = 0,
@@ -354,28 +319,6 @@ export async function stopReplayBuffer(): Promise<CaptureStatus> {
     };
   }
   return await invoke<CaptureStatus>("stop_replay_buffer");
-}
-
-export async function setDesktopCaptureMode(
-  enabled: boolean,
-): Promise<CaptureStatus> {
-  if (!isTauri()) {
-    return {
-      is_armed: false,
-      is_recording: false,
-      capture_mode: "idle",
-      started_at_epoch_secs: null,
-      session_clips_count: 0,
-      last_clip_epoch_secs: null,
-      active_encoder: "",
-      buffer_segments: 0,
-      active_game: null,
-      active_monitor: null,
-      is_mic_muted: false,
-      active_audio_roles: [],
-    };
-  }
-  return await invoke<CaptureStatus>("set_desktop_capture_mode", { enabled });
 }
 
 export async function toggleMicMute(): Promise<CaptureStatus> {

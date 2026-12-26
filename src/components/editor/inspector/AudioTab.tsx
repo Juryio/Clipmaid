@@ -11,6 +11,7 @@ import {
   hasKeyframeAt,
   upsertKeyframe,
 } from "../../../editor/keyframes";
+import { clampLocalTime } from "../../../editor/math";
 import type {
   AudioClip,
   Clip,
@@ -38,13 +39,6 @@ export interface AudioTabProps {
   onExtractAudio?: (clipId: string) => void;
   onSelectClip?: (clipId: string) => void;
   onSeekToTime?: (timelineSec: number) => void;
-}
-
-function clampLocalTime(clip: VideoClip | AudioClip, playheadSec: number): number {
-  const raw = playheadSec - clip.startTime;
-  const maxDur = Math.max(0, clip.duration);
-  if (!Number.isFinite(raw)) return 0;
-  return Math.min(maxDur, Math.max(0, raw));
 }
 
 function roleBadgeClass(role: string): string {

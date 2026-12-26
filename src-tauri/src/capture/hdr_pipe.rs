@@ -278,7 +278,6 @@ impl Drop for FrameConverter {
 #[cfg(target_os = "windows")]
 mod imp {
     use std::io::Read;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -289,10 +288,7 @@ mod imp {
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     };
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_NONE,
-        OPEN_EXISTING, PIPE_ACCESS_OUTBOUND,
-    };
+    use windows::Win32::Storage::FileSystem::{WriteFile, PIPE_ACCESS_OUTBOUND};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -300,6 +296,7 @@ mod imp {
     use windows::Win32::System::IO::CancelSynchronousIo;
 
     use super::{build_scrgb_to_srgb_lut, convert_rgbaf16_to_bgra, FrameConverter};
+    use crate::capture::{to_wide_null, wake_named_pipe};
     use crate::ffmpeg;
 
     static HDR_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -540,32 +537,6 @@ mod imp {
     fn cancel_thread_io(handle: &JoinHandle<()>) {
         unsafe {
             let _ = CancelSynchronousIo(HANDLE(handle.as_raw_handle() as *mut std::ffi::c_void));
-        }
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn wake_named_pipe(pipe_path: &str) {
-        let wide = to_wide_null(pipe_path);
-        unsafe {
-            if let Ok(h) = CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                FILE_GENERIC_READ.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                HANDLE::default(),
-            ) {
-                if h != INVALID_HANDLE_VALUE {
-                    let _ = CloseHandle(h);
-                }
-            }
         }
     }
 

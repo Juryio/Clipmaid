@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  clamp,
   computeProjectDuration,
   formatSmpteTimecode,
   parseSmpteTimecode,
@@ -91,11 +92,6 @@ const MAG_OPTIONS: ReadonlyArray<{ value: string; label: string; parsed: Preview
   { value: "1", label: "100%", parsed: 1 },
   { value: "2", label: "200%", parsed: 2 },
 ];
-
-function clamp(val: number, min: number, max: number): number {
-  if (!Number.isFinite(val)) return min;
-  return Math.max(min, Math.min(max, val));
-}
 
 export function PlayerMonitor({
   project,

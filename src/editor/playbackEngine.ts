@@ -4,7 +4,7 @@ import {
   type MediaSourceResolution,
 } from "../components/editor/CanvasCompositor";
 import { evaluateClipVolumeDb } from "./keyframes";
-import { clampTransitionDuration, computeProjectDuration, dbToLinearGain } from "./math";
+import { clamp, clampTransitionDuration, computeProjectDuration, dbToLinearGain } from "./math";
 import type {
   AudioClip,
   ClipAudioSettings,
@@ -61,10 +61,6 @@ interface FreezeFrameCacheEntry {
   canvas: HTMLCanvasElement;
   width: number;
   height: number;
-}
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
 }
 
 function createSeekGate(): SeekGateState {

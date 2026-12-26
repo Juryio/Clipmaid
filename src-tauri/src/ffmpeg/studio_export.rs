@@ -10,7 +10,7 @@ use std::process::Stdio;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    build_atempo_chain, calculate_target_video_bitrate_kbps,
+    build_atempo_chain, calculate_target_video_bitrate_kbps, default_true_bool,
     detect_hardware_encoders, finalize_temp_asset, is_available, map_encoder_label_to_codec,
     new_command, probe_video, sanitize_hex_color, sanitize_transition, unique_temp_asset_path,
     ExportResult,
@@ -18,10 +18,6 @@ use super::{
 
 fn default_one_f64() -> f64 {
     1.0
-}
-
-fn default_true_bool() -> bool {
-    true
 }
 
 fn default_hundred_f64() -> f64 {

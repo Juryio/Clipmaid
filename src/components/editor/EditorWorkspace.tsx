@@ -29,14 +29,11 @@ import {
 import type {
   ExportAudioFormat,
   ExportVideoFormat,
+  StudioExportPreset,
 } from "../../editor/exportBuilder";
 import { formatDuration } from "../../utils/format";
 
-export type StudioExportPreset =
-  | "lossless"
-  | "high_quality"
-  | "discord_10mb"
-  | "discord_25mb";
+export type { StudioExportPreset };
 
 export interface EditorWorkspaceProps {
   projectName: string;

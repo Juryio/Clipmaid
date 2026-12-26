@@ -9,6 +9,7 @@ import {
 } from "react";
 import { Check, RotateCcw } from "lucide-react";
 import { evaluateClipTransform, upsertKeyframe } from "../../editor/keyframes";
+import { clamp } from "../../editor/math";
 import type {
   AnimatableProperty,
   Clip,
@@ -122,11 +123,6 @@ const MIN_SCALE_PCT = 5;
 const MAX_SCALE_PCT = 800;
 const SNAP_THRESHOLD_SCREEN_PX = 8;
 const ROTATION_STEM_PX = 24;
-
-function clamp(val: number, min: number, max: number): number {
-  if (!Number.isFinite(val)) return min;
-  return Math.max(min, Math.min(max, val));
-}
 
 function round2(val: number): number {
   return Math.round(val * 100) / 100;

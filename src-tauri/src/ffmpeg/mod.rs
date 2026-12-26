@@ -73,7 +73,7 @@ fn default_text_color() -> String {
 fn default_bg_color() -> String {
     "#000000".to_string()
 }
-fn default_true_bool() -> bool {
+pub(super) fn default_true_bool() -> bool {
     true
 }
 
@@ -221,52 +221,6 @@ pub enum HdrTonemapFilter {
     None,
 }
 
-/// Parses `ffmpeg -hide_banner -filters` output to determine the best available HDR→SDR filter.
-pub fn parse_hdr_tonemap_filter(filters_output: &str) -> HdrTonemapFilter {
-    let mut has_libplacebo = false;
-    let mut has_zscale = false;
-    let mut has_tonemap = false;
-
-    for line in filters_output.lines() {
-        let mut parts = line.split_whitespace();
-        let _flags = parts.next();
-        if let Some(name) = parts.next() {
-            match name {
-                "libplacebo" => has_libplacebo = true,
-                "zscale" => has_zscale = true,
-                "tonemap" => has_tonemap = true,
-                _ => {}
-            }
-        }
-    }
-
-    if has_libplacebo {
-        HdrTonemapFilter::LibPlacebo
-    } else if has_zscale && has_tonemap {
-        HdrTonemapFilter::ZscaleTonemap
-    } else {
-        HdrTonemapFilter::None
-    }
-}
-
-/// Checks (and caches) which HDR→SDR tone-mapping filter is available in the local FFmpeg build.
-pub fn detect_hdr_tonemap_filter() -> HdrTonemapFilter {
-    static CACHED: OnceLock<HdrTonemapFilter> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        if let Ok(output) = new_command("ffmpeg")
-            .args(["-hide_banner", "-filters"])
-            .stdin(Stdio::null())
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return parse_hdr_tonemap_filter(&stdout);
-            }
-        }
-        HdrTonemapFilter::None
-    })
-}
-
 /// Builds the FFmpeg `ddagrab` filtergraph string for video capture, using HDR→SDR
 /// tone-mapping to BT.709 `yuv420p` when `hdr_active` is true and a tone-map filter is available.
 pub fn build_ddagrab_capture_filter(
@@ -354,57 +308,6 @@ pub fn parse_target_height(resolution: &str) -> Option<u32> {
         .parse::<u32>()
         .ok()
         .filter(|&h| (360..=4320).contains(&h))
-}
-
-/// Parses FFmpeg DirectShow device list output and returns all `(audio)` capture device names.
-pub fn parse_dshow_audio_devices(stderr_text: &str) -> Vec<String> {
-    let mut devices = Vec::new();
-    for line in stderr_text.lines() {
-        if !line.contains("(audio)") {
-            continue;
-        }
-        if let (Some(first_quote), Some(last_quote)) = (line.find('"'), line.rfind('"')) {
-            if last_quote > first_quote {
-                let name = line[first_quote + 1..last_quote].trim().to_string();
-                if !name.is_empty() && !devices.iter().any(|d| d == &name) {
-                    devices.push(name);
-                }
-            }
-        }
-    }
-    devices
-}
-
-/// Enumerates DirectShow audio capture devices (microphones / virtual inputs) via FFmpeg.
-pub fn list_dshow_audio_devices() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        if !is_available() {
-            return Vec::new();
-        }
-        let Ok(output) = new_command("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-list_devices",
-                "true",
-                "-f",
-                "dshow",
-                "-i",
-                "dummy",
-            ])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return Vec::new();
-        };
-        let stderr_text = String::from_utf8_lossy(&output.stderr);
-        parse_dshow_audio_devices(&stderr_text)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Vec::new()
-    }
 }
 
 const ENCODER_CANDIDATES: &[(&str, &str)] = &[
@@ -900,72 +803,6 @@ pub fn generate_thumbnail(
     ))
 }
 
-/// Generates (or returns a cached) horizontal JPEG filmstrip (`frames` tiles) for timeline scrubbing.
-pub fn generate_filmstrip(
-    video_path: &Path,
-    thumb_dir: &Path,
-    duration_sec: f64,
-    frames: usize,
-) -> Result<PathBuf, String> {
-    if !video_path.is_file() {
-        return Err(format!("Video file not found: '{}'", video_path.display()));
-    }
-
-    fs::create_dir_all(thumb_dir)
-        .map_err(|e| format!("Failed to create thumbnail directory: {e}"))?;
-    crate::settings::hide_dir_on_windows(thumb_dir);
-
-    let count = frames.clamp(4, 16);
-    let strip_path = cached_asset_path(video_path, thumb_dir, &format!("_strip_{count}.jpg"));
-    if let Ok(meta) = fs::metadata(&strip_path) {
-        if meta.len() > 0 {
-            return Ok(strip_path);
-        }
-    }
-
-    let safe_duration = if duration_sec > 0.2 {
-        duration_sec
-    } else {
-        probe_video(video_path)
-            .map(|p| p.duration_sec)
-            .unwrap_or(1.0)
-            .max(0.5)
-    };
-    let sample_fps = (count as f64) / safe_duration;
-    let vf = format!("fps={sample_fps:.6},scale=160:-2:flags=fast_bilinear,tile={count}x1");
-
-    let tmp_path = unique_temp_asset_path(thumb_dir, "strip", "jpg");
-    let tmp_arg = escape_image2_path(&tmp_path);
-    let status = new_command("ffmpeg")
-        .args(["-v", "error", "-y", "-i"])
-        .arg(video_path)
-        .args(["-vf", &vf, "-frames:v", "1", "-q:v", "5"])
-        .arg(&tmp_arg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("Failed to run ffmpeg for filmstrip: {e}")
-        })?;
-
-    let non_empty = fs::metadata(&tmp_path)
-        .map(|m| m.len() > 0)
-        .unwrap_or(false);
-    if status.success() && non_empty {
-        finalize_temp_asset(&tmp_path, &strip_path)?;
-        prune_cache_dir(thumb_dir, MAX_THUMB_CACHE_BYTES, MAX_THUMB_CACHE_ENTRIES);
-        Ok(strip_path)
-    } else {
-        let _ = fs::remove_file(&tmp_path);
-        Err(format!(
-            "FFmpeg could not generate filmstrip for '{}'",
-            video_path.display()
-        ))
-    }
-}
-
 /// Captures a fast 320px-wide JPEG snapshot of a monitor region for settings preview.
 pub fn capture_monitor_preview(
     x: i32,
@@ -1165,55 +1002,6 @@ pub fn extract_waveform(video_path: &Path, bars: usize) -> Result<Vec<u8>, Strin
     }
 
     Ok(pcm_bytes_to_peaks(&output.stdout, bars))
-}
-
-/// Extracts normalized audio peak bars (`0..=100`) separately for each audio stream (`0..min(track_count, 3)`).
-pub fn extract_track_waveforms(
-    video_path: &Path,
-    track_count: usize,
-    bars: usize,
-) -> Result<Vec<Vec<u8>>, String> {
-    if !video_path.is_file() {
-        return Err(format!("Video file not found: '{}'", video_path.display()));
-    }
-
-    let count = if track_count > 0 {
-        track_count.min(8)
-    } else {
-        probe_video(video_path)
-            .map(|p| p.audio_tracks.min(8))
-            .unwrap_or(0)
-    };
-
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut tracks = Vec::with_capacity(count);
-    for idx in 0..count {
-        let map_spec = format!("0:a:{idx}");
-        let output = new_command("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(video_path)
-            .args([
-                "-map", &map_spec, "-ac", "1", "-ar", "2000", "-f", "s16le", "-vn", "-",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Failed to extract waveform for stream {idx}: {e}"))?;
-
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "FFmpeg waveform extraction failed for stream {idx}: {}",
-                err.trim()
-            ));
-        }
-
-        tracks.push(pcm_bytes_to_peaks(&output.stdout, bars));
-    }
-
-    Ok(tracks)
 }
 
 /// Extracts cached `.m4a` preview files for secondary audio streams (`1..min(track_count, 3)`).
@@ -2429,24 +2217,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_dshow_audio_device_names() {
-        let sample = r#"
-[in#0 @ 000001] "EMEET SmartCam C950 4K" (video)
-[in#0 @ 000001] "Mikrofon (HyperX QuadCast 2 S)" (audio)
-[in#0 @ 000001]   Alternative name "@device_cm_123"
-[in#0 @ 000001] "CABLE Output (VB-Audio Virtual Cable)" (audio)
-"#;
-        let parsed = parse_dshow_audio_devices(sample);
-        assert_eq!(
-            parsed,
-            vec![
-                "Mikrofon (HyperX QuadCast 2 S)".to_string(),
-                "CABLE Output (VB-Audio Virtual Cable)".to_string()
-            ]
-        );
-    }
-
-    #[test]
     fn builds_vertical_and_scale_video_filters() {
         assert_eq!(build_video_filter("original", false), None);
         assert_eq!(
@@ -2739,21 +2509,6 @@ mod tests {
         let cb = cached_asset_path(&long_b, dir, ".jpg");
         assert_ne!(ca, cb);
         assert!(ca.file_name().unwrap().to_str().unwrap().len() < 100);
-    }
-
-    #[test]
-    fn parses_hdr_tonemap_filter_capabilities() {
-        let with_placebo = " ... libplacebo V->V Apply libplacebo\n .S zscale V->V Resize\n .S tonemap V->V Tonemap\n";
-        assert_eq!(parse_hdr_tonemap_filter(with_placebo), HdrTonemapFilter::LibPlacebo);
-
-        let with_zscale = " .S zscale V->V Resize\n .S tonemap V->V Tonemap\n";
-        assert_eq!(parse_hdr_tonemap_filter(with_zscale), HdrTonemapFilter::ZscaleTonemap);
-
-        let only_zscale = " .S zscale V->V Resize\n";
-        assert_eq!(parse_hdr_tonemap_filter(only_zscale), HdrTonemapFilter::None);
-
-        let only_tonemap = " .S tonemap V->V Tonemap\n";
-        assert_eq!(parse_hdr_tonemap_filter(only_tonemap), HdrTonemapFilter::None);
     }
 
     #[test]

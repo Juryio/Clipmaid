@@ -14,6 +14,7 @@ import {
   sortKeyframes,
   upsertKeyframe,
 } from "../../../editor/keyframes";
+import { clampLocalTime } from "../../../editor/math";
 import type {
   AnimatableProperty,
   Clip,
@@ -30,13 +31,6 @@ const EASING_OPTIONS: { value: EasingMode; label: string }[] = [
 ];
 
 const KEYFRAME_EPSILON = 0.02;
-
-function clampLocalTime(clip: Clip, playheadSec: number): number {
-  const raw = playheadSec - clip.startTime;
-  const maxDur = Math.max(0, clip.duration);
-  if (!Number.isFinite(raw)) return 0;
-  return Math.min(maxDur, Math.max(0, raw));
-}
 
 export interface KeyframeButtonProps {
   clip: Clip;

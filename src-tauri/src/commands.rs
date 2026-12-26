@@ -2219,57 +2219,6 @@ pub async fn get_clip_waveform(
 }
 
 #[tauri::command]
-pub async fn get_clip_track_waveforms(
-    file_path: String,
-    track_count: Option<usize>,
-    bars: Option<usize>,
-    state: State<'_, AppState>,
-) -> Result<Vec<Vec<u8>>, String> {
-    let target = validate_state_media_path(&file_path, &state)?;
-    let count = track_count.unwrap_or(0);
-    let bar_count = bars.unwrap_or(64);
-
-    tauri::async_runtime::spawn_blocking(move || {
-        if !ffmpeg::is_available() {
-            return Ok(Vec::new());
-        }
-        ffmpeg::extract_track_waveforms(&target, count, bar_count)
-    })
-    .await
-    .map_err(|e| format!("Track waveform extraction failed: {e}"))?
-}
-
-#[tauri::command]
-pub async fn get_clip_filmstrip(
-    file_path: String,
-    frames: Option<usize>,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    let clips_folder = state
-        .settings
-        .lock()
-        .map_err(|_| "Failed to acquire settings lock".to_string())?
-        .clips_folder
-        .clone();
-    let target = validate_state_media_path(&file_path, &state)?;
-    let thumb_dir = PathBuf::from(&clips_folder).join(".clipmaid_thumbs");
-    let frame_count = frames.unwrap_or(10);
-
-    tauri::async_runtime::spawn_blocking(move || {
-        if !ffmpeg::is_available() {
-            return Err("FFmpeg is not available".to_string());
-        }
-        let duration_sec = ffmpeg::probe_video(&target)
-            .map(|p| p.duration_sec)
-            .unwrap_or(0.0);
-        ffmpeg::generate_filmstrip(&target, &thumb_dir, duration_sec, frame_count)
-            .map(|p| p.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| format!("Filmstrip generation task failed: {e}"))?
-}
-
-#[tauri::command]
 pub async fn get_clip_audio_preview_tracks(
     file_path: String,
     track_count: Option<usize>,
@@ -2406,32 +2355,6 @@ pub async fn stop_replay_buffer(state: State<'_, AppState>) -> Result<CaptureSta
     })
     .await
     .map_err(|e| format!("Failed to stop replay buffer: {e}"))?
-}
-
-#[tauri::command]
-pub async fn set_desktop_capture_mode(
-    enabled: bool,
-    state: State<'_, AppState>,
-) -> Result<CaptureStatus, String> {
-    let updated_settings = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "Failed to acquire settings lock".to_string())?;
-        guard.desktop_capture_enabled = enabled;
-        guard.clone()
-    };
-    settings::save_settings(&updated_settings)?;
-
-    let capture_arc = Arc::clone(&state.capture);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut manager = capture_arc
-            .lock()
-            .map_err(|_| "Failed to acquire capture lock".to_string())?;
-        manager.set_desktop_capture(enabled, &updated_settings)
-    })
-    .await
-    .map_err(|e| format!("Failed to update desktop capture mode: {e}"))?
 }
 
 #[tauri::command]

@@ -1,5 +1,5 @@
 import { evaluateClipTransform } from "../../editor/keyframes";
-import { clampTransitionDuration } from "../../editor/math";
+import { clamp, clampTransitionDuration } from "../../editor/math";
 import type {
   AdjustmentClip,
   Clip,
@@ -136,14 +136,6 @@ const PRESET_FILTERS: Record<StudioFilterPresetId, FilterCoefficients> = {
     hueRotateDeg: 0,
   },
 };
-
-function clamp(v: number, min: number, max: number): number {
-  const hi = Math.max(min, max);
-  if (!Number.isFinite(v)) return min;
-  if (v <= min) return min;
-  if (v >= hi) return hi;
-  return v;
-}
 
 function clampNormalizedCrop(crop: ClipTransform["crop"]): {
   x: number;
