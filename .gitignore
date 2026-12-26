@@ -28,3 +28,8 @@ pnpm-debug.log*
 
 # Hallmark local audit/baseline artifacts
 .hallmark/
+
+# Elgato Stream Deck plugin build output
+streamdeck-plugin/com.clipmaid.streamdeck.sdPlugin/bin/
+streamdeck-plugin/dist/
+streamdeck-plugin/node_modules/

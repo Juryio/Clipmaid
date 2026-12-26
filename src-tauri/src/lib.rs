@@ -8,6 +8,7 @@ pub mod hotkeys;
 pub mod notify;
 pub mod settings;
 pub mod sound;
+pub mod streamdeck;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -57,6 +58,15 @@ pub fn run() {
                     std::sync::Arc::clone(&state.capture),
                     std::sync::Arc::clone(&state.metadata),
                     std::sync::Arc::clone(&state.probe_cache),
+                );
+            }
+
+            if let Ok(mut sd) = state.streamdeck.lock() {
+                sd.start(
+                    app.handle().clone(),
+                    std::sync::Arc::clone(&state.capture),
+                    std::sync::Arc::clone(&state.manual_recorder),
+                    std::sync::Arc::clone(&state.settings),
                 );
             }
 
@@ -162,6 +172,9 @@ pub fn run() {
             }
             if let Ok(mut ac) = state.autoclip.lock() {
                 ac.stop();
+            }
+            if let Ok(mut sd) = state.streamdeck.lock() {
+                sd.stop();
             }
             if let Ok(mut manager) = state.capture.lock() {
                 manager.stop();
