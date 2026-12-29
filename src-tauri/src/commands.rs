@@ -651,20 +651,19 @@ pub fn validate_media_path(
     let canon_target = fs::canonicalize(&target)
         .map_err(|_| "Mediendatei konnte nicht aufgelöst werden.".to_string())?;
     let is_allowed_explicit = allowed_media_paths.contains(&canon_target);
+    let is_in_clips_folder = !clips_folder.trim().is_empty()
+        && is_path_within_folder(&canon_target, Path::new(clips_folder));
+    let is_in_cache = is_path_within_folder(&canon_target, cache_dir);
 
-    if (raw_is_unc || is_unc_path(&canon_target)) && !is_allowed_explicit {
+    if is_allowed_explicit || is_in_clips_folder || is_in_cache {
+        return Ok(canon_target);
+    }
+
+    if raw_is_unc || is_unc_path(&canon_target) {
         return Err(
             "Sicherheitsprüfung fehlgeschlagen: UNC-Netzwerkpfade müssen über den Dateidialog ausgewählt werden."
                 .to_string(),
         );
-    }
-
-    if is_allowed_explicit
-        || (!clips_folder.trim().is_empty()
-            && is_path_within_folder(&canon_target, Path::new(clips_folder)))
-        || is_path_within_folder(&canon_target, cache_dir)
-    {
-        return Ok(canon_target);
     }
 
     Err(
@@ -3013,6 +3012,10 @@ pub async fn get_capture_status(state: State<'_, AppState>) -> Result<CaptureSta
     .map_err(|e| format!("Failed to get capture status: {e}"))?
 }
 
+fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", strip_windows_verbatim_prefix(path))
+}
+
 #[tauri::command]
 pub fn open_clips_folder(state: State<'_, AppState>) -> Result<String, String> {
     let folder = state
@@ -3031,10 +3034,9 @@ pub fn open_clips_folder(state: State<'_, AppState>) -> Result<String, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let win_path = path.to_string_lossy().replace('/', "\\");
-        let clean_path = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
+        let clean_path = strip_windows_verbatim_prefix(&path);
         Command::new("explorer")
-            .arg(clean_path)
+            .arg(&clean_path)
             .spawn()
             .map_err(|e| format!("Failed to open Explorer: {e}"))?;
         Ok(folder)
@@ -3054,10 +3056,8 @@ pub fn reveal_file(file_path: String, state: State<'_, AppState>) -> Result<(), 
     {
         use std::os::windows::process::CommandExt;
 
-        let win_path = target.to_string_lossy().replace('/', "\\");
-        let clean_path = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
         Command::new("explorer")
-            .raw_arg(format!("/select,\"{clean_path}\""))
+            .raw_arg(explorer_select_arg(&target))
             .spawn()
             .map_err(|e| format!("Explorer konnte nicht geöffnet werden: {e}"))?;
         Ok(())
@@ -3877,6 +3877,20 @@ mod tests {
         assert_eq!(
             strip_windows_verbatim_prefix(Path::new("C:/Clips/game.mp4")),
             r"C:\Clips\game.mp4"
+        );
+    }
+
+    #[test]
+    fn builds_explorer_select_arg_for_unc_and_local_paths() {
+        assert_eq!(
+            explorer_select_arg(Path::new(
+                r"\\?\UNC\nas-server\share\Clipmaid\Exports\sample clip.mp4"
+            )),
+            r#"/select,"\\nas-server\share\Clipmaid\Exports\sample clip.mp4""#
+        );
+        assert_eq!(
+            explorer_select_arg(Path::new(r"\\?\C:\Clips\game.mp4")),
+            r#"/select,"C:\Clips\game.mp4""#
         );
     }
 
