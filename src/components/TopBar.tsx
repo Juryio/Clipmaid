@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Camera,
   Copy,
+  Download,
   Minus,
   PanelRight,
   Search,
@@ -16,7 +19,7 @@ import {
   toggleMaximizeAppWindow,
 } from "../services/tauriBridge";
 import { formatSessionClock } from "../utils/format";
-import type { CaptureStatus } from "../types/clipmaid";
+import type { CaptureStatus, UpdateCheckResult } from "../types/clipmaid";
 
 interface TopBarProps {
   captureStatus: CaptureStatus | null;
@@ -33,6 +36,8 @@ interface TopBarProps {
   onSearchChange: (value: string) => void;
   showRightPanel: boolean;
   onToggleRightPanel: () => void;
+  updateInfo?: UpdateCheckResult | null;
+  onOpenUpdate?: (url: string) => void;
 }
 
 export function TopBar({
@@ -50,16 +55,70 @@ export function TopBar({
   onSearchChange,
   showRightPanel,
   onToggleRightPanel,
+  updateInfo,
+  onOpenUpdate,
 }: TopBarProps) {
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
-    void isAppWindowMaximized().then(setIsMaximized);
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    const syncMaximized = () => {
+      void isAppWindowMaximized()
+        .then((val) => {
+          if (active) setIsMaximized(val);
+        })
+        .catch((error) => {
+          console.error("[TopBar] isAppWindowMaximized failed:", error);
+        });
+    };
+
+    syncMaximized();
+
+    if (isTauri()) {
+      void getCurrentWindow()
+        .onResized(() => {
+          syncMaximized();
+        })
+        .then((fn) => {
+          if (active) unlisten = fn;
+          else fn();
+        })
+        .catch((error) => {
+          console.error("[TopBar] onResized subscription failed:", error);
+        });
+    }
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
   }, []);
 
+  const handleMinimize = async () => {
+    try {
+      await minimizeAppWindow();
+    } catch (error) {
+      console.error("[TopBar] minimizeAppWindow failed:", error);
+    }
+  };
+
   const handleToggleMaximize = async () => {
-    const next = await toggleMaximizeAppWindow();
-    setIsMaximized(next);
+    try {
+      const next = await toggleMaximizeAppWindow();
+      setIsMaximized(next);
+    } catch (error) {
+      console.error("[TopBar] toggleMaximizeAppWindow failed:", error);
+    }
+  };
+
+  const handleClose = async () => {
+    try {
+      await closeAppWindow();
+    } catch (error) {
+      console.error("[TopBar] closeAppWindow failed:", error);
+    }
   };
 
   const isRecording = captureStatus?.is_recording ?? false;
@@ -75,14 +134,14 @@ export function TopBar({
       : "Replay-Buffer starten";
 
   return (
-    <header className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-rule bg-paper-2 pl-5 pr-2 select-none">
+    <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-rule bg-paper-2 pl-4 pr-2 select-none">
       {/* Left capture controls */}
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 shrink-0 items-center gap-2">
         <button
           type="button"
           disabled={isTogglingReplay}
           onClick={onToggleArmed}
-          className={`inline-flex h-8 items-center gap-2 rounded-xl border px-3.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+          className={`inline-flex h-8 items-center gap-2 rounded-xl border px-3 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
             isArmed
               ? "border-success bg-success-soft/70 text-ink hover:bg-paper-3"
               : "border-rule-2 bg-paper text-muted hover:border-accent hover:bg-paper-3 hover:text-ink"
@@ -106,7 +165,7 @@ export function TopBar({
           type="button"
           disabled={isTogglingManualRec}
           onClick={onToggleManualRecording}
-          className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+          className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
             isManualRecording
               ? "border-error bg-error-soft text-error hover:bg-error hover:text-accent-ink"
               : "border-rule-2 bg-paper text-ink-2 hover:border-accent hover:bg-paper-3 hover:text-ink"
@@ -139,7 +198,7 @@ export function TopBar({
           type="button"
           disabled={isTakingScreenshot}
           onClick={onTakeScreenshot}
-          className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 text-xs font-medium text-ink-2 transition-colors hover:border-accent hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-60"
+          className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 text-xs font-medium whitespace-nowrap text-ink-2 transition-colors hover:border-accent hover:bg-paper-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-60"
           title="4K-Screenshot erstellen & direkt in Zwischenablage kopieren"
         >
           <Camera className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
@@ -152,13 +211,12 @@ export function TopBar({
       {/* Draggable spacer for frameless window */}
       <div
         data-tauri-drag-region
-        onDoubleClick={() => void handleToggleMaximize()}
-        className="h-full min-w-[24px] flex-1 cursor-default"
+        className="h-full min-w-[16px] flex-1 cursor-default"
       />
 
       {/* Right search, utility actions & native window controls */}
-      <div className="flex items-center gap-2">
-        <div className="relative w-44 lg:w-56">
+      <div className="flex min-w-0 shrink-0 items-center gap-2">
+        <div className="relative w-36 sm:w-44 lg:w-56">
           <Search
             className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
             aria-hidden="true"
@@ -172,6 +230,18 @@ export function TopBar({
           />
         </div>
 
+        {updateInfo?.update_available && onOpenUpdate && (
+          <button
+            type="button"
+            onClick={() => onOpenUpdate(updateInfo.release_url)}
+            title={`Neue Version v${updateInfo.latest_version} auf GitHub herunterladen`}
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-accent bg-accent-soft px-2.5 text-xs font-medium whitespace-nowrap text-accent transition-colors hover:bg-paper-3"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Update v{updateInfo.latest_version}</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleRightPanel}
@@ -180,7 +250,7 @@ export function TopBar({
               ? "Seitenleiste ausblenden"
               : "Seitenleiste einblenden"
           }
-          className={`relative flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
+          className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition-colors ${
             showRightPanel
               ? "border-accent bg-accent-soft text-ink"
               : "border-rule-2 bg-paper text-muted hover:bg-paper-3 hover:text-ink"
@@ -190,10 +260,10 @@ export function TopBar({
         </button>
 
         {/* Frameless window controls: Minimize, Maximize/Restore, Close */}
-        <div className="ml-1 flex items-center border-l border-rule pl-1.5">
+        <div className="ml-1 flex shrink-0 items-center border-l border-rule pl-1.5">
           <button
             type="button"
-            onClick={() => void minimizeAppWindow()}
+            onClick={() => void handleMinimize()}
             title="Minimieren"
             aria-label="Fenster minimieren"
             className="flex h-8 w-8 items-center justify-center rounded-xl text-muted transition-colors hover:bg-paper-3 hover:text-ink"
@@ -219,9 +289,9 @@ export function TopBar({
 
           <button
             type="button"
-            onClick={() => void closeAppWindow()}
-            title="Schließen"
-            aria-label="Clipmaid schließen"
+            onClick={() => void handleClose()}
+            title="In den System-Tray minimieren"
+            aria-label="In den System-Tray minimieren"
             className="flex h-8 w-8 items-center justify-center rounded-xl text-muted transition-colors hover:bg-error hover:text-accent-ink"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />

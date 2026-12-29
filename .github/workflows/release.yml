@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Stream Deck Plugin
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches manifest versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          $pkgVersion = (Get-Content -Raw "package.json" | ConvertFrom-Json).version
+          $tauriVersion = (Get-Content -Raw "src-tauri/tauri.conf.json" | ConvertFrom-Json).version
+          $cargoToml = Get-Content -Raw "src-tauri/Cargo.toml"
+          $cargoMatch = [regex]::Match($cargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success) {
+            throw "Failed to parse version from src-tauri/Cargo.toml"
+          }
+          $cargoVersion = $cargoMatch.Groups[1].Value
+
+          Write-Host "Tag: $tagVersion | package.json: $pkgVersion | tauri.conf.json: $tauriVersion | Cargo.toml: $cargoVersion"
+          if ($tagVersion -ne $pkgVersion -or $tagVersion -ne $tauriVersion -or $tagVersion -ne $cargoVersion) {
+            throw "Version mismatch between git tag ($tagVersion) and project manifests."
+          }
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Download FFmpeg & FFprobe sidecars
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          $shaUrl = "$zipUrl.sha256"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-essentials.zip"
+          $shaPath = Join-Path $env:RUNNER_TEMP "ffmpeg-essentials.zip.sha256"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          $binDir = "src-tauri/binaries"
+
+          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
+          Invoke-WebRequest -Uri $shaUrl -OutFile $shaPath
+
+          $expectedRaw = (Get-Content -Raw $shaPath).Trim()
+          $expectedHash = ($expectedRaw -split '\s+')[0].ToLowerInvariant()
+          if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid SHA-256 checksum content fetched from ${shaUrl}: '$expectedRaw'"
+          }
+
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "FFmpeg archive SHA-256 mismatch! Expected: $expectedHash, Actual: $actualHash"
+          }
+          Write-Host "Verified FFmpeg archive SHA-256: $actualHash"
+
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+          $ffmpeg = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+
+          if (-not $ffmpeg -or -not $ffprobe) {
+            throw "Failed to locate ffmpeg.exe or ffprobe.exe in downloaded archive."
+          }
+
+          Copy-Item -Path $ffmpeg.FullName -Destination (Join-Path $binDir "ffmpeg.exe") -Force
+          Copy-Item -Path $ffprobe.FullName -Destination (Join-Path $binDir "ffprobe.exe") -Force
+
+          if (-not (Test-Path "$binDir/ffmpeg.exe") -or -not (Test-Path "$binDir/ffprobe.exe")) {
+            throw "FFmpeg sidecars missing after copy."
+          }
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify frontend (typecheck, lint, test)
+        run: |
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Clipmaid Windows NSIS installer
+        run: |
+          pnpm tauri build --bundles nsis
+          $installers = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue
+          if (-not $installers) {
+            throw "No NSIS setup executable was generated."
+          }
+          $installers | Format-Table Name, Length
+
+      - name: Build, validate & pack Stream Deck plugin
+        working-directory: streamdeck-plugin
+        run: |
+          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm run test
+          pnpm run build
+          pnpm run validate
+          pnpm run pack
+          if (-not (Test-Path "dist/com.clipmaid.streamdeck.streamDeckPlugin")) {
+            throw "Stream Deck plugin package missing after pack."
+          }
+
+      - name: Upload Clipmaid installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipmaid-windows-nsis
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+      - name: Upload Stream Deck plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipmaid-streamdeck-plugin
+          path: streamdeck-plugin/dist/com.clipmaid.streamdeck.streamDeckPlugin
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Clipmaid installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: clipmaid-windows-nsis
+          path: release-assets/nsis
+
+      - name: Download Stream Deck plugin artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: clipmaid-streamdeck-plugin
+          path: release-assets/streamdeck
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/nsis/*-setup.exe
+            release-assets/streamdeck/com.clipmaid.streamdeck.streamDeckPlugin

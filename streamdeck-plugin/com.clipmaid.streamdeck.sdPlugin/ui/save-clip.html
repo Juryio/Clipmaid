@@ -105,13 +105,19 @@
       }
 
       function saveSettings() {
+        const rawDuration = Number(durationEl.value);
+        const durationSec = [0, 15, 30, 60, 120, 300].includes(rawDuration)
+          ? rawDuration
+          : 0;
         const rawPort = Number(portEl.value);
         const port =
           Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
             ? rawPort
             : 47621;
+        durationEl.value = String(durationSec);
+        portEl.value = String(port);
         currentSettings = {
-          durationSec: Number(durationEl.value) || 0,
+          durationSec,
           port,
         };
         if (websocket && websocket.readyState === WebSocket.OPEN) {

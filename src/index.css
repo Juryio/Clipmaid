@@ -84,31 +84,33 @@
   html {
     scrollbar-color: var(--color-rule-2) transparent;
   }
-}
 
-h1, h2, h3 { overflow-wrap: break-word; min-width: 0; }
+  html:not(.overlay-mode) section,
+  html:not(.overlay-mode) article {
+    border-radius: var(--radius-card);
+    box-shadow: var(--card-glow);
+  }
 
-html:not(.overlay-mode) section,
-html:not(.overlay-mode) article {
-  border-radius: var(--radius-card) !important;
-  box-shadow: var(--card-glow);
-}
+  html:not(.overlay-mode) section:not(.border):not(.bg-paper-2) {
+    box-shadow: none;
+  }
 
-html:not(.overlay-mode) section:not(.border):not(.bg-paper-2) {
-  box-shadow: none;
-}
+  html:not(.overlay-mode) section.bg-paper-2 {
+    padding: var(--panel-pad);
+  }
 
-html:not(.overlay-mode) section.bg-paper-2 {
-  padding: var(--panel-pad);
-}
+  html:not(.overlay-mode) button:not(.rounded-full),
+  html:not(.overlay-mode) a:not(.rounded-full),
+  html:not(.overlay-mode) select:not(.rounded-full),
+  html:not(.overlay-mode) input:not(.rounded-full),
+  html:not(.overlay-mode) textarea:not(.rounded-full),
+  html:not(.overlay-mode) summary:not(.rounded-full) {
+    border-radius: var(--radius-control);
+  }
 
-html:not(.overlay-mode) button:not(.rounded-full),
-html:not(.overlay-mode) a:not(.rounded-full),
-html:not(.overlay-mode) select:not(.rounded-full),
-html:not(.overlay-mode) input:not(.rounded-full),
-html:not(.overlay-mode) textarea:not(.rounded-full),
-html:not(.overlay-mode) summary:not(.rounded-full) {
-  border-radius: var(--radius-control);
+  .editor-studio section.bg-paper-2 {
+    padding: 0;
+  }
 }
 
 .nowrap-btn { white-space: nowrap; }
@@ -188,10 +190,6 @@ html.overlay-mode #root {
   scrollbar-color: var(--color-rule-2) transparent;
 }
 
-.editor-studio section.bg-paper-2 {
-  padding: 0;
-}
-
 .editor-studio ::-webkit-scrollbar {
   width: 5px;
   height: 5px;
@@ -208,14 +206,4 @@ html.overlay-mode #root {
 
 .editor-studio ::-webkit-scrollbar-thumb:hover {
   background: var(--color-editor-accent);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
 }

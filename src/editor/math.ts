@@ -16,11 +16,21 @@ function safeFps(fps: number): number {
   return Number.isFinite(fps) && fps > 0 ? fps : 60;
 }
 
-function clamp(val: number, min: number, max: number): number {
+export function clamp(val: number, min: number, max: number): number {
+  const hi = Math.max(min, max);
   if (!Number.isFinite(val)) return min;
   if (val <= min) return min;
-  if (val >= max) return max;
+  if (val >= hi) return hi;
   return val;
+}
+
+export function clampLocalTime(
+  clip: Pick<Clip, "startTime" | "duration">,
+  playheadSec: number,
+): Seconds {
+  const raw = playheadSec - clip.startTime;
+  const maxDur = Math.max(0, clip.duration);
+  return clamp(raw, 0, maxDur);
 }
 
 function toEvenDimension(val: number, fallback: number): number {
@@ -112,7 +122,8 @@ export function parseSmpteTimecode(tc: string, fps: number): Seconds | null {
   }
 
   if (mm >= 60 || ss >= 60 || ff >= framesPerSec) return null;
-  return hh * 3600 + mm * 60 + ss + ff / f;
+  const totalFrames = (hh * 3600 + mm * 60 + ss) * framesPerSec + ff;
+  return totalFrames / f;
 }
 
 export function dbToLinearGain(db: number): number {
@@ -160,7 +171,7 @@ export function computeEdgeTrim(
     };
   }
 
-  const speed = clip.speed > 0 ? clip.speed : 1;
+  const speed = Number.isFinite(clip.speed) && clip.speed > 0 ? clip.speed : 1;
   const safeAssetDur =
     Number.isFinite(assetDurationSec) && assetDurationSec > 0
       ? assetDurationSec
@@ -190,15 +201,18 @@ export function computeEdgeTrim(
 
     const minEnd = clip.startTime + minDuration;
     const maxEnd = Number.isFinite(safeAssetDur)
-      ? clip.startTime + (safeAssetDur - clip.sourceIn) / speed
+      ? Math.max(minEnd, clip.startTime + (safeAssetDur - clip.sourceIn) / speed)
       : Infinity;
     const snapped = snapToFrame(newBoundarySec, f);
     const clampedEnd = clamp(snapped, minEnd, maxEnd);
     const rawDuration = clampedEnd - clip.startTime;
-    const maxSourceOut = Number.isFinite(safeAssetDur) ? safeAssetDur : Infinity;
+    const minSourceOut = clip.sourceIn + minDuration * speed;
+    const maxSourceOut = Number.isFinite(safeAssetDur)
+      ? Math.max(minSourceOut, safeAssetDur)
+      : Infinity;
     const newSourceOut = clamp(
       clip.sourceIn + rawDuration * speed,
-      clip.sourceIn + minDuration * speed,
+      minSourceOut,
       maxSourceOut,
     );
     const duration = Math.max(minDuration, (newSourceOut - clip.sourceIn) / speed);
@@ -222,10 +236,13 @@ export function computeEdgeTrim(
     const snapped = snapToFrame(newBoundarySec, f);
     const clampedStart = clamp(snapped, minStart, maxStart);
     const deltaTimeline = clampedStart - clip.startTime;
-    const maxSourceOut = Number.isFinite(safeAssetDur) ? safeAssetDur : Infinity;
+    const minSourceOut = clip.sourceIn + minDuration * speed;
+    const maxSourceOut = Number.isFinite(safeAssetDur)
+      ? Math.max(minSourceOut, safeAssetDur)
+      : Infinity;
     const newSourceOut = clamp(
       clip.sourceOut - deltaTimeline * speed,
-      clip.sourceIn + minDuration * speed,
+      minSourceOut,
       maxSourceOut,
     );
     const duration = Math.max(minDuration, (newSourceOut - clip.sourceIn) / speed);
@@ -239,7 +256,7 @@ export function computeEdgeTrim(
   }
 
   const minEnd = clip.startTime + minDuration;
-  const maxEnd = timelineEnd + clip.sourceIn / speed;
+  const maxEnd = Math.max(minEnd, timelineEnd + clip.sourceIn / speed);
   const snapped = snapToFrame(newBoundarySec, f);
   const clampedEnd = clamp(snapped, minEnd, maxEnd);
   const rawDuration = clampedEnd - clip.startTime;
@@ -299,6 +316,22 @@ function splitKeyframesAt(
         value: boundaryVal,
         easing: prevKf.easing,
       });
+    } else if (before.length > 0) {
+      const prevKf = before[before.length - 1];
+      rightList.push({
+        id: `kf_split_r_${prop}_${Math.round(localSplit * 1000)}`,
+        localTime: 0,
+        value: prevKf.value,
+        easing: prevKf.easing,
+      });
+    } else if (after.length > 0) {
+      const firstKf = after[0];
+      leftList.push({
+        id: `kf_split_l_${prop}_${Math.round(localSplit * 1000)}`,
+        localTime: localSplit,
+        value: firstKf.value,
+        easing: firstKf.easing,
+      });
     }
 
     for (const kf of after) {
@@ -342,7 +375,7 @@ export function computeSplitClip<T extends Clip>(
   const { left: leftKf, right: rightKf } = splitKeyframesAt(clip.keyframes, leftDuration);
 
   if (clip.kind === "video" || clip.kind === "audio") {
-    const speed = clip.speed > 0 ? clip.speed : 1;
+    const speed = Number.isFinite(clip.speed) && clip.speed > 0 ? clip.speed : 1;
     const sourceSpan = leftDuration * speed;
 
     let leftSourceIn: Seconds;
@@ -352,7 +385,7 @@ export function computeSplitClip<T extends Clip>(
 
     if (!clip.reversed) {
       leftSourceIn = clip.sourceIn;
-      leftSourceOut = clip.sourceIn + sourceSpan;
+      leftSourceOut = Math.min(clip.sourceOut, clip.sourceIn + sourceSpan);
       rightSourceIn = leftSourceOut;
       rightSourceOut = clip.sourceOut;
     } else {

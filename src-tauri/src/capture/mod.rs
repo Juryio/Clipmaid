@@ -21,6 +21,41 @@ use crate::capture::wasapi_loopback::WasapiLoopbackPipe;
 use crate::ffmpeg;
 use crate::settings::ClipmaidSettings;
 
+#[cfg(target_os = "windows")]
+pub(super) fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn wake_named_pipe(pipe_path: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_NONE, OPEN_EXISTING,
+    };
+
+    let wide = to_wide_null(pipe_path);
+    unsafe {
+        if let Ok(h) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            HANDLE::default(),
+        ) {
+            if h != INVALID_HANDLE_VALUE {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct DriveInfo {
     pub letter: String,
@@ -198,6 +233,102 @@ fn split_camel_or_digits(input: &str) -> String {
     out
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn round_down_even(val: u32) -> u32 {
+    val & !1
+}
+
+fn escape_ffmpeg_segment_dir(dir: &Path) -> String {
+    dir.to_string_lossy().replace('%', "%%")
+}
+
+fn build_segment_pattern(buffer_dir: &Path) -> PathBuf {
+    PathBuf::from(escape_ffmpeg_segment_dir(buffer_dir)).join("seg_%03d.ts")
+}
+
+fn resolve_non_av1_fallback_codec(
+    preferred_codec: &'static str,
+    available: &[String],
+) -> &'static str {
+    let has = |label: &str| available.iter().any(|e| e == label);
+    match preferred_codec {
+        "av1_amf" => {
+            if has("AMD AMF HEVC") {
+                "hevc_amf"
+            } else if has("AMD AMF") {
+                "h264_amf"
+            } else {
+                "libx264"
+            }
+        }
+        "av1_qsv" => {
+            if has("Intel QuickSync HEVC") {
+                "hevc_qsv"
+            } else if has("Intel QuickSync") {
+                "h264_qsv"
+            } else {
+                "libx264"
+            }
+        }
+        "av1_nvenc" => {
+            if has("NVENC HEVC") {
+                "hevc_nvenc"
+            } else if has("NVENC H.264") {
+                "h264_nvenc"
+            } else {
+                "libx264"
+            }
+        }
+        other if other.starts_with("av1_") => {
+            if has("NVENC HEVC") {
+                "hevc_nvenc"
+            } else if has("NVENC H.264") {
+                "h264_nvenc"
+            } else if has("AMD AMF HEVC") {
+                "hevc_amf"
+            } else if has("AMD AMF") {
+                "h264_amf"
+            } else if has("Intel QuickSync HEVC") {
+                "hevc_qsv"
+            } else if has("Intel QuickSync") {
+                "h264_qsv"
+            } else {
+                "libx264"
+            }
+        }
+        other => other,
+    }
+}
+
 /// Cleans a raw window title or executable stem into a safe, human-readable game folder/file name.
 pub fn normalize_game_name(raw_title: &str, process_name: &str) -> String {
     let mut candidate = raw_title.trim().to_string();
@@ -211,7 +342,7 @@ pub fn normalize_game_name(raw_title: &str, process_name: &str) -> String {
         .filter(|c| !matches!(c, '™' | '®' | '©'))
         .collect();
 
-    // Strip common trailing edition/mode/API suffixes
+    // Strip common trailing edition/mode/API suffixes (UTF-8 char-boundary safe)
     for suffix in [
         " - Multiplayer",
         " - Singleplayer",
@@ -224,10 +355,13 @@ pub fn normalize_game_name(raw_title: &str, process_name: &str) -> String {
         " - DX11",
         " - Vulkan",
     ] {
-        if candidate.len() > suffix.len()
-            && candidate[candidate.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-        {
-            candidate.truncate(candidate.len() - suffix.len());
+        if let Some(start) = candidate.len().checked_sub(suffix.len()) {
+            if start > 0
+                && candidate.is_char_boundary(start)
+                && candidate[start..].eq_ignore_ascii_case(suffix)
+            {
+                candidate.truncate(start);
+            }
         }
     }
 
@@ -282,10 +416,19 @@ pub fn normalize_game_name(raw_title: &str, process_name: &str) -> String {
         || final_name.eq_ignore_ascii_case("Desktop Screen")
         || final_name.eq_ignore_ascii_case("Vollbildanwendung")
     {
-        "Desktop".to_string()
-    } else {
-        final_name
+        return "Desktop".to_string();
     }
+
+    if is_windows_reserved_device_name(&final_name) {
+        final_name = format!("_{final_name}")
+            .chars()
+            .take(48)
+            .collect::<String>()
+            .trim_end_matches(|c: char| c == ' ' || c == '.')
+            .to_string();
+    }
+
+    final_name
 }
 
 /// Resolves the active game name using live foreground detection (fullscreen & windowed),
@@ -361,6 +504,14 @@ impl Drop for ReplayBufferManager {
 
 static CONCAT_MANIFEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+struct SnapshotDirGuard(PathBuf);
+
+impl Drop for SnapshotDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct PreparedClipSave {
     pub manifest_path: PathBuf,
     pub out_path: PathBuf,
@@ -368,6 +519,7 @@ pub struct PreparedClipSave {
     pub game_name: String,
     pub is_game: bool,
     pub audio_roles: Vec<String>,
+    snapshot_dir: Option<SnapshotDirGuard>,
 }
 
 impl ReplayBufferManager {
@@ -411,8 +563,7 @@ impl ReplayBufferManager {
         #[cfg(target_os = "windows")]
         {
             self.is_armed = true;
-            // Always capture continuously while the replay buffer is running
-            self.desktop_capture_enabled = true;
+            self.desktop_capture_enabled = settings.desktop_capture_enabled;
             self.last_settings = Some(settings.clone());
             self.fullscreen_lost_since = None;
             if let Err(err) = self.sync_capture_state() {
@@ -448,28 +599,6 @@ impl ReplayBufferManager {
         self.build_status_snapshot()
     }
 
-    pub fn set_desktop_capture(
-        &mut self,
-        enabled: bool,
-        settings: &ClipmaidSettings,
-    ) -> Result<CaptureStatus, String> {
-        let mode_changed = self.desktop_capture_enabled != enabled;
-        self.desktop_capture_enabled = enabled;
-        self.last_settings = Some(settings.clone());
-        self.fullscreen_lost_since = None;
-
-        if self.is_armed && mode_changed {
-            self.reset_active_session();
-        }
-
-        if self.is_armed {
-            #[cfg(target_os = "windows")]
-            self.sync_capture_state()?;
-        }
-
-        Ok(self.build_status_snapshot())
-    }
-
     pub fn apply_settings(&mut self, settings: &ClipmaidSettings) -> Result<CaptureStatus, String> {
         let max_dur = |s: &ClipmaidSettings| {
             let m = s
@@ -496,7 +625,7 @@ impl ReplayBufferManager {
                 || prev.tracked_audio_apps != settings.tracked_audio_apps
         });
 
-        self.desktop_capture_enabled = true;
+        self.desktop_capture_enabled = settings.desktop_capture_enabled;
         self.last_settings = Some(settings.clone());
 
         if self.is_armed && needs_restart {
@@ -574,18 +703,32 @@ impl ReplayBufferManager {
 
         let epoch = now_epoch_secs();
         let seq = CONCAT_MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let manifest_path = buffer_dir.join(format!("concat_{epoch}_{seq}.txt"));
+        let buffer_root = clips_folder.join(".clipmaid_buffer");
+        let snapshot_dir = buffer_root.join(format!("save_{epoch}_{seq}"));
+        fs::create_dir_all(&snapshot_dir)
+            .map_err(|e| format!("Clip-Snapshot-Ordner konnte nicht erstellt werden: {e}"))?;
+
         let mut manifest_content = String::new();
-        for seg in &selected {
-            let escaped = seg
+        for (idx, seg) in selected.iter().enumerate() {
+            let snap_seg = snapshot_dir.join(format!("seg_{idx:04}.ts"));
+            if let Err(e) = fs::copy(seg, &snap_seg) {
+                let _ = fs::remove_dir_all(&snapshot_dir);
+                return Err(format!(
+                    "Buffer-Segment konnte nicht gesichert werden: {e}"
+                ));
+            }
+            let escaped = snap_seg
                 .to_string_lossy()
                 .replace('\\', "/")
                 .replace('\'', "'\\''");
             manifest_content.push_str(&format!("file '{escaped}'\n"));
         }
 
-        fs::write(&manifest_path, manifest_content.as_bytes())
-            .map_err(|e| format!("Concat-Manifest konnte nicht geschrieben werden: {e}"))?;
+        let manifest_path = snapshot_dir.join(format!("concat_{epoch}_{seq}.txt"));
+        if let Err(e) = fs::write(&manifest_path, manifest_content.as_bytes()) {
+            let _ = fs::remove_dir_all(&snapshot_dir);
+            return Err(format!("Concat-Manifest konnte nicht geschrieben werden: {e}"));
+        }
 
         let out_path = ffmpeg::next_named_media_path(&clips_out_dir, &safe_game, "mp4");
 
@@ -596,6 +739,7 @@ impl ReplayBufferManager {
             game_name,
             is_game,
             audio_roles,
+            snapshot_dir: Some(SnapshotDirGuard(snapshot_dir)),
         })
     }
 
@@ -625,6 +769,9 @@ impl ReplayBufferManager {
         let output = cmd.arg(&prepared.out_path).stdin(Stdio::null()).output();
 
         let _ = fs::remove_file(&prepared.manifest_path);
+        if let Some(ref snapshot_dir) = prepared.snapshot_dir {
+            let _ = fs::remove_dir_all(&snapshot_dir.0);
+        }
 
         let output = output.map_err(|e| format!("FFmpeg concat fehlgeschlagen: {e}"))?;
         if !output.status.success() {
@@ -676,9 +823,7 @@ impl ReplayBufferManager {
             }
             let active_label = detected_game.unwrap_or_else(|| "Desktop".to_string());
             if !alive || region_changed {
-                if alive {
-                    self.cleanup_process_and_buffer();
-                }
+                self.cleanup_process_and_buffer();
                 self.spawn_for_region(&settings, region, Some(active_label))?;
             } else {
                 self.active_game = Some(active_label);
@@ -699,25 +844,22 @@ impl ReplayBufferManager {
                 .get(output_idx)
                 .map(|m| m.id.clone())
                 .unwrap_or_default();
+            let width = round_down_even(app.monitor_width);
+            let height = round_down_even(app.monitor_height);
             let region = CaptureRegion {
                 output_idx,
                 device_name,
                 x: app.monitor_x,
                 y: app.monitor_y,
-                width: app.monitor_width,
-                height: app.monitor_height,
-                label: format!(
-                    "{} ({}×{})",
-                    app.process_name, app.monitor_width, app.monitor_height
-                ),
+                width,
+                height,
+                label: format!("{} ({}×{})", app.process_name, width, height),
             };
             let alive = self.is_child_alive();
             let region_changed = self.active_region.as_ref() != Some(&region);
 
             if !alive || region_changed {
-                if alive {
-                    self.cleanup_process_and_buffer();
-                }
+                self.cleanup_process_and_buffer();
                 self.spawn_for_region(&settings, region, Some(app.title))?;
             } else {
                 self.active_game = Some(app.title);
@@ -728,7 +870,7 @@ impl ReplayBufferManager {
                 self.reset_active_session();
             }
         } else {
-            self.clear_session_fields();
+            self.reset_active_session();
         }
 
         Ok(())
@@ -844,6 +986,7 @@ impl ReplayBufferManager {
                 Ok(None) => true,
                 _ => {
                     self.child = None;
+                    self.cleanup_process_and_buffer();
                     false
                 }
             }
@@ -892,6 +1035,7 @@ pub struct ManualRecorder {
     audio_pipes: Vec<WasapiLoopbackPipe>,
     mic_muted: Arc<AtomicBool>,
     output_path: Option<PathBuf>,
+    log_path: Option<PathBuf>,
     started_at_epoch_secs: Option<u64>,
     active_encoder: String,
     active_audio_roles: Vec<String>,
@@ -919,6 +1063,7 @@ impl ManualRecorder {
             audio_pipes: Vec::new(),
             mic_muted: Arc::new(AtomicBool::new(false)),
             output_path: None,
+            log_path: None,
             started_at_epoch_secs: None,
             active_encoder: String::new(),
             active_audio_roles: Vec::new(),
@@ -937,6 +1082,11 @@ impl ManualRecorder {
                 Ok(None) => true,
                 _ => {
                     self.child = None;
+                    self.hdr_video_pipe = None;
+                    self.audio_pipes.clear();
+                    if let Some(log) = self.log_path.take() {
+                        let _ = fs::remove_file(log);
+                    }
                     false
                 }
             }
@@ -949,6 +1099,9 @@ impl ManualRecorder {
         self.hdr_video_pipe = None;
         self.audio_pipes.clear();
         self.output_path = None;
+        if let Some(log) = self.log_path.take() {
+            let _ = fs::remove_file(log);
+        }
         self.started_at_epoch_secs = None;
         self.active_encoder.clear();
         self.active_audio_roles.clear();
@@ -1029,7 +1182,7 @@ impl ManualRecorder {
             let gop = fps * 2;
             let extra_args = ["-movflags", "+faststart"];
 
-            let (child, hdr_pipe, pipes, codec_used, roles) = spawn_windows_capture_ffmpeg(
+            let spawn_result = spawn_windows_capture_ffmpeg(
                 settings,
                 &region,
                 true,
@@ -1038,12 +1191,20 @@ impl ManualRecorder {
                 &extra_args,
                 &out_path,
                 Arc::clone(&self.mic_muted),
-            )?;
+            );
+            let (child, hdr_pipe, pipes, codec_used, roles) = match spawn_result {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = fs::remove_file(&log_path);
+                    return Err(err);
+                }
+            };
 
             self.child = Some(child);
             self.hdr_video_pipe = hdr_pipe;
             self.audio_pipes = pipes;
             self.output_path = Some(out_path);
+            self.log_path = Some(log_path);
             self.started_at_epoch_secs = Some(epoch);
             self.active_encoder = codec_used;
             self.active_audio_roles = roles;
@@ -1060,6 +1221,7 @@ impl ManualRecorder {
         };
 
         let out_path = self.output_path.take();
+        let log_path = self.log_path.take();
         let roles = std::mem::take(&mut self.active_audio_roles);
         let game_name = self
             .active_game
@@ -1075,20 +1237,39 @@ impl ManualRecorder {
             let _ = stdin.flush();
         }
 
-        // Wait up to 5 seconds (50 * 100ms) for graceful MP4 moov atom finalization
-        for _ in 0..50 {
+        // Wait up to 1.5s for graceful exit on `q\n`; if FFmpeg is blocked on an input pipe,
+        // drop the pipes to signal EOF so FFmpeg can flush and finalize the MP4 moov atom.
+        let mut exited = false;
+        for _ in 0..15 {
             if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
                 break;
             }
             thread::sleep(Duration::from_millis(100));
         }
-        if let Ok(None) = child.try_wait() {
+
+        if !exited {
+            self.hdr_video_pipe = None;
+            self.audio_pipes.clear();
+            for _ in 0..35 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        if !exited {
             let _ = child.kill();
             let _ = child.wait();
         }
 
         self.hdr_video_pipe = None;
         self.audio_pipes.clear();
+        if let Some(log) = log_path {
+            let _ = fs::remove_file(log);
+        }
 
         let path = out_path
             .filter(|p| p.is_file())
@@ -1108,14 +1289,16 @@ fn resolve_selected_monitor_region(selected_monitor_id: &str) -> CaptureRegion {
         .or_else(|| monitors.iter().enumerate().next());
 
     if let Some((idx, m)) = chosen {
+        let width = round_down_even(m.width);
+        let height = round_down_even(m.height);
         CaptureRegion {
             output_idx: idx,
             device_name: m.id.clone(),
             x: m.x,
             y: m.y,
-            width: m.width,
-            height: m.height,
-            label: format!("{} · {}×{}", m.name, m.width, m.height),
+            width,
+            height,
+            label: format!("{} · {}×{}", m.name, width, height),
         }
     } else {
         CaptureRegion {
@@ -1265,11 +1448,6 @@ pub fn query_monitor_hdr_info(device_name: &str) -> MonitorHdrInfo {
     }
 }
 
-/// Detects whether Windows HDR (Advanced Color) is currently enabled on the given GDI display device.
-pub fn is_monitor_hdr_active(device_name: &str) -> bool {
-    query_monitor_hdr_info(device_name).is_hdr
-}
-
 #[cfg(target_os = "windows")]
 fn quality_bitrate_arg(quality: &str) -> &'static str {
     match quality.to_ascii_lowercase().as_str() {
@@ -1300,11 +1478,14 @@ fn spawn_windows_replay_process(
     String,
 > {
     let gop = settings.fps.clamp(15, 120) * segment_seconds;
-    let segment_pattern = buffer_dir.join("seg_%03d.ts");
+    let segment_pattern = build_segment_pattern(buffer_dir);
     let log_path = buffer_dir.join("ffmpeg_capture.log");
+    let keyframe_expr = format!("expr:gte(t,n_forced*{segment_seconds})");
     let seg_time_str = segment_seconds.to_string();
     let seg_wrap_str = segment_wrap.to_string();
     let extra_args = [
+        "-force_key_frames",
+        keyframe_expr.as_str(),
         "-f",
         "segment",
         "-segment_time",
@@ -1352,22 +1533,19 @@ fn spawn_windows_capture_ffmpeg(
     let available = ffmpeg::detect_hardware_encoders();
     let preferred_codec = ffmpeg::map_encoder_label_to_codec(&settings.encoder, &available);
     let target_codec = if !allow_av1 && preferred_codec.starts_with("av1_") {
-        if available.iter().any(|e| e == "NVENC HEVC") {
-            "hevc_nvenc"
-        } else if available.iter().any(|e| e == "NVENC H.264") {
-            "h264_nvenc"
-        } else {
-            "libx264"
-        }
+        resolve_non_av1_fallback_codec(preferred_codec, &available)
     } else {
         preferred_codec
     };
 
+    let region_width = round_down_even(region.width);
+    let region_height = round_down_even(region.height);
     let fps = settings.fps.clamp(15, 120);
     let draw_mouse = if settings.capture_cursor { "1" } else { "0" };
     let bitrate = quality_bitrate_arg(&settings.video_quality);
     let target_height = ffmpeg::parse_target_height(&settings.resolution)
-        .filter(|&h| region.height == 0 || h < region.height);
+        .map(round_down_even)
+        .filter(|&h| h >= 2 && (region_height == 0 || h < region_height));
 
     let start_audio_pipes = |include_mic: bool| -> (Vec<WasapiLoopbackPipe>, Vec<String>) {
         let mut pipes = Vec::new();
@@ -1485,7 +1663,7 @@ fn spawn_windows_capture_ffmpeg(
 
     let hdr_info = query_monitor_hdr_info(&region.device_name);
     let can_use_hdr_pipe =
-        hdr_info.is_hdr && region.width > 0 && region.height > 0 && ffmpeg::supports_ddagrab();
+        hdr_info.is_hdr && region_width > 0 && region_height > 0 && ffmpeg::supports_ddagrab();
 
     let build_and_spawn = |codec: &str,
                            use_ddagrab: bool,
@@ -1504,8 +1682,8 @@ fn spawn_windows_capture_ffmpeg(
         let hdr_video = if use_hdr_pipe {
             Some(hdr_pipe::HdrVideoPipe::start(
                 region.output_idx,
-                region.width,
-                region.height,
+                region_width,
+                region_height,
                 fps,
                 settings.capture_cursor,
                 hdr_info.sdr_white_scale,
@@ -1530,7 +1708,8 @@ fn spawn_windows_capture_ffmpeg(
         let scale_expr = if let Some(h) = target_height {
             format!("scale=-2:{h}:out_color_matrix=bt709:out_range=tv,format=yuv420p")
         } else {
-            "scale=iw:ih:out_color_matrix=bt709:out_range=tv,format=yuv420p".to_string()
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+                .to_string()
         };
 
         let hdr_pipe_path = hdr_video.as_ref().map(|hp| hp.pipe_path.as_str());
@@ -1539,7 +1718,7 @@ fn spawn_windows_capture_ffmpeg(
             .map(|p| (p.ffmpeg_format, p.sample_rate, p.channels, p.pipe_path.as_str()))
             .collect();
         let pipe_input_args =
-            build_raw_pipe_input_args(hdr_pipe_path, region.width, region.height, fps, &audio_specs);
+            build_raw_pipe_input_args(hdr_pipe_path, region_width, region_height, fps, &audio_specs);
 
         if hdr_video.is_some() {
             let hdr_arg_count = 12usize;
@@ -1574,14 +1753,14 @@ fn spawn_windows_capture_ffmpeg(
                 "-draw_mouse",
                 draw_mouse,
             ]);
-            if region.width > 0 && region.height > 0 {
+            if region_width > 0 && region_height > 0 {
                 cmd.args([
                     "-offset_x",
                     &region.x.to_string(),
                     "-offset_y",
                     &region.y.to_string(),
                     "-video_size",
-                    &format!("{}x{}", region.width, region.height),
+                    &format!("{}x{}", region_width, region_height),
                 ]);
             }
             cmd.args(["-i", "desktop"]);
@@ -1701,36 +1880,41 @@ fn spawn_windows_capture_ffmpeg(
     }
 
     for (codec, use_dda, use_hdr_p, use_audio, use_mic) in attempts {
-        if let Ok((mut child, hdr_video, pipes, roles)) =
-            build_and_spawn(codec, use_dda, use_hdr_p, use_audio, use_mic)
-        {
-            let mut exited_early = false;
-            for _ in 0..9 {
-                thread::sleep(Duration::from_millis(50));
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    exited_early = true;
-                    break;
+        match build_and_spawn(codec, use_dda, use_hdr_p, use_audio, use_mic) {
+            Ok((mut child, hdr_video, pipes, roles)) => {
+                let mut exited_early = false;
+                for _ in 0..9 {
+                    thread::sleep(Duration::from_millis(50));
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited_early = true;
+                        break;
+                    }
                 }
-            }
-            if !exited_early {
-                let label = if codec == "libx264" {
-                    "Software (x264)".to_string()
-                } else {
-                    codec.to_string()
-                };
-                return Ok((child, hdr_video, pipes, label, roles));
-            }
-            if let Ok(err_log) = fs::read_to_string(log_path) {
-                let trimmed = err_log.trim();
-                if !trimmed.is_empty() {
-                    eprintln!(
-                        "Clipmaid FFmpeg capture attempt ({codec}, ddagrab={use_dda}, hdr_pipe={use_hdr_p}, audio={use_audio}, mic={use_mic}) exited: {trimmed}"
-                    );
+                if !exited_early {
+                    let label = if codec == "libx264" {
+                        "Software (x264)".to_string()
+                    } else {
+                        codec.to_string()
+                    };
+                    return Ok((child, hdr_video, pipes, label, roles));
                 }
+                if let Ok(err_log) = fs::read_to_string(log_path) {
+                    let trimmed = err_log.trim();
+                    if !trimmed.is_empty() {
+                        eprintln!(
+                            "Clipmaid FFmpeg capture attempt ({codec}, ddagrab={use_dda}, hdr_pipe={use_hdr_p}, audio={use_audio}, mic={use_mic}) exited: {trimmed}"
+                        );
+                    }
+                }
+                // Process exited immediately; drop HDR & audio pipes and try next fallback.
+                drop(hdr_video);
+                drop(pipes);
             }
-            // Process exited immediately; drop HDR & audio pipes and try next fallback.
-            drop(hdr_video);
-            drop(pipes);
+            Err(err) => {
+                eprintln!(
+                    "Clipmaid FFmpeg capture attempt ({codec}, ddagrab={use_dda}, hdr_pipe={use_hdr_p}, audio={use_audio}, mic={use_mic}) failed to spawn: {err}"
+                );
+            }
         }
     }
 
@@ -1795,16 +1979,41 @@ fn cleanup_stale_buffer_root(buffer_root: &Path) {
     }
 
     if let Ok(entries) = fs::read_dir(buffer_root) {
+        let now = SystemTime::now();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with("session_") {
                         let _ = fs::remove_dir_all(&path);
+                    } else if name.starts_with("save_") {
+                        // Clean up orphaned snapshot dirs older than 10 minutes without
+                        // disturbing any in-flight clip save.
+                        let is_stale = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| now.duration_since(t).ok())
+                            .is_some_and(|age| age > Duration::from_secs(600));
+                        if is_stale {
+                            let _ = fs::remove_dir_all(&path);
+                        }
                     }
                 }
             } else if path.extension().and_then(|e| e.to_str()) == Some("ts") {
                 let _ = fs::remove_file(&path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("ffmpeg_manual_") && name.ends_with(".log") {
+                    let is_stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|age| age > Duration::from_secs(6 * 3600));
+                    if is_stale {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
             }
         }
     }
@@ -2150,13 +2359,44 @@ pub fn detect_foreground_app(allow_windowed: bool) -> Option<FullscreenAppInfo> 
             let _ = CloseHandle(handle);
         }
 
-        if allow_windowed && is_ignored_non_game_process(&process_name) {
-            return None;
+        if allow_windowed {
+            if !process_name.is_empty() {
+                if is_ignored_non_game_process(&process_name) {
+                    return None;
+                }
+            } else if !is_fullscreen {
+                // OpenProcess failed (e.g. elevated/anti-cheat game): fall back to window title/class
+                // while still ignoring common non-game Windows/browser/terminal window classes.
+                let is_ignored_class = matches!(
+                    class_name.as_str(),
+                    "CabinetWClass"
+                        | "ExploreWClass"
+                        | "Chrome_WidgetWin_1"
+                        | "MozillaWindowClass"
+                        | "Notepad"
+                        | "ConsoleWindowClass"
+                        | "CASCADIA_HOSTING_WINDOW_CLASS"
+                        | "ApplicationFrameWindow"
+                        | "Windows.UI.Core.CoreWindow"
+                );
+                if is_ignored_class || (title.is_empty() && class_name.is_empty()) {
+                    return None;
+                }
+            }
         }
 
-        title = normalize_game_name(&title, &process_name);
+        let fallback_name = if !process_name.is_empty() {
+            process_name.as_str()
+        } else {
+            class_name.as_str()
+        };
+        title = normalize_game_name(&title, fallback_name);
         if process_name.is_empty() {
-            process_name = title.clone();
+            process_name = if !title.eq_ignore_ascii_case("Desktop") {
+                title.clone()
+            } else {
+                class_name
+            };
         }
 
         Some(FullscreenAppInfo {
@@ -2280,7 +2520,7 @@ pub fn capture_4k_screenshot(settings: &ClipmaidSettings) -> Result<ScreenshotRe
                             "-i",
                             "pipe:0",
                             "-vf",
-                            "scale=3840:2160:flags=lanczos",
+                            "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos",
                             "-frames:v",
                             "1",
                             "-compression_level",
@@ -2347,7 +2587,7 @@ pub fn capture_4k_screenshot(settings: &ClipmaidSettings) -> Result<ScreenshotRe
                     "-i",
                     "desktop",
                     "-vf",
-                    "scale=3840:2160:flags=lanczos",
+                    "scale=3840:2160:force_original_aspect_ratio=decrease:flags=lanczos",
                     "-frames:v",
                     "1",
                     "-compression_level",
@@ -2383,12 +2623,22 @@ pub fn capture_4k_screenshot(settings: &ClipmaidSettings) -> Result<ScreenshotRe
             .unwrap_or("Clipmaid_4K.png")
             .to_string();
 
+        let (out_width, out_height) = if region.width > 0 && region.height > 0 {
+            let scale = (3840.0 / region.width as f64).min(2160.0 / region.height as f64);
+            (
+                ((region.width as f64 * scale).round() as u32).max(1),
+                ((region.height as f64 * scale).round() as u32).max(1),
+            )
+        } else {
+            (3840, 2160)
+        };
+
         Ok(ScreenshotResult {
             file_path: out_path.to_string_lossy().to_string(),
             file_name,
             game: game_name,
-            width: 3840,
-            height: 2160,
+            width: out_width,
+            height: out_height,
             copied_to_clipboard,
         })
     }
@@ -2601,5 +2851,103 @@ mod tests {
         assert!(is_ignored_non_game_process("explorer.exe"));
         assert!(is_ignored_non_game_process("chrome"));
         assert!(!is_ignored_non_game_process("REPO"));
+    }
+
+    #[test]
+    fn normalize_game_name_handles_umlauts_emojis_and_reserved_names() {
+        // Multi-byte UTF-8 where candidate.len() - suffix.len() falls inside a multi-byte char
+        assert_eq!(normalize_game_name("übcdefg", ""), "übcdefg");
+        assert_eq!(normalize_game_name("Straße - DX12", ""), "Straße");
+        assert_eq!(
+            normalize_game_name("Bärenstarke Prüfung (64-bit)", ""),
+            "Bärenstarke Prüfung"
+        );
+        assert_eq!(
+            normalize_game_name("🎮🔥🚀 Über-Spiel (Vulkan)", ""),
+            "🎮🔥🚀 Über-Spiel"
+        );
+        // Truncation at 48 chars must never panic on multi-byte UTF-8
+        let long_unicode = "ÄÖÜß🎮".repeat(20);
+        let normalized_long = normalize_game_name(&long_unicode, "");
+        assert!(normalized_long.chars().count() <= 48);
+
+        // Windows reserved device names must be neutralized
+        for reserved in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "COM9",
+            "LPT1",
+            "LPT9",
+            "con.exe",
+            "COM1.foo bar",
+        ] {
+            let result = normalize_game_name(reserved, "");
+            assert!(
+                !is_windows_reserved_device_name(&result),
+                "expected '{reserved}' to be neutralized, got '{result}'"
+            );
+            assert!(!result.is_empty());
+        }
+        assert_eq!(normalize_game_name("CON", ""), "_CON");
+        assert_eq!(normalize_game_name("con.exe", ""), "_con.exe");
+        assert_eq!(normalize_game_name("COM1.foo bar", ""), "_COM1.foo bar");
+    }
+
+    #[test]
+    fn escapes_percent_in_segment_dir_prefix() {
+        let dir = Path::new(r"C:\Users\100%Gamer\Clips\.clipmaid_buffer\session_1_1");
+        assert_eq!(
+            escape_ffmpeg_segment_dir(dir),
+            r"C:\Users\100%%Gamer\Clips\.clipmaid_buffer\session_1_1"
+        );
+        let pattern = build_segment_pattern(dir);
+        let pattern_str = pattern.to_string_lossy();
+        assert!(pattern_str.contains("100%%Gamer"));
+        assert!(pattern_str.ends_with("seg_%03d.ts"));
+    }
+
+    #[test]
+    fn rounds_capture_dimensions_down_to_even() {
+        assert_eq!(round_down_even(1920), 1920);
+        assert_eq!(round_down_even(1921), 1920);
+        assert_eq!(round_down_even(1365), 1364);
+        assert_eq!(round_down_even(0), 0);
+    }
+
+    #[test]
+    fn av1_non_av1_fallback_supports_nvenc_amf_and_qsv() {
+        let amd = vec!["AMD AMF AV1".into(), "AMD AMF HEVC".into(), "AMD AMF".into()];
+        assert_eq!(resolve_non_av1_fallback_codec("av1_amf", &amd), "hevc_amf");
+        let amd_h264 = vec!["AMD AMF AV1".into(), "AMD AMF".into()];
+        assert_eq!(
+            resolve_non_av1_fallback_codec("av1_amf", &amd_h264),
+            "h264_amf"
+        );
+
+        let intel = vec![
+            "Intel QuickSync AV1".into(),
+            "Intel QuickSync HEVC".into(),
+            "Intel QuickSync".into(),
+        ];
+        assert_eq!(
+            resolve_non_av1_fallback_codec("av1_qsv", &intel),
+            "hevc_qsv"
+        );
+        let intel_h264 = vec!["Intel QuickSync AV1".into(), "Intel QuickSync".into()];
+        assert_eq!(
+            resolve_non_av1_fallback_codec("av1_qsv", &intel_h264),
+            "h264_qsv"
+        );
+
+        let nv = vec!["NVENC AV1".into(), "NVENC HEVC".into()];
+        assert_eq!(
+            resolve_non_av1_fallback_codec("av1_nvenc", &nv),
+            "hevc_nvenc"
+        );
+        assert_eq!(resolve_non_av1_fallback_codec("av1_amf", &[]), "libx264");
     }
 }

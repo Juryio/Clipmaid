@@ -424,6 +424,18 @@ export function AssetToolPanel({
     adjustment: "all",
   });
   const [searchQuery, setSearchQuery] = useState("");
+  const [failedThumbIds, setFailedThumbIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  const markThumbFailed = (id: string) => {
+    setFailedThumbIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  };
 
   const activeSubFilter = subFilterByCategory[category] ?? "all";
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -637,7 +649,7 @@ export function AssetToolPanel({
       {/* Search & Sub-Navigation */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-rule bg-editor-panel px-2.5 py-2">
         <div className="flex items-center gap-1.5">
-          <div className="relative flex-1">
+          <div className="relative min-w-0 flex-1">
             <Search
               className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted"
               aria-hidden="true"
@@ -725,10 +737,13 @@ export function AssetToolPanel({
                       className="group relative flex cursor-grab flex-col border border-rule bg-editor-bg transition-colors hover:border-editor-accent-blue"
                     >
                       <div className="relative flex h-16 items-center justify-center overflow-hidden bg-editor-panel-2">
-                        {asset.kind === "image" && asset.assetUrl ? (
+                        {asset.kind === "image" &&
+                        asset.assetUrl &&
+                        !failedThumbIds.has(`asset:${asset.id}`) ? (
                           <img
                             src={asset.assetUrl}
                             alt={asset.name}
+                            onError={() => markThumbFailed(`asset:${asset.id}`)}
                             className="h-full w-full object-cover"
                             draggable={false}
                           />
@@ -788,10 +803,11 @@ export function AssetToolPanel({
                       className="group relative flex cursor-grab flex-col border border-rule bg-editor-bg transition-colors hover:border-editor-accent"
                     >
                       <div className="relative flex h-16 items-center justify-center overflow-hidden bg-editor-panel-2">
-                        {clip.thumbnailUrl ? (
+                        {clip.thumbnailUrl && !failedThumbIds.has(`clip:${clip.id}`) ? (
                           <img
                             src={clip.thumbnailUrl}
                             alt={clip.title}
+                            onError={() => markThumbFailed(`clip:${clip.id}`)}
                             className="h-full w-full object-cover"
                             draggable={false}
                           />

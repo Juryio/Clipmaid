@@ -1,5 +1,5 @@
 import { evaluateClipTransform } from "../../editor/keyframes";
-import { clampTransitionDuration } from "../../editor/math";
+import { clamp, clampTransitionDuration } from "../../editor/math";
 import type {
   AdjustmentClip,
   Clip,
@@ -137,8 +137,17 @@ const PRESET_FILTERS: Record<StudioFilterPresetId, FilterCoefficients> = {
   },
 };
 
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
+function clampNormalizedCrop(crop: ClipTransform["crop"]): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} {
+  const x = clamp(crop.x, 0, 0.99);
+  const y = clamp(crop.y, 0, 0.99);
+  const width = clamp(crop.width, 0.01, 1 - x);
+  const height = clamp(crop.height, 0.01, 1 - y);
+  return { x, y, width, height };
 }
 
 function easeOutCubic(t: number): number {
@@ -481,6 +490,10 @@ export function renderTextLayerToContext(
 
     if (strokeWidthPx > 0.1) {
       ctx.save();
+      ctx.shadowColor = "transparent";
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 0;
       ctx.lineJoin = "round";
       ctx.miterLimit = 2;
       ctx.lineWidth = strokeWidthPx * 2;
@@ -543,8 +556,9 @@ export function computeClipBoundingBox(
     baseW = Math.max(24, metrics.boxWidth);
     baseH = Math.max(24, metrics.boxHeight);
   } else {
-    const croppedW = Math.max(1, sourceWidth * clamp(t.crop.width, 0.01, 1));
-    const croppedH = Math.max(1, sourceHeight * clamp(t.crop.height, 0.01, 1));
+    const crop = clampNormalizedCrop(t.crop);
+    const croppedW = Math.max(1, sourceWidth * crop.width);
+    const croppedH = Math.max(1, sourceHeight * crop.height);
     const contained = computeContainedSize(croppedW, croppedH, canvasW, canvasH);
     baseW = contained.width;
     baseH = contained.height;
@@ -622,11 +636,24 @@ function findActiveTransitionForTrack(
   track: Track,
   playheadSec: number,
 ): ActiveTransitionState | null {
+  const orderedClips = track.clipIds
+    .map((id) => project.clips[id])
+    .filter((c): c is Clip => Boolean(c) && c.trackId === track.id)
+    .sort((a, b) => a.startTime - b.startTime || a.id.localeCompare(b.id));
+
   for (const transition of Object.values(project.transitions)) {
     if (transition.trackId !== track.id) continue;
     const leftClip = project.clips[transition.leftClipId];
     const rightClip = project.clips[transition.rightClipId];
     if (!leftClip || !rightClip) continue;
+    if (leftClip.trackId !== track.id || rightClip.trackId !== track.id) continue;
+
+    const leftIdx = orderedClips.findIndex((c) => c.id === leftClip.id);
+    if (leftIdx < 0 || leftIdx + 1 >= orderedClips.length) continue;
+    if (orderedClips[leftIdx + 1].id !== rightClip.id) continue;
+
+    const seam = leftClip.startTime + leftClip.duration;
+    if (Math.abs(rightClip.startTime - seam) > 0.05) continue;
 
     const clampedDur = clampTransitionDuration(
       transition.durationSec,
@@ -635,7 +662,6 @@ function findActiveTransitionForTrack(
     );
     if (clampedDur <= 0.001) continue;
 
-    const seam = leftClip.startTime + leftClip.duration;
     const winStart = seam - clampedDur / 2;
     const winEnd = seam + clampedDur / 2;
     if (playheadSec >= winStart && playheadSec <= winEnd) {
@@ -656,6 +682,17 @@ export class CanvasCompositor {
   private scratchA: HTMLCanvasElement | OffscreenCanvas | null = null;
   private scratchB: HTMLCanvasElement | OffscreenCanvas | null = null;
   private scratchAdj: HTMLCanvasElement | OffscreenCanvas | null = null;
+
+  dispose(): void {
+    for (const key of ["scratchA", "scratchB", "scratchAdj"] as const) {
+      const canvas = this[key];
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+        this[key] = null;
+      }
+    }
+  }
 
   private ensureScratch(
     slot: "a" | "b" | "adj",
@@ -692,15 +729,12 @@ export class CanvasCompositor {
     const alpha = clamp(t.opacity / 100, 0, 1);
     if (alpha <= 0.001) return;
 
-    const cropX = clamp(t.crop.x, 0, 0.99);
-    const cropY = clamp(t.crop.y, 0, 0.99);
-    const cropW = clamp(t.crop.width, 0.01, 1 - cropX);
-    const cropH = clamp(t.crop.height, 0.01, 1 - cropY);
+    const crop = clampNormalizedCrop(t.crop);
 
-    const sx = cropX * sourceWidth;
-    const sy = cropY * sourceHeight;
-    const sw = cropW * sourceWidth;
-    const sh = cropH * sourceHeight;
+    const sx = crop.x * sourceWidth;
+    const sy = crop.y * sourceHeight;
+    const sw = crop.width * sourceWidth;
+    const sh = crop.height * sourceHeight;
 
     const baseSize = computeContainedSize(sw, sh, canvasW, canvasH);
     const drawW = baseSize.width;
@@ -829,10 +863,11 @@ export class CanvasCompositor {
     ctx.save();
     switch (type) {
       case "dissolve": {
+        // Draw incoming at full opacity, then outgoing at (1 - p) to avoid 25% background bleed at midpoint.
+        ctx.globalAlpha = 1;
+        ctx.drawImage(canvasB as CanvasImageSource, 0, 0);
         ctx.globalAlpha = 1 - p;
         ctx.drawImage(canvasA as CanvasImageSource, 0, 0);
-        ctx.globalAlpha = p;
-        ctx.drawImage(canvasB as CanvasImageSource, 0, 0);
         break;
       }
       case "fadeblack": {

@@ -121,7 +121,9 @@ export function DetailsInspector({
   onSaveClipDetails,
 }: DetailsInspectorProps) {
   const draftProjectRef = useRef<ProjectState>(project);
-  draftProjectRef.current = project;
+  useEffect(() => {
+    draftProjectRef.current = project;
+  }, [project]);
 
   const selectedTransition = viewport.selectedTransitionId
     ? project.transitions[viewport.selectedTransitionId]
@@ -147,11 +149,10 @@ export function DetailsInspector({
 
   const [activeTab, setActiveTab] = useState<InspectorTabId>("video");
 
-  useEffect(() => {
-    if (availableTabs.length > 0 && !availableTabs.includes(activeTab)) {
-      setActiveTab(availableTabs[0]);
-    }
-  }, [activeTab, availableTabs]);
+  const effectiveTab: InspectorTabId =
+    availableTabs.length > 0 && !availableTabs.includes(activeTab)
+      ? availableTabs[0]
+      : activeTab;
 
   const previewUpdate = (updater: (curr: ProjectState) => ProjectState) => {
     const next = updater(draftProjectRef.current);
@@ -215,11 +216,17 @@ export function DetailsInspector({
     project.tracks["V1"] ??
     Object.values(project.tracks).find((t) => t.role === "main");
 
+  const unlockedSelectedClips = useMemo(
+    () => selectedClips.filter((c) => !project.tracks[c.trackId]?.locked),
+    [selectedClips, project.tracks],
+  );
+  const allSelectedLocked =
+    selectedClips.length > 1 && unlockedSelectedClips.length === 0;
+
   const handleBatchMuteToggle = () => {
-    const audioTargets = selectedClips.filter(
+    const audioTargets = unlockedSelectedClips.filter(
       (c): c is VideoClip | AudioClip =>
-        (c.kind === "video" || c.kind === "audio") &&
-        !project.tracks[c.trackId]?.locked,
+        c.kind === "video" || c.kind === "audio",
     );
     if (audioTargets.length === 0) return;
 
@@ -240,12 +247,15 @@ export function DetailsInspector({
   };
 
   const handleBatchDelete = (ripple: boolean) => {
-    const ids = selectedClips.map((c) => c.id);
-    const next = deleteClips(draftProjectRef.current, ids, {
+    const ids = unlockedSelectedClips.map((c) => c.id);
+    if (ids.length === 0) return;
+    const prev = draftProjectRef.current;
+    const next = deleteClips(prev, ids, {
       ripple,
       magnet: viewport.magnetEnabled,
       linkage: viewport.linkageEnabled,
     });
+    if (next === prev) return;
     commitDiscreteProject(
       ripple ? "Auswahl Ripple löschen" : "Auswahl löschen",
       next,
@@ -254,7 +264,7 @@ export function DetailsInspector({
   };
 
   const renderMultiSelection = () => {
-    const selectedIds = selectedClips.map((c) => c.id);
+    const unlockedIds = unlockedSelectedClips.map((c) => c.id);
     const minStart = Math.min(...selectedClips.map((c) => c.startTime));
     const maxEnd = Math.max(
       ...selectedClips.map((c) => c.startTime + c.duration),
@@ -269,13 +279,20 @@ export function DetailsInspector({
       {},
     );
 
-    const hasAnyGroup = selectedClips.some((c) => Boolean(c.groupId));
+    const hasAnyUnlockedGroup = unlockedSelectedClips.some((c) =>
+      Boolean(c.groupId),
+    );
     const audioCapable = selectedClips.filter(
       (c): c is VideoClip | AudioClip =>
         c.kind === "video" || c.kind === "audio",
     );
+    const unlockedAudioCapable = unlockedSelectedClips.filter(
+      (c): c is VideoClip | AudioClip =>
+        c.kind === "video" || c.kind === "audio",
+    );
     const allAudioMuted =
-      audioCapable.length > 0 && audioCapable.every((c) => c.audio.muted);
+      unlockedAudioCapable.length > 0 &&
+      unlockedAudioCapable.every((c) => c.audio.muted);
 
     return (
       <div className="divide-y divide-rule">
@@ -316,28 +333,30 @@ export function DetailsInspector({
           <div className="grid grid-cols-1 gap-1.5">
             <button
               type="button"
+              disabled={allSelectedLocked || unlockedIds.length < 2}
               onClick={() =>
                 commitDiscreteProject(
                   "Clips gruppieren",
-                  groupClips(draftProjectRef.current, selectedIds),
+                  groupClips(draftProjectRef.current, unlockedIds),
                 )
               }
-              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-none border border-rule-2 bg-paper px-3 text-xs font-medium text-ink transition-colors hover:border-accent hover:bg-accent-soft"
+              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-none border border-rule-2 bg-paper px-3 text-xs font-medium text-ink transition-colors hover:border-accent hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Group className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
               Gruppieren
             </button>
 
-            {hasAnyGroup && (
+            {hasAnyUnlockedGroup && (
               <button
                 type="button"
+                disabled={allSelectedLocked}
                 onClick={() =>
                   commitDiscreteProject(
                     "Gruppierung aufheben",
-                    ungroupClips(draftProjectRef.current, selectedIds),
+                    ungroupClips(draftProjectRef.current, unlockedIds),
                   )
                 }
-                className="flex h-8 w-full items-center justify-center gap-1.5 rounded-none border border-rule-2 bg-paper px-3 text-xs font-medium text-ink transition-colors hover:bg-paper-3"
+                className="flex h-8 w-full items-center justify-center gap-1.5 rounded-none border border-rule-2 bg-paper px-3 text-xs font-medium text-ink transition-colors hover:bg-paper-3 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Ungroup className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
                 Gruppierung aufheben
@@ -347,8 +366,9 @@ export function DetailsInspector({
             {audioCapable.length > 0 && (
               <button
                 type="button"
+                disabled={unlockedAudioCapable.length === 0}
                 onClick={handleBatchMuteToggle}
-                className={`flex h-8 w-full items-center justify-center gap-1.5 rounded-none border px-3 text-xs font-medium transition-colors ${
+                className={`flex h-8 w-full items-center justify-center gap-1.5 rounded-none border px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                   allAudioMuted
                     ? "border-error bg-error-soft text-error"
                     : "border-rule-2 bg-paper text-ink hover:bg-paper-3"
@@ -366,16 +386,18 @@ export function DetailsInspector({
             <div className="grid grid-cols-2 gap-1.5 pt-1">
               <button
                 type="button"
+                disabled={allSelectedLocked}
                 onClick={() => handleBatchDelete(false)}
-                className="flex h-8 items-center justify-center gap-1 rounded-none border border-error bg-error-soft px-2 text-xs font-medium text-error transition-colors hover:bg-error hover:text-accent-ink"
+                className="flex h-8 items-center justify-center gap-1 rounded-none border border-error bg-error-soft px-2 text-xs font-medium text-error transition-colors hover:bg-error hover:text-accent-ink disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 Löschen
               </button>
               <button
                 type="button"
+                disabled={allSelectedLocked}
                 onClick={() => handleBatchDelete(true)}
-                className="flex h-8 items-center justify-center gap-1 rounded-none border border-error bg-error-soft px-2 text-xs font-medium text-error transition-colors hover:bg-error hover:text-accent-ink"
+                className="flex h-8 items-center justify-center gap-1 rounded-none border border-error bg-error-soft px-2 text-xs font-medium text-error transition-colors hover:bg-error hover:text-accent-ink disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
                 Ripple
@@ -410,7 +432,7 @@ export function DetailsInspector({
           className="flex shrink-0 border-b border-rule bg-paper"
         >
           {availableTabs.map((tabId) => {
-            const active = activeTab === tabId;
+            const active = effectiveTab === tabId;
             return (
               <button
                 key={tabId}
@@ -431,10 +453,14 @@ export function DetailsInspector({
       )}
 
       {/* Locked Track Banner */}
-      {(singleTrackLocked || transitionTrackLocked) && (
+      {(singleTrackLocked || transitionTrackLocked || allSelectedLocked) && (
         <div className="flex shrink-0 items-center gap-1.5 border-b border-warning bg-warning-soft px-3 py-1.5 text-[11px] text-warning">
           <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
-          <span>Spur ist gesperrt. Bearbeitungen sind deaktiviert.</span>
+          <span>
+            {allSelectedLocked
+              ? "Alle ausgewählten Clips liegen auf gesperrten Spuren."
+              : "Spur ist gesperrt. Bearbeitungen sind deaktiviert."}
+          </span>
         </div>
       )}
 
@@ -457,28 +483,31 @@ export function DetailsInspector({
             }
             onCommitTx={commitTx}
             onCancelTx={onCancelTransaction}
-            onChangeType={(type: StudioTransitionType) =>
+            onChangeType={(type: StudioTransitionType) => {
+              const latest = draftProjectRef.current.transitions[selectedTransition.id];
+              if (!latest) return;
               commitDiscreteProject(
                 "Übergangstyp ändern",
                 setTransition(
                   draftProjectRef.current,
-                  selectedTransition.trackId,
-                  selectedTransition.leftClipId,
-                  selectedTransition.rightClipId,
+                  latest.trackId,
+                  latest.leftClipId,
+                  latest.rightClipId,
                   type,
-                  selectedTransition.durationSec,
+                  latest.durationSec,
                 ),
-              )
-            }
+              );
+            }}
             onApplyToAllV1={() => {
-              if (!mainTrack) return;
+              const latest = draftProjectRef.current.transitions[selectedTransition.id];
+              if (!mainTrack || !latest) return;
               commitDiscreteProject(
                 "Übergang auf alle V1-Schnitte anwenden",
                 applyTransitionToAll(
                   draftProjectRef.current,
                   mainTrack.id,
-                  selectedTransition.type,
-                  selectedTransition.durationSec,
+                  latest.type,
+                  latest.durationSec,
                 ),
               );
             }}
@@ -494,7 +523,7 @@ export function DetailsInspector({
           renderMultiSelection()
         ) : singleClip ? (
           <>
-            {(activeTab === "video" || activeTab === "transform") &&
+            {(effectiveTab === "video" || effectiveTab === "transform") &&
               (singleClip.kind === "video" ||
                 singleClip.kind === "image" ||
                 singleClip.kind === "freeze" ||
@@ -520,7 +549,7 @@ export function DetailsInspector({
                 />
               )}
 
-            {activeTab === "audio" &&
+            {effectiveTab === "audio" &&
               (singleClip.kind === "video" || singleClip.kind === "audio") && (
                 <AudioTab
                   clip={singleClip}
@@ -552,7 +581,7 @@ export function DetailsInspector({
                 />
               )}
 
-            {activeTab === "speed" &&
+            {effectiveTab === "speed" &&
               (singleClip.kind === "video" || singleClip.kind === "audio") && (
                 <SpeedTab
                   clip={singleClip}
@@ -584,12 +613,13 @@ export function DetailsInspector({
                 />
               )}
 
-            {activeTab === "adjust" &&
+            {effectiveTab === "adjust" &&
               (singleClip.kind === "video" ||
                 singleClip.kind === "image" ||
                 singleClip.kind === "freeze" ||
                 singleClip.kind === "adjustment") && (
                 <AdjustTab
+                  key={singleClip.id}
                   clip={singleClip}
                   disabled={singleTrackLocked}
                   onBeginTx={onBeginTransaction}
@@ -604,8 +634,9 @@ export function DetailsInspector({
                 />
               )}
 
-            {activeTab === "text" && singleClip.kind === "text" && (
+            {effectiveTab === "text" && singleClip.kind === "text" && (
               <TextTab
+                key={singleClip.id}
                 clip={singleClip}
                 disabled={singleTrackLocked}
                 onBeginTx={onBeginTransaction}

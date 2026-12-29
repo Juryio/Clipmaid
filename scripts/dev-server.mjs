@@ -8,94 +8,104 @@ const DEV_PORT = 1420;
 const PORT_WAIT_TIMEOUT_MS = 1500;
 const PORT_POLL_INTERVAL_MS = 150;
 const ALLOWED_STALE_PROCESS_NAMES = new Set(["node", "esbuild"]);
-const NON_LISTENING_TCP_STATES = new Set([
-  "ESTABLISHED",
-  "TIME_WAIT",
-  "CLOSE_WAIT",
-  "SYN_SENT",
-  "SYN_RECEIVED",
-  "FIN_WAIT_1",
-  "FIN_WAIT_2",
-  "LAST_ACK",
-  "CLOSING",
-  "BOUND",
-]);
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
+const normalizedRepoRoot = repoRoot.replace(/\\/g, "/").toLowerCase();
 const viteBin = path.join(repoRoot, "node_modules", "vite", "bin", "vite.js");
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getListeningPidsWindows(port) {
-  let output = "";
-  try {
-    output = execFileSync("netstat", ["-ano", "-p", "tcp"], {
-      encoding: "utf8",
-      windowsHide: true,
-    });
-  } catch {
-    return [];
-  }
-
-  const pids = new Set();
-  const portSuffix = `:${port}`;
-
-  for (const rawLine of output.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-
-    const cols = line.split(/\s+/);
-    if (cols.length < 5) continue;
-    if (cols[0].toUpperCase() !== "TCP") continue;
-
-    const localAddr = cols[1];
-    const remoteAddr = cols[2];
-    const stateUpper = cols[3].toUpperCase();
-    const pid = Number.parseInt(cols[4], 10);
-
-    if (!localAddr.endsWith(portSuffix)) continue;
-    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
-
-    // Match listening state across English ("LISTENING") and localized Windows outputs (e.g. German "ABHÖREN").
-    const isWildcardRemote =
-      remoteAddr === "0.0.0.0:0" || remoteAddr === "[::]:0" || remoteAddr === "*:*";
-    const isListening =
-      stateUpper === "LISTENING" ||
-      stateUpper === "LISTEN" ||
-      stateUpper.startsWith("ABH") ||
-      (isWildcardRemote && !NON_LISTENING_TCP_STATES.has(stateUpper));
-
-    if (isListening) {
-      pids.add(pid);
-    }
-  }
-
-  return [...pids];
+function normalizeForMatch(value) {
+  return typeof value === "string" ? value.replace(/\\/g, "/").toLowerCase() : "";
 }
 
-function getWindowsProcessName(pid) {
+function isProcessInWorkspace(procInfo) {
+  if (!procInfo) return false;
+  const execPath = normalizeForMatch(procInfo.ExecutablePath);
+  const cmdLine = normalizeForMatch(procInfo.CommandLine);
+  return (execPath === normalizedRepoRoot || execPath.startsWith(normalizedRepoRoot + "/") || cmdLine.includes(normalizedRepoRoot));
+}
+
+function runPowerShellJson(command) {
   try {
     const output = execFileSync(
       "powershell.exe",
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).ProcessName`,
-      ],
+      ["-NoProfile", "-NonInteractive", "-Command", command],
       {
         encoding: "utf8",
         windowsHide: true,
-        timeout: 3000,
+        timeout: 5000,
       },
-    );
-    const trimmed = output.trim();
-    return trimmed || null;
+    ).trim();
+    if (!output) return [];
+    const parsed = JSON.parse(output);
+    return Array.isArray(parsed) ? parsed : [parsed];
   } catch {
-    return null;
+    return [];
+  }
+}
+
+function getListeningPidsWindows(port) {
+  const safePort = Number.parseInt(String(port), 10);
+  if (!Number.isInteger(safePort) || safePort <= 0 || safePort > 65535) {
+    return [];
+  }
+
+  const rows = runPowerShellJson(
+    `@(Get-NetTCPConnection -LocalPort ${safePort} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique) | ConvertTo-Json -Compress`,
+  );
+
+  const pids = new Set();
+  for (const row of rows) {
+    const pid = Number.parseInt(String(row), 10);
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+      pids.add(pid);
+    }
+  }
+  return [...pids];
+}
+
+function getWindowsProcessInfo(pid) {
+  const safePid = Number.parseInt(String(pid), 10);
+  if (!Number.isInteger(safePid) || safePid <= 0) return null;
+
+  const rows = runPowerShellJson(
+    `Get-CimInstance Win32_Process -Filter "ProcessId=${safePid}" -ErrorAction SilentlyContinue | Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress`,
+  );
+  return rows[0] ?? null;
+}
+
+function cleanupWorkspaceClipmaidProcesses() {
+  const rows = runPowerShellJson(
+    `@(Get-CimInstance Win32_Process -Filter "Name='clipmaid.exe'" -ErrorAction SilentlyContinue | Select-Object ProcessId,Name,ExecutablePath,CommandLine) | ConvertTo-Json -Compress`,
+  );
+
+  for (const proc of rows) {
+    const pid = Number.parseInt(String(proc?.ProcessId), 10);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+
+    if (!isProcessInWorkspace(proc)) {
+      console.warn(
+        `[dev-server] Leaving clipmaid.exe (PID ${pid}) running because it does not belong to this workspace.`,
+      );
+      continue;
+    }
+
+    try {
+      process.kill(pid);
+      console.log(
+        `[dev-server] Terminated workspace clipmaid.exe (PID ${pid}).`,
+      );
+    } catch (err) {
+      if (err && typeof err === "object" && err.code !== "ESRCH") {
+        console.warn(
+          `[dev-server] Failed to terminate clipmaid.exe (PID ${pid}): ${err.message}`,
+        );
+      }
+    }
   }
 }
 
@@ -138,11 +148,12 @@ async function cleanupStaleWindowsDevServer(port) {
   let terminatedAny = false;
 
   for (const pid of pids) {
-    const processName = getWindowsProcessName(pid);
-    if (!processName) {
+    const procInfo = getWindowsProcessInfo(pid);
+    if (!procInfo?.Name) {
       continue;
     }
 
+    const processName = String(procInfo.Name);
     const normalized = processName.toLowerCase().replace(/\.exe$/, "");
     if (!ALLOWED_STALE_PROCESS_NAMES.has(normalized)) {
       console.warn(
@@ -151,16 +162,23 @@ async function cleanupStaleWindowsDevServer(port) {
       continue;
     }
 
+    if (!isProcessInWorkspace(procInfo)) {
+      console.warn(
+        `[dev-server] Port ${port} is held by "${processName}" (PID ${pid}) outside this workspace; leaving unrelated process untouched.`,
+      );
+      continue;
+    }
+
     try {
       process.kill(pid);
       terminatedAny = true;
       console.log(
-        `[dev-server] Terminated stale ${processName}.exe (PID ${pid}) holding port ${port}.`,
+        `[dev-server] Terminated stale workspace ${normalized}.exe (PID ${pid}) holding port ${port}.`,
       );
     } catch (err) {
       if (err && typeof err === "object" && err.code !== "ESRCH") {
         console.warn(
-          `[dev-server] Failed to terminate ${processName}.exe (PID ${pid}): ${err.message}`,
+          `[dev-server] Failed to terminate ${normalized}.exe (PID ${pid}): ${err.message}`,
         );
       }
     }
@@ -186,14 +204,7 @@ async function main() {
   }
 
   if (process.platform === "win32") {
-    try {
-      execFileSync("taskkill", ["/F", "/IM", "clipmaid.exe"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-    } catch {
-      // Ignore when clipmaid.exe is not running
-    }
+    cleanupWorkspaceClipmaidProcesses();
     await cleanupStaleWindowsDevServer(DEV_PORT);
   }
 

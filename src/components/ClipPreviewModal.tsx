@@ -19,16 +19,27 @@ export function ClipPreviewModal({
 }: ClipPreviewModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRefs = useRef<(HTMLAudioElement | null)[]>([]);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
   const [audioTrackUrls, setAudioTrackUrls] = useState<string[]>([]);
 
   useEffect(() => {
+    lastFocusedRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    closeBtnRef.current?.focus();
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      lastFocusedRef.current?.focus();
+    };
   }, [onClose]);
 
   useEffect(() => {
@@ -111,6 +122,8 @@ export function ClipPreviewModal({
     video.addEventListener("play", syncTimeAndPlay);
     video.addEventListener("playing", syncTimeAndPlay);
     video.addEventListener("pause", handlePause);
+    video.addEventListener("waiting", handlePause);
+    video.addEventListener("stalled", handlePause);
     video.addEventListener("ended", handlePause);
     video.addEventListener("seeked", handleSeeked);
     video.addEventListener("volumechange", syncVolume);
@@ -124,6 +137,8 @@ export function ClipPreviewModal({
       video.removeEventListener("play", syncTimeAndPlay);
       video.removeEventListener("playing", syncTimeAndPlay);
       video.removeEventListener("pause", handlePause);
+      video.removeEventListener("waiting", handlePause);
+      video.removeEventListener("stalled", handlePause);
       video.removeEventListener("ended", handlePause);
       video.removeEventListener("seeked", handleSeeked);
       video.removeEventListener("volumechange", syncVolume);
@@ -157,6 +172,7 @@ export function ClipPreviewModal({
             </p>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label="Vorschau schließen"

@@ -49,6 +49,7 @@ pub struct AppState {
     pub hotkeys: Arc<Mutex<HotkeysManager>>,
     pub autoclip: Arc<Mutex<AutoClipManager>>,
     pub streamdeck: Arc<Mutex<crate::streamdeck::StreamDeckServer>>,
+    pub pending_bookmarks: Arc<Mutex<Vec<u64>>>,
     pub cache_dir: Arc<Mutex<PathBuf>>,
     pub allowed_media_paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -64,6 +65,7 @@ impl Default for AppState {
             hotkeys: Arc::new(Mutex::new(HotkeysManager::new())),
             autoclip: Arc::new(Mutex::new(AutoClipManager::new())),
             streamdeck: Arc::new(Mutex::new(crate::streamdeck::StreamDeckServer::new())),
+            pending_bookmarks: Arc::new(Mutex::new(Vec::new())),
             cache_dir: Arc::new(Mutex::new(
                 std::env::temp_dir().join("clipmaid_editor"),
             )),
@@ -115,6 +117,7 @@ pub struct ClipRecord {
     pub audio_track_roles: Vec<String>,
     pub track_volumes: HashMap<String, u32>,
     pub track_mutes: HashMap<String, bool>,
+    pub bookmarks: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -135,6 +138,8 @@ pub struct UpdateClipMetadataRequest {
     pub mic_muted: Option<bool>,
     pub track_volumes: Option<HashMap<String, u32>>,
     pub track_mutes: Option<HashMap<String, bool>>,
+    #[serde(default)]
+    pub bookmarks: Option<Vec<f64>>,
 }
 
 fn default_volume_pct() -> u32 {
@@ -398,6 +403,240 @@ fn validate_clip_path(file_path: &str, clips_folder: &str) -> Result<PathBuf, St
     Ok(target)
 }
 
+fn is_unc_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with(r"\\?\unc\")
+        || lower.starts_with("//?/unc/")
+        || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\"))
+        || (s.starts_with("//") && !s.starts_with("//?/") && !s.starts_with("//./"))
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
+fn is_supported_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac"
+            )
+        })
+}
+
+fn validate_custom_sound_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let path = PathBuf::from(trimmed);
+    if is_unc_path(&path) {
+        return Err("UNC-Netzwerkpfade sind für benutzerdefinierte Sounds nicht erlaubt.".to_string());
+    }
+    if !is_supported_audio_file(&path) {
+        return Err("Nur lokale Audiodateien (wav, mp3, ogg, flac, m4a, aac) sind erlaubt.".to_string());
+    }
+    if !path.is_file() {
+        return Err("Benutzerdefinierte Sound-Datei wurde nicht gefunden.".to_string());
+    }
+    let canon = fs::canonicalize(&path)
+        .map_err(|_| "Benutzerdefinierte Sound-Datei konnte nicht aufgelöst werden.".to_string())?;
+    if is_unc_path(&canon) {
+        return Err("UNC-Netzwerkpfade sind für benutzerdefinierte Sounds nicht erlaubt.".to_string());
+    }
+    Ok(strip_windows_verbatim_prefix(&canon).replace('\\', "/"))
+}
+
+const MAX_OVERLAY_PNG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EDITOR_PROJECT_BYTES: usize = 16 * 1024 * 1024;
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn validate_png_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("PNG payload is empty".to_string());
+    }
+    if bytes.len() > MAX_OVERLAY_PNG_BYTES {
+        return Err(format!(
+            "PNG payload exceeds maximum allowed size ({MAX_OVERLAY_PNG_BYTES} bytes)"
+        ));
+    }
+    if bytes.len() < PNG_MAGIC.len() || bytes[..PNG_MAGIC.len()] != PNG_MAGIC {
+        return Err("Invalid PNG header signature".to_string());
+    }
+    Ok(())
+}
+
+fn validate_editor_project_json(project_json: &str) -> Result<(), String> {
+    if project_json.is_empty() {
+        return Err("Editor project payload is empty".to_string());
+    }
+    if project_json.len() > MAX_EDITOR_PROJECT_BYTES {
+        return Err(format!(
+            "Editor project exceeds maximum allowed size ({MAX_EDITOR_PROJECT_BYTES} bytes)"
+        ));
+    }
+    Ok(())
+}
+
+const EDITOR_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const EDITOR_CACHE_MAX_AGE_SECS: u64 = 14 * 86_400;
+const OVERLAY_PNG_MAX_AGE_SECS: u64 = 3_600;
+const CACHE_PRUNE_INTERVAL_SECS: u64 = 600;
+static LAST_CACHE_PRUNE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn collect_cache_files_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64, SystemTime)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if path != root {
+                collect_cache_files_recursive(root, &path, out);
+            }
+        } else if file_type.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                out.push((path, meta.len(), modified));
+            }
+        }
+    }
+}
+
+fn remove_empty_cache_subdirs(root: &Path, dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() && !ft.is_symlink() {
+            remove_empty_cache_subdirs(root, &path);
+            if path != root {
+                let _ = fs::remove_dir(&path);
+            }
+        }
+    }
+}
+
+/// Prunes stale overlays, age-expired files, and enforces a bounded LRU size cap
+/// on `<app_cache_dir>/clipmaid_editor`.
+pub fn prune_editor_cache(
+    cache_dir: &Path,
+    max_bytes: u64,
+    max_age_secs: u64,
+    evict_all_overlays: bool,
+) -> (usize, u64) {
+    if !cache_dir.is_dir() {
+        return (0, 0);
+    }
+
+    let now = SystemTime::now();
+    let max_age = std::time::Duration::from_secs(max_age_secs);
+    let overlay_max_age = std::time::Duration::from_secs(OVERLAY_PNG_MAX_AGE_SECS);
+    let mut files = Vec::new();
+    collect_cache_files_recursive(cache_dir, cache_dir, &mut files);
+
+    let mut removed_count = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut remaining = Vec::with_capacity(files.len());
+
+    for (path, size, modified) in files {
+        let age = now.duration_since(modified).unwrap_or_default();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let in_overlays = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("overlays"));
+        let is_overlay_png = (in_overlays || file_name.starts_with("overlay_"))
+            && file_name.ends_with(".png");
+
+        let should_evict = (is_overlay_png && (evict_all_overlays || age > overlay_max_age))
+            || age > max_age;
+
+        if should_evict {
+            if fs::remove_file(&path).is_ok() {
+                removed_count += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+            }
+        } else {
+            remaining.push((path, size, modified));
+        }
+    }
+
+    let mut total_bytes: u64 = remaining.iter().map(|(_, s, _)| *s).sum();
+    if total_bytes > max_bytes {
+        // Oldest first (LRU eviction by modification time).
+        remaining.sort_by_key(|(_, _, m)| *m);
+        for (path, size, _) in remaining {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(size);
+                removed_count += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+            }
+        }
+    }
+
+    remove_empty_cache_subdirs(cache_dir, cache_dir);
+    (removed_count, freed_bytes)
+}
+
+fn maybe_prune_editor_cache(cache_dir: &Path) {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST_CACHE_PRUNE_EPOCH.load(Ordering::Relaxed);
+    let is_first_run = last == 0;
+    if !is_first_run && now_secs.saturating_sub(last) < CACHE_PRUNE_INTERVAL_SECS {
+        return;
+    }
+    if LAST_CACHE_PRUNE_EPOCH
+        .compare_exchange(last, now_secs.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let _ = prune_editor_cache(
+            cache_dir,
+            EDITOR_CACHE_MAX_BYTES,
+            EDITOR_CACHE_MAX_AGE_SECS,
+            is_first_run,
+        );
+    }
+}
+
 pub fn validate_media_path(
     file_path: &str,
     clips_folder: &str,
@@ -405,18 +644,26 @@ pub fn validate_media_path(
     cache_dir: &Path,
 ) -> Result<PathBuf, String> {
     let target = PathBuf::from(file_path);
+    let raw_is_unc = is_unc_path(&target);
     if !target.is_file() {
         return Err("Mediendatei wurde nicht gefunden.".to_string());
     }
     let canon_target = fs::canonicalize(&target)
         .map_err(|_| "Mediendatei konnte nicht aufgelöst werden.".to_string())?;
+    let is_allowed_explicit = allowed_media_paths.contains(&canon_target);
+    let is_in_clips_folder = !clips_folder.trim().is_empty()
+        && is_path_within_folder(&canon_target, Path::new(clips_folder));
+    let is_in_cache = is_path_within_folder(&canon_target, cache_dir);
 
-    if (!clips_folder.trim().is_empty()
-        && is_path_within_folder(&canon_target, Path::new(clips_folder)))
-        || is_path_within_folder(&canon_target, cache_dir)
-        || allowed_media_paths.contains(&canon_target)
-    {
+    if is_allowed_explicit || is_in_clips_folder || is_in_cache {
         return Ok(canon_target);
+    }
+
+    if raw_is_unc || is_unc_path(&canon_target) {
+        return Err(
+            "Sicherheitsprüfung fehlgeschlagen: UNC-Netzwerkpfade müssen über den Dateidialog ausgewählt werden."
+                .to_string(),
+        );
     }
 
     Err(
@@ -534,19 +781,55 @@ fn probe_media_file_info(
     })
 }
 
+fn is_cached_asset_for_stem(file_name: &str, stem: &str) -> bool {
+    let Some(rest) = file_name
+        .strip_prefix(stem)
+        .and_then(|s| s.strip_prefix('_'))
+    else {
+        return false;
+    };
+    let Some((size_part, after_size)) = rest.split_once('_') else {
+        return false;
+    };
+    if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let digit_len = after_size
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_len == 0 {
+        return false;
+    }
+    let suffix = &after_size[digit_len..];
+    if suffix == ".jpg" {
+        return true;
+    }
+    if let Some(strip_rest) = suffix
+        .strip_prefix("_strip_")
+        .and_then(|s| s.strip_suffix(".jpg"))
+    {
+        return !strip_rest.is_empty() && strip_rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(audio_rest) = suffix
+        .strip_prefix("_a")
+        .and_then(|s| s.strip_suffix("_v2.m4a"))
+    {
+        return !audio_rest.is_empty() && audio_rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 fn remove_cached_thumbnails_for(video_path: &Path, thumb_dir: &Path) {
     let exact = ffmpeg::cached_thumbnail_path(video_path, thumb_dir);
     let _ = fs::remove_file(exact);
 
     if let Some(stem) = video_path.file_stem().and_then(|s| s.to_str()) {
-        let prefix = format!("{stem}_");
         if let Ok(entries) = fs::read_dir(thumb_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with(&prefix)
-                        && (name.ends_with(".jpg") || name.ends_with(".m4a"))
-                    {
+                    if is_cached_asset_for_stem(name, stem) {
                         let _ = fs::remove_file(p);
                     }
                 }
@@ -703,6 +986,9 @@ fn build_clip_record(
         track_mutes: user_meta
             .map(|m| m.track_mutes.clone())
             .unwrap_or_default(),
+        bookmarks: user_meta
+            .map(|m| m.bookmarks.clone())
+            .unwrap_or_default(),
     };
 
     Some((record, new_probe_entry))
@@ -784,7 +1070,7 @@ fn apply_windows_autostart(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn move_file_safe(src: &Path, dst: &Path) -> Result<(), String> {
+fn move_file_safe(src: &Path, dst: &Path) -> Result<PathBuf, String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -819,7 +1105,7 @@ fn move_file_safe(src: &Path, dst: &Path) -> Result<(), String> {
     }
 
     if fs::rename(src, &target).is_ok() {
-        return Ok(());
+        return Ok(target);
     }
 
     // Cross-drive fallback: copy, verify size, then remove source
@@ -849,14 +1135,18 @@ fn move_file_safe(src: &Path, dst: &Path) -> Result<(), String> {
             src.display()
         )
     })?;
-    Ok(())
+    Ok(target)
 }
 
-fn move_dir_contents(src_dir: &Path, dst_dir: &Path, skip_dir: &Path) -> Result<usize, String> {
+fn move_dir_contents(
+    src_dir: &Path,
+    dst_dir: &Path,
+    skip_dir: &Path,
+    moved_paths: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
     if !src_dir.is_dir() {
-        return Ok(0);
+        return Ok(());
     }
-    let mut moved = 0usize;
     let skip_key = settings::normalize_metadata_key(skip_dir);
     let entries = fs::read_dir(src_dir)
         .map_err(|e| format!("Ordner '{}' konnte nicht gelesen werden: {e}", src_dir.display()))?;
@@ -877,24 +1167,24 @@ fn move_dir_contents(src_dir: &Path, dst_dir: &Path, skip_dir: &Path) -> Result<
                     target.display()
                 )
             })?;
-            moved += move_dir_contents(&path, &target, skip_dir)?;
+            move_dir_contents(&path, &target, skip_dir, moved_paths)?;
             let _ = fs::remove_dir(&path);
         } else if path.is_file() {
-            move_file_safe(&path, &target)?;
-            moved += 1;
+            let actual_target = move_file_safe(&path, &target)?;
+            moved_paths.push((path, actual_target));
         }
     }
-    Ok(moved)
+    Ok(())
 }
 
-fn migrate_clips_folder(old_dir: &Path, new_dir: &Path) -> Result<usize, String> {
+fn migrate_clips_folder(old_dir: &Path, new_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if !old_dir.is_dir() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let old_key = settings::normalize_metadata_key(old_dir);
     let new_key = settings::normalize_metadata_key(new_dir);
     if old_key == new_key {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     fs::create_dir_all(new_dir).map_err(|e| {
@@ -904,7 +1194,7 @@ fn migrate_clips_folder(old_dir: &Path, new_dir: &Path) -> Result<usize, String>
         )
     })?;
 
-    let mut moved = 0usize;
+    let mut moved_paths = Vec::new();
 
     // 1. Move all Clipmaid-managed subfolders
     for sub in [
@@ -924,7 +1214,7 @@ fn migrate_clips_folder(old_dir: &Path, new_dir: &Path) -> Result<usize, String>
                     dst_sub.display()
                 )
             })?;
-            moved += move_dir_contents(&src_sub, &dst_sub, new_dir)?;
+            move_dir_contents(&src_sub, &dst_sub, new_dir, &mut moved_paths)?;
             let _ = fs::remove_dir(&src_sub);
         }
     }
@@ -935,8 +1225,8 @@ fn migrate_clips_folder(old_dir: &Path, new_dir: &Path) -> Result<usize, String>
             let path = entry.path();
             if path.is_file() && is_supported_video_file(&path) {
                 if let Some(name) = path.file_name() {
-                    move_file_safe(&path, &new_dir.join(name))?;
-                    moved += 1;
+                    let actual_target = move_file_safe(&path, &new_dir.join(name))?;
+                    moved_paths.push((path, actual_target));
                 }
             }
         }
@@ -951,42 +1241,54 @@ fn migrate_clips_folder(old_dir: &Path, new_dir: &Path) -> Result<usize, String>
     // 4. Remove old_dir only if completely empty (never touch unrelated user files)
     let _ = fs::remove_dir(old_dir);
 
-    Ok(moved)
+    Ok(moved_paths)
 }
 
 fn rewrite_store_path_prefixes(
     old_dir: &Path,
     new_dir: &Path,
+    moved_paths: &[(PathBuf, PathBuf)],
     meta: &mut MetadataStore,
     probe_cache: &mut ProbeCacheStore,
 ) {
+    let exact_map: HashMap<String, String> = moved_paths
+        .iter()
+        .map(|(old_p, new_p)| {
+            (
+                settings::normalize_metadata_key(old_p),
+                settings::normalize_metadata_key(new_p),
+            )
+        })
+        .collect();
+
     let old_prefix = settings::normalize_metadata_key(old_dir)
         .trim_end_matches('/')
         .to_string();
     let new_prefix = settings::normalize_metadata_key(new_dir)
         .trim_end_matches('/')
         .to_string();
-    if old_prefix.is_empty() || old_prefix == new_prefix {
-        return;
-    }
     let old_with_slash = format!("{old_prefix}/");
+
+    let map_key = |k: String| -> String {
+        if let Some(new_k) = exact_map.get(&k) {
+            return new_k.clone();
+        }
+        if !old_prefix.is_empty() && old_prefix != new_prefix {
+            if let Some(rest) = k.strip_prefix(&old_with_slash) {
+                return format!("{new_prefix}/{rest}");
+            }
+        }
+        k
+    };
 
     let old_meta = std::mem::take(meta);
     for (k, v) in old_meta {
-        if let Some(rest) = k.strip_prefix(&old_with_slash) {
-            meta.insert(format!("{new_prefix}/{rest}"), v);
-        } else {
-            meta.insert(k, v);
-        }
+        meta.insert(map_key(k), v);
     }
 
     let old_cache = std::mem::take(probe_cache);
     for (k, v) in old_cache {
-        if let Some(rest) = k.strip_prefix(&old_with_slash) {
-            probe_cache.insert(format!("{new_prefix}/{rest}"), v);
-        } else {
-            probe_cache.insert(k, v);
-        }
+        probe_cache.insert(map_key(k), v);
     }
 }
 
@@ -997,12 +1299,14 @@ pub async fn save_settings(
     state: State<'_, AppState>,
 ) -> Result<ClipmaidSettings, String> {
     new_settings.clips_folder = settings::normalize_clipmaid_folder(&new_settings.clips_folder);
-    let old_folder = state
+    new_settings.custom_clip_sound_path =
+        validate_custom_sound_path(&new_settings.custom_clip_sound_path)?;
+    let old_settings = state
         .settings
         .lock()
         .map_err(|_| "Failed to acquire settings lock".to_string())?
-        .clips_folder
         .clone();
+    let old_folder = old_settings.clips_folder.clone();
     let folder_changed = !old_folder.trim().is_empty()
         && settings::normalize_metadata_key(Path::new(&old_folder))
             != settings::normalize_metadata_key(Path::new(&new_settings.clips_folder))
@@ -1029,11 +1333,29 @@ pub async fn save_settings(
         let new_path = PathBuf::from(&new_settings.clips_folder);
         let old_for_move = old_path.clone();
         let new_for_move = new_path.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        let migrate_res = tauri::async_runtime::spawn_blocking(move || {
             migrate_clips_folder(&old_for_move, &new_for_move)
         })
         .await
-        .map_err(|e| format!("Fehler beim Verschieben des Ordners: {e}"))??;
+        .map_err(|e| format!("Fehler beim Verschieben des Ordners: {e}"))
+        .and_then(|r| r);
+
+        let moved_paths = match migrate_res {
+            Ok(paths) => paths,
+            Err(err) => {
+                if was_armed {
+                    let capture_arc = Arc::clone(&state.capture);
+                    let old_for_restart = old_settings.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        if let Ok(mut manager) = capture_arc.lock() {
+                            let _ = manager.start(&old_for_restart);
+                        }
+                    })
+                    .await;
+                }
+                return Err(err);
+            }
+        };
 
         let mut meta_guard = state
             .metadata
@@ -1043,7 +1365,13 @@ pub async fn save_settings(
             .probe_cache
             .lock()
             .map_err(|_| "Failed to acquire probe cache lock".to_string())?;
-        rewrite_store_path_prefixes(&old_path, &new_path, &mut meta_guard, &mut cache_guard);
+        rewrite_store_path_prefixes(
+            &old_path,
+            &new_path,
+            &moved_paths,
+            &mut meta_guard,
+            &mut cache_guard,
+        );
         let _ = settings::save_metadata(&meta_guard);
         let _ = settings::save_probe_cache(&cache_guard);
     }
@@ -1205,12 +1533,14 @@ pub async fn pick_clips_folder(state: State<'_, AppState>) -> Result<Option<Stri
         .clips_folder
         .clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    // Run IFileOpenDialog on a dedicated STA OS thread so it never collides with
+    // an existing MTA apartment on Tokio's blocking thread pool.
+    let handle = std::thread::spawn(move || {
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::ffi::OsStrExt;
             use windows::core::{w, PCWSTR};
-            use windows::Win32::Foundation::{ERROR_CANCELLED, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+            use windows::Win32::Foundation::{ERROR_CANCELLED, S_FALSE, S_OK};
             use windows::Win32::System::Com::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -1220,74 +1550,81 @@ pub async fn pick_clips_folder(state: State<'_, AppState>) -> Result<Option<Stri
                 FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
             };
 
+            struct ComGuard {
+                should_uninit: bool,
+            }
+
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.should_uninit {
+                        unsafe {
+                            CoUninitialize();
+                        }
+                    }
+                }
+            }
+
             unsafe {
                 let hr_init = CoInitializeEx(
                     None,
                     COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
                 );
-                let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
-                if hr_init != S_OK && hr_init != S_FALSE && hr_init != RPC_E_CHANGED_MODE {
+                if hr_init != S_OK && hr_init != S_FALSE {
                     return Err(format!("COM-Initialisierung fehlgeschlagen: {hr_init:?}"));
                 }
+                let _com_guard = ComGuard {
+                    should_uninit: true,
+                };
 
-                let result: Result<Option<String>, String> = (|| {
-                    let dialog: IFileOpenDialog =
-                        CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-                            .map_err(|e| format!("Ordner-Dialog konnte nicht erstellt werden: {e}"))?;
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|e| format!("Ordner-Dialog konnte nicht erstellt werden: {e}"))?;
 
-                    let opts = dialog
-                        .GetOptions()
-                        .map_err(|e| format!("Dialog-Optionen konnten nicht gelesen werden: {e}"))?;
-                    dialog
-                        .SetOptions(
-                            opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
-                        )
-                        .map_err(|e| format!("Dialog-Optionen konnten nicht gesetzt werden: {e}"))?;
-                    dialog
-                        .SetTitle(w!("Speicherort für Clipmaid auswählen"))
-                        .map_err(|e| format!("Dialog-Titel konnte nicht gesetzt werden: {e}"))?;
+                let opts = dialog
+                    .GetOptions()
+                    .map_err(|e| format!("Dialog-Optionen konnten nicht gelesen werden: {e}"))?;
+                dialog
+                    .SetOptions(
+                        opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+                    )
+                    .map_err(|e| format!("Dialog-Optionen konnten nicht gesetzt werden: {e}"))?;
+                dialog
+                    .SetTitle(w!("Speicherort für Clipmaid auswählen"))
+                    .map_err(|e| format!("Dialog-Titel konnte nicht gesetzt werden: {e}"))?;
 
-                    let initial_win = initial.replace('/', "\\");
-                    if !initial_win.is_empty() && Path::new(&initial_win).is_dir() {
-                        let wide: Vec<u16> = std::ffi::OsStr::new(&initial_win)
-                            .encode_wide()
-                            .chain(std::iter::once(0))
-                            .collect();
-                        if let Ok(item) =
-                            SHCreateItemFromParsingName::<_, _, IShellItem>(
-                                PCWSTR(wide.as_ptr()),
-                                None,
-                            )
-                        {
-                            let _ = dialog.SetFolder(&item);
-                        }
+                let initial_win = initial.replace('/', "\\");
+                if !initial_win.is_empty() && Path::new(&initial_win).is_dir() {
+                    let wide: Vec<u16> = std::ffi::OsStr::new(&initial_win)
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                        PCWSTR(wide.as_ptr()),
+                        None,
+                    ) {
+                        let _ = dialog.SetFolder(&item);
                     }
-
-                    match dialog.Show(None) {
-                        Ok(()) => {
-                            let item = dialog
-                                .GetResult()
-                                .map_err(|e| format!("Auswahl konnte nicht gelesen werden: {e}"))?;
-                            let raw_ptr = item
-                                .GetDisplayName(SIGDN_FILESYSPATH)
-                                .map_err(|e| format!("Ordnerpfad nicht lesbar: {e}"))?;
-                            let path_str = raw_ptr.to_string().unwrap_or_default();
-                            CoTaskMemFree(Some(raw_ptr.0 as *const std::ffi::c_void));
-                            if path_str.trim().is_empty() {
-                                Ok(None)
-                            } else {
-                                Ok(Some(settings::normalize_clipmaid_folder(&path_str)))
-                            }
-                        }
-                        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
-                        Err(e) => Err(format!("Ordner-Dialog Fehler: {e}")),
-                    }
-                })();
-
-                if should_uninit {
-                    CoUninitialize();
                 }
-                result
+
+                match dialog.Show(None) {
+                    Ok(()) => {
+                        let item = dialog
+                            .GetResult()
+                            .map_err(|e| format!("Auswahl konnte nicht gelesen werden: {e}"))?;
+                        let raw_ptr = item
+                            .GetDisplayName(SIGDN_FILESYSPATH)
+                            .map_err(|e| format!("Ordnerpfad nicht lesbar: {e}"))?;
+                        let path_str = raw_ptr.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(raw_ptr.0 as *const std::ffi::c_void));
+                        if path_str.trim().is_empty() {
+                            Ok(None)
+                        } else {
+                            Ok(Some(settings::normalize_clipmaid_folder(&path_str)))
+                        }
+                    }
+                    Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
+                    Err(e) => Err(format!("Ordner-Dialog Fehler: {e}")),
+                }
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -1295,6 +1632,12 @@ pub async fn pick_clips_folder(state: State<'_, AppState>) -> Result<Option<Stri
             let _ = initial;
             Ok(None)
         }
+    });
+
+    tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .join()
+            .map_err(|_| "Folder picker thread panicked".to_string())?
     })
     .await
     .map_err(|e| format!("Folder picker failed: {e}"))?
@@ -1466,6 +1809,9 @@ pub fn delete_clip(file_path: String, state: State<'_, AppState>) -> Result<(), 
 
     let clips_dir = PathBuf::from(&clips_folder);
     let target = validate_clip_path(&file_path, &clips_folder)?;
+    if !is_supported_video_file(&target) {
+        return Err("Nur unterstützte Videodateien dürfen gelöscht werden.".to_string());
+    }
 
     fs::remove_file(&target).map_err(|e| format!("Clip konnte nicht gelöscht werden: {e}"))?;
 
@@ -1557,7 +1903,34 @@ pub fn update_clip_metadata(
     request: UpdateClipMetadataRequest,
     state: State<'_, AppState>,
 ) -> Result<ClipUserMetadata, String> {
-    let key = settings::normalize_metadata_key(Path::new(&request.file_path));
+    let clips_folder = state
+        .settings
+        .lock()
+        .map_err(|_| "Failed to acquire settings lock".to_string())?
+        .clips_folder
+        .clone();
+    let target = validate_clip_path(&request.file_path, &clips_folder)?;
+    if !is_supported_video_file(&target) {
+        return Err("Metadaten können nur für unterstützte Videodateien aktualisiert werden.".to_string());
+    }
+
+    if let Some(start) = request.trim_start_sec {
+        if !start.is_finite() || start < 0.0 {
+            return Err("Ungültiger trim_start_sec Wert.".to_string());
+        }
+    }
+    if let Some(end) = request.trim_end_sec {
+        if !end.is_finite() || end < 0.0 {
+            return Err("Ungültiger trim_end_sec Wert.".to_string());
+        }
+    }
+    if let (Some(start), Some(end)) = (request.trim_start_sec, request.trim_end_sec) {
+        if end < start {
+            return Err("trim_end_sec darf nicht kleiner als trim_start_sec sein.".to_string());
+        }
+    }
+
+    let key = settings::normalize_metadata_key(&target);
     let mut meta_guard = state
         .metadata
         .lock()
@@ -1693,6 +2066,14 @@ pub fn update_clip_metadata(
             }
         }
         entry.track_mutes = mutes;
+    }
+    if let Some(bookmarks) = request.bookmarks {
+        let mut cleaned: Vec<f64> = bookmarks
+            .into_iter()
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .collect();
+        cleaned.sort_by(|a, b| a.total_cmp(b));
+        entry.bookmarks = cleaned;
     }
 
     let updated = entry.clone();
@@ -1837,57 +2218,6 @@ pub async fn get_clip_waveform(
 }
 
 #[tauri::command]
-pub async fn get_clip_track_waveforms(
-    file_path: String,
-    track_count: Option<usize>,
-    bars: Option<usize>,
-    state: State<'_, AppState>,
-) -> Result<Vec<Vec<u8>>, String> {
-    let target = validate_state_media_path(&file_path, &state)?;
-    let count = track_count.unwrap_or(0);
-    let bar_count = bars.unwrap_or(64);
-
-    tauri::async_runtime::spawn_blocking(move || {
-        if !ffmpeg::is_available() {
-            return Ok(Vec::new());
-        }
-        ffmpeg::extract_track_waveforms(&target, count, bar_count)
-    })
-    .await
-    .map_err(|e| format!("Track waveform extraction failed: {e}"))?
-}
-
-#[tauri::command]
-pub async fn get_clip_filmstrip(
-    file_path: String,
-    frames: Option<usize>,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    let clips_folder = state
-        .settings
-        .lock()
-        .map_err(|_| "Failed to acquire settings lock".to_string())?
-        .clips_folder
-        .clone();
-    let target = validate_state_media_path(&file_path, &state)?;
-    let thumb_dir = PathBuf::from(&clips_folder).join(".clipmaid_thumbs");
-    let frame_count = frames.unwrap_or(10);
-
-    tauri::async_runtime::spawn_blocking(move || {
-        if !ffmpeg::is_available() {
-            return Err("FFmpeg is not available".to_string());
-        }
-        let duration_sec = ffmpeg::probe_video(&target)
-            .map(|p| p.duration_sec)
-            .unwrap_or(0.0);
-        ffmpeg::generate_filmstrip(&target, &thumb_dir, duration_sec, frame_count)
-            .map(|p| p.to_string_lossy().to_string())
-    })
-    .await
-    .map_err(|e| format!("Filmstrip generation task failed: {e}"))?
-}
-
-#[tauri::command]
 pub async fn get_clip_audio_preview_tracks(
     file_path: String,
     track_count: Option<usize>,
@@ -2027,32 +2357,6 @@ pub async fn stop_replay_buffer(state: State<'_, AppState>) -> Result<CaptureSta
 }
 
 #[tauri::command]
-pub async fn set_desktop_capture_mode(
-    enabled: bool,
-    state: State<'_, AppState>,
-) -> Result<CaptureStatus, String> {
-    let updated_settings = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "Failed to acquire settings lock".to_string())?;
-        guard.desktop_capture_enabled = enabled;
-        guard.clone()
-    };
-    settings::save_settings(&updated_settings)?;
-
-    let capture_arc = Arc::clone(&state.capture);
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut manager = capture_arc
-            .lock()
-            .map_err(|_| "Failed to acquire capture lock".to_string())?;
-        manager.set_desktop_capture(enabled, &updated_settings)
-    })
-    .await
-    .map_err(|e| format!("Failed to update desktop capture mode: {e}"))?
-}
-
-#[tauri::command]
 pub async fn toggle_mic_mute(state: State<'_, AppState>) -> Result<CaptureStatus, String> {
     let capture_arc = Arc::clone(&state.capture);
     let recorder_arc = Arc::clone(&state.manual_recorder);
@@ -2072,6 +2376,32 @@ pub async fn toggle_mic_mute(state: State<'_, AppState>) -> Result<CaptureStatus
     .map_err(|e| format!("Failed to toggle microphone mute: {e}"))?
 }
 
+pub fn extract_relative_bookmarks(
+    timestamps: &[u64],
+    clip_start_epoch: u64,
+    clip_duration_sec: f64,
+) -> Vec<f64> {
+    if clip_duration_sec <= 0.0 || !clip_duration_sec.is_finite() {
+        return Vec::new();
+    }
+    let clip_end_epoch = clip_start_epoch.saturating_add(clip_duration_sec.ceil() as u64);
+    let mut rel: Vec<f64> = timestamps
+        .iter()
+        .copied()
+        .filter(|&ts| ts >= clip_start_epoch && ts <= clip_end_epoch)
+        .map(|ts| (ts - clip_start_epoch) as f64)
+        .collect();
+    rel.sort_by(|a, b| a.total_cmp(b));
+
+    let mut deduped: Vec<f64> = Vec::with_capacity(rel.len());
+    for t in rel {
+        if deduped.last().is_none_or(|prev| (t - *prev).abs() > 0.5) {
+            deduped.push(t);
+        }
+    }
+    deduped
+}
+
 pub(crate) fn finalize_recorded_file(
     saved_path: &Path,
     clips_dir: &Path,
@@ -2079,6 +2409,7 @@ pub(crate) fn finalize_recorded_file(
     category: &str,
     badge: String,
     audio_roles: Vec<String>,
+    bookmarks: Vec<f64>,
     meta_arc: &Arc<Mutex<MetadataStore>>,
     probe_cache_arc: &Arc<Mutex<ProbeCacheStore>>,
 ) -> Result<ClipRecord, String> {
@@ -2098,6 +2429,7 @@ pub(crate) fn finalize_recorded_file(
                 trim_end_sec: None,
                 badges: vec![badge],
                 audio_track_roles: audio_roles,
+                bookmarks,
                 ..Default::default()
             },
         );
@@ -2155,14 +2487,18 @@ pub async fn save_replay_clip(
     let clip_duration = duration_sec.unwrap_or(current_settings.replay_buffer_seconds);
     let clips_dir = PathBuf::from(&current_settings.clips_folder);
 
-    // Prepare the clip snapshot immediately (fast buffer validation + manifest write)
-    // so we can play the clip sound and display the overlay before FFmpeg runs.
-    let prepared = {
-        let mut manager = capture_arc
+    // Prepare the clip snapshot on a blocking thread (fast buffer validation + manifest write)
+    // so we never block a Tokio async worker on the capture mutex.
+    let capture_for_prepare = Arc::clone(&capture_arc);
+    let clips_dir_for_prepare = clips_dir.clone();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let mut manager = capture_for_prepare
             .lock()
             .map_err(|_| "Failed to acquire capture lock".to_string())?;
-        manager.prepare_clip_save(&clips_dir, clip_duration, None)?
-    };
+        manager.prepare_clip_save(&clips_dir_for_prepare, clip_duration, None)
+    })
+    .await
+    .map_err(|e| format!("Failed to prepare replay clip: {e}"))??;
 
     if current_settings.sound_enabled {
         sound::play_sound_with_custom(
@@ -2199,6 +2535,16 @@ pub async fn save_replay_clip(
     } else {
         "desktop"
     };
+    let end_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let start_epoch = end_epoch.saturating_sub(u64::from(clip_duration));
+    let clip_bookmarks = state
+        .pending_bookmarks
+        .lock()
+        .map(|guard| extract_relative_bookmarks(&guard, start_epoch, f64::from(clip_duration)))
+        .unwrap_or_default();
 
     let record = tauri::async_runtime::spawn_blocking(move || {
         let saved_path = capture::ReplayBufferManager::execute_prepared_clip_save(&prepared)?;
@@ -2213,6 +2559,7 @@ pub async fn save_replay_clip(
             category,
             hotkey_badge,
             prepared.audio_roles,
+            clip_bookmarks,
             &meta_arc,
             &probe_cache_arc,
         )
@@ -2274,14 +2621,30 @@ pub async fn stop_manual_recording(
     let probe_cache_arc = Arc::clone(&state.probe_cache);
     let settings_for_notify = current_settings.clone();
 
+    let pending_bookmarks_arc = Arc::clone(&state.pending_bookmarks);
     let record = tauri::async_runtime::spawn_blocking(move || {
         let clips_dir = PathBuf::from(&current_settings.clips_folder);
-        let (saved_path, audio_roles, game_label, is_game) = {
+        let (started_at_opt, saved_path, audio_roles, game_label, is_game) = {
             let mut recorder = recorder_arc
                 .lock()
                 .map_err(|_| "Failed to acquire recorder lock".to_string())?;
-            recorder.stop()?
+            let started_at_opt = recorder.status().started_at_epoch_secs;
+            let (saved_path, audio_roles, game_label, is_game) = recorder.stop()?;
+            (started_at_opt, saved_path, audio_roles, game_label, is_game)
         };
+        let end_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let clip_bookmarks = started_at_opt
+            .and_then(|start| {
+                let dur = end_epoch.saturating_sub(start) as f64;
+                pending_bookmarks_arc
+                    .lock()
+                    .ok()
+                    .map(|guard| extract_relative_bookmarks(&guard, start, dur))
+            })
+            .unwrap_or_default();
 
         let category = if is_game { "gaming" } else { "desktop" };
         finalize_recorded_file(
@@ -2291,6 +2654,7 @@ pub async fn stop_manual_recording(
             category,
             "Aufnahme".to_string(),
             audio_roles,
+            clip_bookmarks,
             &meta_arc,
             &probe_cache_arc,
         )
@@ -2361,6 +2725,216 @@ pub async fn take_screenshot(
     );
 
     Ok(result)
+}
+
+#[tauri::command]
+pub fn add_bookmark(app_handle: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    {
+        let mut guard = state
+            .pending_bookmarks
+            .lock()
+            .map_err(|_| "Failed to acquire bookmarks lock".to_string())?;
+        guard.push(now);
+        guard.retain(|ts| now.saturating_sub(*ts) <= 1200);
+    }
+
+    let current_settings = state
+        .settings
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if current_settings.sound_enabled {
+        sound::play_sound(SoundKind::Screenshot);
+    }
+    notify::show_overlay(
+        &app_handle,
+        &current_settings,
+        "Lesezeichen gesetzt!",
+        "Highlight markiert · wird im Clip gespeichert",
+        "clip",
+    );
+    Ok(now)
+}
+
+#[tauri::command]
+pub async fn copy_file_to_clipboard(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let validated = validate_state_media_path(&file_path, &state)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let clean_path = strip_windows_verbatim_prefix(&validated);
+            let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $list = New-Object System.Collections.Specialized.StringCollection; [void]$list.Add($env:CLIPMAID_CLIP_FILE); [System.Windows.Forms.Clipboard]::SetFileDropList($list)";
+            let status = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script])
+                .env("CLIPMAID_CLIP_FILE", &clean_path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            Ok(status.is_ok_and(|s| s.success()))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = validated;
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(|e| format!("Failed to copy file to clipboard: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+}
+
+const GITHUB_REPO_PREFIX: &str = "https://github.com/Juryio/Clipmaid/";
+const GITHUB_RELEASES_FALLBACK: &str = "https://github.com/Juryio/Clipmaid/releases";
+const GITHUB_LATEST_RELEASE_API: &str = "https://api.github.com/repos/Juryio/Clipmaid/releases/latest";
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_triplet(current), parse_semver_triplet(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+fn validate_release_url(url: &str) -> Result<(), String> {
+    if !url.starts_with(GITHUB_REPO_PREFIX)
+        || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        || url.contains("..")
+    {
+        return Err("Ungültige Release-URL.".to_string());
+    }
+    Ok(())
+}
+
+pub fn parse_github_release_json(body: &str, current_version: &str) -> Result<UpdateCheckResult, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
+    let raw_tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing tag_name in release response".to_string())?;
+    let latest_version = raw_tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let raw_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let release_url = if validate_release_url(raw_url).is_ok() {
+        raw_url.to_string()
+    } else {
+        GITHUB_RELEASES_FALLBACK.to_string()
+    };
+    let release_notes: String = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(600)
+        .collect();
+
+    Ok(UpdateCheckResult {
+        current_version: current_version.to_string(),
+        update_available: is_newer_version(current_version, &latest_version),
+        latest_version,
+        release_url,
+        release_notes,
+    })
+}
+
+fn no_update_fallback(current_version: &str) -> UpdateCheckResult {
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version: current_version.to_string(),
+        update_available: false,
+        release_url: GITHUB_RELEASES_FALLBACK.to_string(),
+        release_notes: String::new(),
+    }
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let curl_bin = if cfg!(target_os = "windows") {
+            "curl.exe"
+        } else {
+            "curl"
+        };
+        let mut cmd = std::process::Command::new(curl_bin);
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "6",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Clipmaid",
+            GITHUB_LATEST_RELEASE_API,
+        ]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(output) = cmd.output() else {
+            return no_update_fallback(&current);
+        };
+        if !output.status.success() {
+            return no_update_fallback(&current);
+        }
+        let body = String::from_utf8_lossy(&output.stdout);
+        parse_github_release_json(&body, &current).unwrap_or_else(|_| no_update_fallback(&current))
+    })
+    .await
+    .map_err(|e| format!("Update check task failed: {e}"))
+}
+
+#[tauri::command]
+pub fn open_release_url(url: String) -> Result<(), String> {
+    validate_release_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("explorer")
+            .arg(&url)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Link konnte nicht geöffnet werden: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = url;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2438,6 +3012,10 @@ pub async fn get_capture_status(state: State<'_, AppState>) -> Result<CaptureSta
     .map_err(|e| format!("Failed to get capture status: {e}"))?
 }
 
+fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", strip_windows_verbatim_prefix(path))
+}
+
 #[tauri::command]
 pub fn open_clips_folder(state: State<'_, AppState>) -> Result<String, String> {
     let folder = state
@@ -2456,10 +3034,9 @@ pub fn open_clips_folder(state: State<'_, AppState>) -> Result<String, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let win_path = path.to_string_lossy().replace('/', "\\");
-        let clean_path = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
+        let clean_path = strip_windows_verbatim_prefix(&path);
         Command::new("explorer")
-            .arg(clean_path)
+            .arg(&clean_path)
             .spawn()
             .map_err(|e| format!("Failed to open Explorer: {e}"))?;
         Ok(folder)
@@ -2479,10 +3056,8 @@ pub fn reveal_file(file_path: String, state: State<'_, AppState>) -> Result<(), 
     {
         use std::os::windows::process::CommandExt;
 
-        let win_path = target.to_string_lossy().replace('/', "\\");
-        let clean_path = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
         Command::new("explorer")
-            .raw_arg(format!("/select,\"{clean_path}\""))
+            .raw_arg(explorer_select_arg(&target))
             .spawn()
             .map_err(|e| format!("Explorer konnte nicht geöffnet werden: {e}"))?;
         Ok(())
@@ -2569,14 +3144,13 @@ pub async fn pick_media_files(
 #[tauri::command]
 pub async fn probe_media_asset(
     file_path: String,
-    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ImportedMediaInfo, String> {
     let raw = PathBuf::from(&file_path);
     if classify_media_kind(&raw).is_none() {
         return Err("Nicht unterstütztes Medienformat.".to_string());
     }
-    let canon = register_allowed_media_path(&raw, &app_handle, &state)?;
+    let canon = validate_state_media_path(&file_path, &state)?;
     let meta_snapshot = state
         .metadata
         .lock()
@@ -2603,6 +3177,7 @@ pub async fn get_clip_filmstrip_lod(
         .clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        maybe_prune_editor_cache(&cache_dir);
         studio_export::generate_filmstrip_lod_tile(&target, &cache_dir, interval_sec, timestamp_sec)
     })
     .await
@@ -2626,6 +3201,7 @@ pub async fn get_clip_waveform_lod(
     let spp = samples_per_peak.unwrap_or(256);
 
     tauri::async_runtime::spawn_blocking(move || {
+        maybe_prune_editor_cache(&cache_dir);
         studio_export::extract_waveform_lod_peaks(&target, &cache_dir, s_idx, spp)
     })
     .await
@@ -2649,6 +3225,7 @@ pub async fn generate_reversed_proxy(
     let with_audio = include_audio.unwrap_or(true);
 
     tauri::async_runtime::spawn_blocking(move || {
+        maybe_prune_editor_cache(&cache_dir);
         studio_export::generate_reversed_proxy(&target, &cache_dir, start_sec, end_sec, with_audio)
             .map(|p| p.to_string_lossy().to_string())
     })
@@ -2662,9 +3239,7 @@ pub async fn write_temp_overlay_png(
     png_bytes: Vec<u8>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    if png_bytes.is_empty() {
-        return Err("PNG payload is empty".to_string());
-    }
+    validate_png_bytes(&png_bytes)?;
     let cache_dir = state
         .cache_dir
         .lock()
@@ -2672,6 +3247,7 @@ pub async fn write_temp_overlay_png(
         .clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        maybe_prune_editor_cache(&cache_dir);
         let overlay_dir = cache_dir.join("overlays");
         fs::create_dir_all(&overlay_dir)
             .map_err(|e| format!("Failed to create overlay cache dir: {e}"))?;
@@ -2762,6 +3338,7 @@ pub async fn save_editor_project(
     project_id: String,
     project_json: String,
 ) -> Result<String, String> {
+    validate_editor_project_json(&project_json)?;
     tauri::async_runtime::spawn_blocking(move || {
         settings::save_editor_project_json(&project_id, &project_json)
     })
@@ -2967,7 +3544,7 @@ mod tests {
         fs::write(old_dir.join(".clipmaid_buffer").join("seg.ts"), b"tmp").expect("write buf");
 
         let moved = migrate_clips_folder(&old_dir, &new_dir).expect("migrate should succeed");
-        assert_eq!(moved, 4);
+        assert_eq!(moved.len(), 4);
         assert!(new_dir
             .join("Clips")
             .join("REPO")
@@ -3003,9 +3580,46 @@ mod tests {
                 },
             },
         );
-        rewrite_store_path_prefixes(&old_dir, &new_dir, &mut meta, &mut cache);
+        rewrite_store_path_prefixes(&old_dir, &new_dir, &moved, &mut meta, &mut cache);
         assert!(meta.contains_key(&new_key));
         assert!(cache.contains_key(&new_key));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_clips_folder_preserves_metadata_on_collision_rename() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("clipmaid_migrate_collision_{pid}"));
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        let _ = fs::remove_dir_all(&root);
+
+        fs::create_dir_all(old_dir.join("Clips")).expect("create old Clips");
+        fs::create_dir_all(new_dir.join("Clips")).expect("create new Clips");
+        let old_clip = old_dir.join("Clips").join("match.mp4");
+        let existing = new_dir.join("Clips").join("match.mp4");
+        fs::write(&old_clip, b"old-data").expect("write old");
+        fs::write(&existing, b"existing-data").expect("write existing");
+
+        let moved = migrate_clips_folder(&old_dir, &new_dir).expect("migrate should succeed");
+        assert_eq!(moved.len(), 1);
+        let renamed_target = new_dir.join("Clips").join("match_1.mp4");
+        assert!(renamed_target.is_file());
+
+        let mut meta = MetadataStore::new();
+        let mut cache = ProbeCacheStore::new();
+        let old_key = settings::normalize_metadata_key(&old_clip);
+        let renamed_key = settings::normalize_metadata_key(&renamed_target);
+        meta.insert(
+            old_key,
+            ClipUserMetadata {
+                is_favorite: true,
+                ..Default::default()
+            },
+        );
+        rewrite_store_path_prefixes(&old_dir, &new_dir, &moved, &mut meta, &mut cache);
+        assert!(meta.get(&renamed_key).is_some_and(|m| m.is_favorite));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3179,5 +3793,168 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_and_deduplicates_relative_bookmarks() {
+        let raw = vec![90, 100, 112, 112, 159, 160, 161, 200];
+        let out = extract_relative_bookmarks(&raw, 100, 60.0);
+        assert_eq!(out, vec![0.0, 12.0, 59.0, 60.0]);
+        assert!(extract_relative_bookmarks(&raw, 100, 0.0).is_empty());
+    }
+
+    #[test]
+    fn compares_semver_and_parses_github_release_json() {
+        assert!(is_newer_version("0.2.0", "v0.2.1"));
+        assert!(is_newer_version("0.2.0", "0.3.0-beta.1"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.3.0", "0.2.9"));
+        assert!(!is_newer_version("0.2.0", "invalid"));
+
+        let newer = parse_github_release_json(
+            r#"{"tag_name":"v0.3.0","html_url":"https://github.com/Juryio/Clipmaid/releases/tag/v0.3.0","body":"New release"}"#,
+            "0.2.0",
+        )
+        .expect("valid release JSON");
+        assert!(newer.update_available);
+        assert_eq!(newer.latest_version, "0.3.0");
+        assert_eq!(
+            newer.release_url,
+            "https://github.com/Juryio/Clipmaid/releases/tag/v0.3.0"
+        );
+
+        let evil = parse_github_release_json(
+            r#"{"tag_name":"v0.3.0","html_url":"https://evil.example/payload","body":"x"}"#,
+            "0.2.0",
+        )
+        .expect("evil URL should fall back safely");
+        assert_eq!(evil.release_url, GITHUB_RELEASES_FALLBACK);
+
+        assert!(parse_github_release_json("{}", "0.2.0").is_err());
+    }
+
+    #[test]
+    fn validates_release_urls_and_rejects_traversal_and_backslashes() {
+        assert!(validate_release_url("https://github.com/Juryio/Clipmaid/releases/tag/v1.0.0").is_ok());
+        assert!(validate_release_url("https://github.com/Juryio/Clipmaid/releases/../evil").is_err());
+        assert!(validate_release_url(r"https://github.com/Juryio/Clipmaid/releases\evil").is_err());
+        assert!(validate_release_url("https://github.com/Juryio/Clipmaid/releases\nevil").is_err());
+        assert!(validate_release_url("https://evil.example/Juryio/Clipmaid/releases").is_err());
+    }
+
+    #[test]
+    fn validates_png_magic_header_and_size_caps() {
+        let valid_png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        assert!(validate_png_bytes(&valid_png).is_ok());
+        assert!(validate_png_bytes(&[]).is_err());
+        assert!(validate_png_bytes(b"not a png image").is_err());
+        assert!(validate_png_bytes(&valid_png[..4]).is_err());
+
+        let mut oversized = vec![0u8; MAX_OVERLAY_PNG_BYTES + 1];
+        oversized[..PNG_MAGIC.len()].copy_from_slice(&PNG_MAGIC);
+        assert!(validate_png_bytes(&oversized).is_err());
+
+        assert!(validate_editor_project_json("{}").is_ok());
+        assert!(validate_editor_project_json("").is_err());
+    }
+
+    #[test]
+    fn detects_unc_paths_and_strips_verbatim_prefixes() {
+        assert!(is_unc_path(Path::new(r"\\server\share\video.mp4")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\server\share\video.mp4")));
+        assert!(is_unc_path(Path::new("//server/share/video.mp4")));
+        assert!(!is_unc_path(Path::new(r"C:\Users\demo\video.mp4")));
+        assert!(!is_unc_path(Path::new(r"\\?\C:\Users\demo\video.mp4")));
+
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Clips\game.mp4")),
+            r"C:\Clips\game.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\game.mp4")),
+            r"\\server\share\game.mp4"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("C:/Clips/game.mp4")),
+            r"C:\Clips\game.mp4"
+        );
+    }
+
+    #[test]
+    fn builds_explorer_select_arg_for_unc_and_local_paths() {
+        assert_eq!(
+            explorer_select_arg(Path::new(
+                r"\\?\UNC\nas-server\share\Clipmaid\Exports\sample clip.mp4"
+            )),
+            r#"/select,"\\nas-server\share\Clipmaid\Exports\sample clip.mp4""#
+        );
+        assert_eq!(
+            explorer_select_arg(Path::new(r"\\?\C:\Clips\game.mp4")),
+            r#"/select,"C:\Clips\game.mp4""#
+        );
+    }
+
+    #[test]
+    fn matches_exact_cached_asset_suffixes_without_sibling_collision() {
+        assert!(is_cached_asset_for_stem("clip_1024_1700000000.jpg", "clip"));
+        assert!(is_cached_asset_for_stem("clip_1024_1700000000_strip_10.jpg", "clip"));
+        assert!(is_cached_asset_for_stem("clip_1024_1700000000_a0_v2.m4a", "clip"));
+        assert!(!is_cached_asset_for_stem("clip_2_1024_1700000000.jpg", "clip"));
+        assert!(!is_cached_asset_for_stem("clip_other.jpg", "clip"));
+        assert!(!is_cached_asset_for_stem("clip_1024_1700000000.png", "clip"));
+    }
+
+    #[test]
+    fn validates_custom_sound_path_restrictions() {
+        assert_eq!(validate_custom_sound_path("").expect("empty ok"), "");
+        assert_eq!(validate_custom_sound_path("   ").expect("whitespace ok"), "");
+        assert!(validate_custom_sound_path(r"\\server\share\sound.wav").is_err());
+
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("clipmaid_sound_val_{pid}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let wav = dir.join("clip.wav");
+        let exe = dir.join("clip.exe");
+        fs::write(&wav, b"RIFF").expect("write wav");
+        fs::write(&exe, b"MZ").expect("write exe");
+
+        assert!(validate_custom_sound_path(&wav.to_string_lossy()).is_ok());
+        assert!(validate_custom_sound_path(&exe.to_string_lossy()).is_err());
+        assert!(validate_custom_sound_path(&dir.join("missing.wav").to_string_lossy()).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prunes_editor_cache_by_overlay_age_and_lru_size_cap() {
+        let pid = std::process::id();
+        let cache_dir = std::env::temp_dir().join(format!("clipmaid_cache_prune_{pid}"));
+        let _ = fs::remove_dir_all(&cache_dir);
+        fs::create_dir_all(cache_dir.join("overlays")).expect("create overlays");
+
+        let overlay = cache_dir.join("overlays").join("tmp_txt_1.png");
+        let stale_proxy = cache_dir.join("old_proxy.mp4");
+        let newer_proxy = cache_dir.join("new_proxy.mp4");
+        fs::write(&overlay, vec![1u8; 100]).expect("write overlay");
+        fs::write(&stale_proxy, vec![2u8; 600]).expect("write stale");
+        fs::write(&newer_proxy, vec![3u8; 600]).expect("write newer");
+
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_proxy)
+            .expect("open stale")
+            .set_modified(old_time)
+            .expect("backdate stale");
+
+        let (removed, freed) = prune_editor_cache(&cache_dir, 700, 14 * 86_400, true);
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 700);
+        assert!(!overlay.exists());
+        assert!(!stale_proxy.exists());
+        assert!(newer_proxy.exists());
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

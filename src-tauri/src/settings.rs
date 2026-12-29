@@ -2,11 +2,22 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::ffmpeg::VideoProbe;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CORRUPT_BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
 
 fn default_true() -> bool {
     true
@@ -34,6 +45,10 @@ fn default_recording_hotkey() -> String {
 
 fn default_screenshot_hotkey() -> String {
     "F9".to_string()
+}
+
+fn default_bookmark_hotkey() -> String {
+    "Alt+B".to_string()
 }
 
 fn default_ui_theme() -> String {
@@ -394,6 +409,8 @@ pub struct ClipmaidSettings {
     pub recording_hotkey: String,
     #[serde(default = "default_screenshot_hotkey")]
     pub screenshot_hotkey: String,
+    #[serde(default = "default_bookmark_hotkey")]
+    pub bookmark_hotkey: String,
     #[serde(default = "default_ui_theme")]
     pub ui_theme: String,
     #[serde(default = "default_ui_font")]
@@ -441,6 +458,7 @@ impl Default for ClipmaidSettings {
             clip_hotkeys: default_clip_hotkeys(),
             recording_hotkey: default_recording_hotkey(),
             screenshot_hotkey: default_screenshot_hotkey(),
+            bookmark_hotkey: default_bookmark_hotkey(),
             ui_theme: default_ui_theme(),
             ui_font: default_ui_font(),
             overlay_position: default_overlay_position(),
@@ -477,6 +495,8 @@ pub struct ClipUserMetadata {
     pub track_volumes: HashMap<String, u32>,
     #[serde(default)]
     pub track_mutes: HashMap<String, bool>,
+    #[serde(default)]
+    pub bookmarks: Vec<f64>,
 }
 
 pub type MetadataStore = HashMap<String, ClipUserMetadata>;
@@ -493,7 +513,7 @@ pub type ProbeCacheStore = HashMap<String, ProbeCacheEntry>;
 pub fn default_clips_folder() -> String {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(profile) = std::env::var("USERPROFILE") {
+        if let Some(profile) = non_empty_env("USERPROFILE") {
             let candidate = PathBuf::from(profile).join("Videos").join("Clipmaid");
             return candidate.to_string_lossy().replace('\\', "/");
         }
@@ -502,7 +522,7 @@ pub fn default_clips_folder() -> String {
 
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = non_empty_env("HOME") {
             let candidate = PathBuf::from(home).join("Videos").join("Clipmaid");
             return candidate.to_string_lossy().to_string();
         }
@@ -514,10 +534,10 @@ pub fn default_clips_folder() -> String {
 pub fn config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(appdata) = std::env::var("APPDATA") {
+        if let Some(appdata) = non_empty_env("APPDATA") {
             return PathBuf::from(appdata).join("Clipmaid");
         }
-        if let Ok(profile) = std::env::var("USERPROFILE") {
+        if let Some(profile) = non_empty_env("USERPROFILE") {
             return PathBuf::from(profile)
                 .join("AppData")
                 .join("Roaming")
@@ -528,12 +548,10 @@ pub fn config_dir() -> PathBuf {
 
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("clipmaid");
-            }
+        if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("clipmaid");
         }
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = non_empty_env("HOME") {
             return PathBuf::from(home).join(".config").join("clipmaid");
         }
         std::env::temp_dir().join("clipmaid-config")
@@ -606,12 +624,23 @@ pub fn normalize_clipmaid_folder(raw: &str) -> String {
     }
 }
 
+fn strip_verbatim_prefix(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("//?/UNC/") {
+        format!("//{}", &normalized[8..])
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
+
 /// Normalizes a clip file path into a consistent map key across slashes and platforms.
 pub fn normalize_metadata_key(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = strip_verbatim_prefix(&path.to_string_lossy());
     #[cfg(target_os = "windows")]
     {
-        raw.to_ascii_lowercase()
+        raw.to_lowercase()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -635,16 +664,83 @@ pub fn projects_dir() -> PathBuf {
     config_dir().join("projects")
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_project_id(project_id: &str) -> Result<String, String> {
-    let cleaned: String = project_id
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    if cleaned.is_empty() {
+    let trimmed = project_id.trim();
+    if trimmed.is_empty() {
         return Err("Invalid editor project ID".to_string());
     }
-    Ok(cleaned)
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("Invalid editor project ID: '{trimmed}'"));
+    }
+    if is_windows_reserved_device_name(trimmed) {
+        return Err(format!("Invalid editor project ID (reserved name): '{trimmed}'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn make_unique_temp_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clipmaid_file");
+    let pid = std::process::id();
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"))
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -657,9 +753,20 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
         })?;
     }
 
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, content.as_bytes())
-        .map_err(|e| format!("Failed to write temp file '{}': {e}", tmp_path.display()))?;
+    let tmp_path = make_unique_temp_path(path);
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create temp file '{}': {e}", tmp_path.display()))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write temp file '{}': {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync temp file '{}': {e}", tmp_path.display()))?;
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -696,7 +803,72 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
             .map_err(|e| format!("Failed to finalize file '{}': {e}", path.display()))?;
     }
 
+    guard.disarm();
     Ok(())
+}
+
+fn backup_corrupt_file(path: &Path) {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.json");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let seq = CORRUPT_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut backup_path = path.with_file_name(format!("{file_name}.corrupt.{ts}.bak"));
+    if backup_path.exists() {
+        backup_path = path.with_file_name(format!("{file_name}.corrupt.{ts}.{seq}.bak"));
+    }
+    if let Err(err) = fs::copy(path, &backup_path) {
+        eprintln!(
+            "[Clipmaid] Failed to back up corrupt file '{}' to '{}': {err}",
+            path.display(),
+            backup_path.display()
+        );
+    } else {
+        eprintln!(
+            "[Clipmaid] Backed up corrupt file '{}' to '{}'",
+            path.display(),
+            backup_path.display()
+        );
+    }
+}
+
+fn load_json_or_default<T>(path: &Path, label: &str) -> T
+where
+    T: DeserializeOwned + Default,
+{
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return T::default();
+        }
+        Err(err) => {
+            eprintln!(
+                "[Clipmaid] Failed to read {label} file '{}': {err}",
+                path.display()
+            );
+            return T::default();
+        }
+    };
+
+    if raw.trim().is_empty() {
+        return T::default();
+    }
+
+    match serde_json::from_str::<T>(&raw) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!(
+                "[Clipmaid] Failed to parse {label} JSON '{}': {err}",
+                path.display()
+            );
+            backup_corrupt_file(path);
+            T::default()
+        }
+    }
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -707,10 +879,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
 
 pub fn load_settings_from(dir: &Path) -> ClipmaidSettings {
     let path = settings_file_path_in(dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return ClipmaidSettings::default();
-    };
-    let mut loaded = serde_json::from_str::<ClipmaidSettings>(&raw).unwrap_or_default();
+    let mut loaded: ClipmaidSettings = load_json_or_default(&path, "settings");
     merge_default_auto_clip_games(&mut loaded.auto_clip_config);
     loaded
 }
@@ -721,10 +890,7 @@ pub fn save_settings_to(dir: &Path, settings: &ClipmaidSettings) -> Result<(), S
 
 pub fn load_metadata_from(dir: &Path) -> MetadataStore {
     let path = metadata_file_path_in(dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return MetadataStore::new();
-    };
-    serde_json::from_str::<MetadataStore>(&raw).unwrap_or_default()
+    load_json_or_default(&path, "metadata")
 }
 
 pub fn save_metadata_to(dir: &Path, metadata: &MetadataStore) -> Result<(), String> {
@@ -749,10 +915,7 @@ pub fn save_metadata(metadata: &MetadataStore) -> Result<(), String> {
 
 pub fn load_probe_cache_from(dir: &Path) -> ProbeCacheStore {
     let path = probe_cache_file_path_in(dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return ProbeCacheStore::new();
-    };
-    serde_json::from_str::<ProbeCacheStore>(&raw).unwrap_or_default()
+    load_json_or_default(&path, "probe cache")
 }
 
 pub fn save_probe_cache_to(dir: &Path, cache: &ProbeCacheStore) -> Result<(), String> {
@@ -893,6 +1056,7 @@ mod tests {
             }],
             recording_hotkey: "Ctrl+R".to_string(),
             screenshot_hotkey: "F10".to_string(),
+            bookmark_hotkey: "Alt+B".to_string(),
             ui_theme: "cyber".to_string(),
             ui_font: "esports".to_string(),
             overlay_position: "top-left".to_string(),
@@ -936,6 +1100,7 @@ mod tests {
                 audio_track_roles: vec!["game".to_string(), "mic".to_string()],
                 track_volumes: HashMap::new(),
                 track_mutes: HashMap::new(),
+                bookmarks: Vec::new(),
             },
         );
 
@@ -1039,5 +1204,166 @@ mod tests {
             normalize_clipmaid_folder("C:/Users/jamie/Videos/Clipmaid/"),
             "C:/Users/jamie/Videos/Clipmaid"
         );
+    }
+
+    #[test]
+    fn corrupt_json_creates_backup_and_falls_back_to_default() {
+        let dir = unique_test_dir("corrupt_backup");
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let settings_path = settings_file_path_in(&dir);
+        fs::write(&settings_path, "{not valid json").expect("write corrupt settings");
+        let loaded_settings = load_settings_from(&dir);
+        assert_eq!(loaded_settings.fps, 60);
+
+        let meta_path = metadata_file_path_in(&dir);
+        fs::write(&meta_path, "[broken").expect("write corrupt metadata");
+        let loaded_meta = load_metadata_from(&dir);
+        assert!(loaded_meta.is_empty());
+
+        let probe_path = probe_cache_file_path_in(&dir);
+        fs::write(&probe_path, "corrupt!").expect("write corrupt probe cache");
+        let loaded_probe = load_probe_cache_from(&dir);
+        assert!(loaded_probe.is_empty());
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("settings.json.corrupt.") && n.ends_with(".bak")),
+            "expected settings corrupt backup in {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("metadata.json.corrupt.") && n.ends_with(".bak")),
+            "expected metadata corrupt backup in {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("probe_cache.json.corrupt.") && n.ends_with(".bak")),
+            "expected probe_cache corrupt backup in {entries:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_json_falls_back_without_corrupt_backup() {
+        let dir = unique_test_dir("empty_json");
+        fs::create_dir_all(&dir).expect("create dir");
+
+        fs::write(settings_file_path_in(&dir), "   \n").expect("write empty settings");
+        let loaded = load_settings_from(&dir);
+        assert_eq!(loaded.fps, 60);
+
+        let backups: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".corrupt."))
+            .collect();
+        assert!(backups.is_empty(), "did not expect backups: {backups:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_text_atomic_cleans_up_temp_files_and_supports_concurrent_writes() {
+        let dir = unique_test_dir("atomic_concurrent");
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let target = dir.join("shared.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = target.clone();
+                std::thread::spawn(move || {
+                    for j in 0..5 {
+                        let content = format!(r#"{{"worker":{i},"iter":{j}}}"#);
+                        let _ = write_text_atomic(&p, &content);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        // Write one final valid JSON value and verify it is intact and no .tmp files remain.
+        write_text_atomic(&target, r#"{"final":true}"#).expect("final write");
+        assert_eq!(fs::read_to_string(&target).expect("read"), r#"{"final":true}"#);
+
+        let left_tmp: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left_tmp.is_empty(), "stale temp files left behind: {left_tmp:?}");
+
+        // Rename onto an existing directory must fail and clean up its temp file.
+        let dir_target = dir.join("target_dir");
+        fs::create_dir_all(&dir_target).expect("create target dir");
+        assert!(write_text_atomic(&dir_target, r#"{"fail":true}"#).is_err());
+
+        let left_tmp_after_err: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            left_tmp_after_err.is_empty(),
+            "temp file leaked after rename error: {left_tmp_after_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_metadata_key_strips_verbatim_prefixes_and_folds_unicode() {
+        let verbatim_local = normalize_metadata_key(Path::new(r"\\?\C:\Videos\Äpfel_Öl_Übung.mp4"));
+        let normal_local = normalize_metadata_key(Path::new(r"C:\Videos\Äpfel_Öl_Übung.mp4"));
+        assert_eq!(verbatim_local, normal_local);
+        assert!(!verbatim_local.starts_with("//?/"));
+
+        let verbatim_unc = normalize_metadata_key(Path::new(r"\\?\UNC\Server\Share\Clip.mp4"));
+        let normal_unc = normalize_metadata_key(Path::new(r"\\Server\Share\Clip.mp4"));
+        assert_eq!(verbatim_unc, normal_unc);
+        assert!(verbatim_unc.starts_with("//"));
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(verbatim_local, "c:/videos/äpfel_öl_übung.mp4");
+            assert_eq!(verbatim_unc, "//server/share/clip.mp4");
+        }
+    }
+
+    #[test]
+    fn sanitize_project_id_rejects_invalid_chars_and_reserved_names() {
+        assert_eq!(sanitize_project_id("proj_1-abc").unwrap(), "proj_1-abc");
+        assert!(sanitize_project_id("").is_err());
+        assert!(sanitize_project_id("   ").is_err());
+        assert!(sanitize_project_id("a/b").is_err());
+        assert!(sanitize_project_id("a\\b").is_err());
+        assert!(sanitize_project_id("a..b").is_err());
+        assert!(sanitize_project_id("proj name").is_err());
+        assert!(sanitize_project_id("proj:1").is_err());
+
+        for reserved in [
+            "CON", "con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9",
+        ] {
+            assert!(
+                sanitize_project_id(reserved).is_err(),
+                "expected reserved name '{reserved}' to be rejected"
+            );
+        }
     }
 }

@@ -14,6 +14,7 @@ import {
   sortKeyframes,
   upsertKeyframe,
 } from "../../../editor/keyframes";
+import { clampLocalTime } from "../../../editor/math";
 import type {
   AnimatableProperty,
   Clip,
@@ -30,13 +31,6 @@ const EASING_OPTIONS: { value: EasingMode; label: string }[] = [
 ];
 
 const KEYFRAME_EPSILON = 0.02;
-
-function clampLocalTime(clip: Clip, playheadSec: number): number {
-  const raw = playheadSec - clip.startTime;
-  const maxDur = Math.max(0, clip.duration);
-  if (!Number.isFinite(raw)) return 0;
-  return Math.min(maxDur, Math.max(0, raw));
-}
 
 export interface KeyframeButtonProps {
   clip: Clip;
@@ -231,9 +225,18 @@ export function ScrubSlider({
 }: ScrubSliderProps) {
   const effectiveLabel = txLabel ?? label;
   const txActiveRef = useRef(false);
+  const skipBlurCommitRef = useRef(false);
+  const onCommitTxRef = useRef(onCommitTx);
+  const onCancelTxRef = useRef(onCancelTx);
   const scrubStartRef = useRef<{ x: number; startVal: number } | null>(null);
   const [editingText, setEditingText] = useState<string | null>(null);
 
+  useEffect(() => {
+    onCommitTxRef.current = onCommitTx;
+    onCancelTxRef.current = onCancelTx;
+  }, [onCommitTx, onCancelTx]);
+
+  const safeValue = Number.isFinite(value) ? value : min;
   const inferredDecimals =
     decimals ?? Math.max(0, (step.toString().split(".")[1] ?? "").length);
 
@@ -246,18 +249,22 @@ export function ScrubSlider({
   const commitTx = () => {
     if (!txActiveRef.current) return;
     txActiveRef.current = false;
-    onCommitTx();
+    onCommitTxRef.current();
+  };
+
+  const cancelTx = () => {
+    if (!txActiveRef.current) return;
+    txActiveRef.current = false;
+    onCancelTxRef.current?.();
   };
 
   useEffect(() => {
     return () => {
       if (txActiveRef.current) {
         txActiveRef.current = false;
-        onCommitTx();
+        onCommitTxRef.current();
       }
     };
-    // Commit pending transaction on unmount if slider disappears mid-drag
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleRangeChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -289,8 +296,12 @@ export function ScrubSlider({
 
   const handleLabelPointerDown = (e: ReactPointerEvent<HTMLSpanElement>) => {
     if (disabled || e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    scrubStartRef.current = { x: e.clientX, startVal: value };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer capture failures
+    }
+    scrubStartRef.current = { x: e.clientX, startVal: safeValue };
     beginTx();
   };
 
@@ -307,20 +318,38 @@ export function ScrubSlider({
   const handleLabelPointerUp = (e: ReactPointerEvent<HTMLSpanElement>) => {
     if (!scrubStartRef.current) return;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore release errors
+      }
     }
     scrubStartRef.current = null;
     commitTx();
   };
 
+  const handleLabelPointerCancel = (e: ReactPointerEvent<HTMLSpanElement>) => {
+    if (!scrubStartRef.current) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore release errors
+      }
+    }
+    scrubStartRef.current = null;
+    cancelTx();
+  };
+
   const displayText = formatValue
-    ? formatValue(value)
-    : `${value.toFixed(inferredDecimals)}${unit ? ` ${unit}` : ""}`;
+    ? formatValue(safeValue)
+    : `${safeValue.toFixed(inferredDecimals)}${unit ? ` ${unit}` : ""}`;
 
   const handleNumberFocus = () => {
     if (disabled) return;
+    skipBlurCommitRef.current = false;
     beginTx();
-    setEditingText(String(Number(value.toFixed(inferredDecimals))));
+    setEditingText(String(Number(safeValue.toFixed(inferredDecimals))));
   };
 
   const handleNumberChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -332,7 +361,7 @@ export function ScrubSlider({
     }
   };
 
-  const handleNumberBlur = () => {
+  const commitNumberEdit = () => {
     if (editingText !== null) {
       const parsed = Number(editingText);
       if (editingText.trim() !== "" && Number.isFinite(parsed)) {
@@ -343,15 +372,25 @@ export function ScrubSlider({
     commitTx();
   };
 
+  const handleNumberBlur = () => {
+    if (skipBlurCommitRef.current) {
+      skipBlurCommitRef.current = false;
+      return;
+    }
+    commitNumberEdit();
+  };
+
   const handleNumberKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
+      e.preventDefault();
+      skipBlurCommitRef.current = true;
+      commitNumberEdit();
       e.currentTarget.blur();
     } else if (e.key === "Escape") {
+      e.preventDefault();
+      skipBlurCommitRef.current = true;
       setEditingText(null);
-      if (txActiveRef.current) {
-        txActiveRef.current = false;
-        onCancelTx?.();
-      }
+      cancelTx();
       e.currentTarget.blur();
     }
   };
@@ -365,7 +404,7 @@ export function ScrubSlider({
             onPointerDown={handleLabelPointerDown}
             onPointerMove={handleLabelPointerMove}
             onPointerUp={handleLabelPointerUp}
-            onPointerCancel={handleLabelPointerUp}
+            onPointerCancel={handleLabelPointerCancel}
             title={disabled ? undefined : "Ziehen zum Anpassen"}
             className={`truncate text-xs text-ink-2 select-none ${
               disabled ? "opacity-60" : "cursor-ew-resize"
@@ -410,17 +449,12 @@ export function ScrubSlider({
         min={min}
         max={max}
         step={step}
-        value={Math.min(max, Math.max(min, value))}
+        value={Math.min(max, Math.max(min, safeValue))}
         disabled={disabled}
         aria-label={label}
         onPointerDown={beginTx}
         onPointerUp={commitTx}
-        onPointerCancel={() => {
-          if (txActiveRef.current) {
-            txActiveRef.current = false;
-            onCancelTx?.();
-          }
-        }}
+        onPointerCancel={cancelTx}
         onKeyDown={handleRangeKeyDown}
         onKeyUp={commitTx}
         onBlur={commitTx}

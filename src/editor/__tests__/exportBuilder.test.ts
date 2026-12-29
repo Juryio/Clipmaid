@@ -405,8 +405,9 @@ describe("buildTimelineExportPayload", () => {
       rasterizeTextClip: async (_b, id) => `C:\\Cache\\${id}.png`,
     });
 
-    expect(payload.in_point_sec).toBe(2);
-    expect(payload.out_point_sec).toBe(5.5);
+    // Clips are pre-trimmed and rebased to 0, so in_point_sec / out_point_sec must be omitted
+    expect(payload.in_point_sec).toBeUndefined();
+    expect(payload.out_point_sec).toBeUndefined();
 
     const v1a = payload.clips.find((c) => c.id === "v1-a")!;
     expect(v1a.start_sec).toBeCloseTo(0, 5);
@@ -633,6 +634,103 @@ describe("CanvasCompositor geometry & text rendering", () => {
     expect(audioPayload.video_format).toBe("none");
     expect(audioPayload.audio_format).toBe("mp3");
     expect(audioPayload.clips.some((c) => c.kind === "text")).toBe(false);
+    expect(audioPayload.clips.some((c) => c.kind === "image")).toBe(false);
+    expect(audioPayload.clips.some((c) => c.kind === "freeze")).toBe(false);
+    expect(audioPayload.clips.some((c) => c.kind === "adjustment")).toBe(false);
     expect(rasterize).not.toHaveBeenCalled();
+  });
+
+  it("preserves outgoing segment easing on synthetic left-boundary keyframes and trims text_anim", async () => {
+    const project = makeTestProject();
+    const v1a = project.clips["v1-a"] as VideoClip;
+    v1a.keyframes.opacity = [
+      { id: "k1", localTime: 0, value: 0, easing: "ease-in-out" },
+      { id: "k2", localTime: 4, value: 100, easing: "linear" },
+    ];
+    const txt = project.clips["txt-1"] as TextClip;
+    // txt-1 spans 1..6, inDuration=0.3, outDuration=0.3
+    // With range [1.1, 5.9], trimLeft=0.1 -> in=0.2, trimRight=0.1 -> out=0.2
+    txt.style.inAnimation = "fade";
+    txt.style.inDurationSec = 0.3;
+    txt.style.outAnimation = "slide-up";
+    txt.style.outDurationSec = 0.3;
+
+    const payload = await buildTimelineExportPayload(project, {
+      preset: "high_quality",
+      inPointSec: 1.1,
+      outPointSec: 5.9,
+      rasterizeTextClip: async (_b, id) => `C:\\Cache\\${id}.png`,
+    });
+
+    const v1aOut = payload.clips.find((c) => c.id === "v1-a")!;
+    expect(v1aOut.keyframes.opacity?.[0].time_sec).toBeCloseTo(0, 5);
+    expect(v1aOut.keyframes.opacity?.[0].easing).toBe("ease-in-out");
+
+    const txtOut = payload.clips.find((c) => c.id === "txt-1")!;
+    expect(txtOut.text_anim?.in_animation).toBe("fade");
+    expect(txtOut.text_anim?.in_duration_sec).toBeCloseTo(0.2, 5);
+    expect(txtOut.text_anim?.out_animation).toBe("slide-up");
+    expect(txtOut.text_anim?.out_duration_sec).toBeCloseTo(0.2, 5);
+
+    // When fully trimmed past in/out animation durations, animations become "none" with 0 duration
+    const heavyTrimPayload = await buildTimelineExportPayload(project, {
+      preset: "high_quality",
+      inPointSec: 2,
+      outPointSec: 5,
+      rasterizeTextClip: async (_b, id) => `C:\\Cache\\${id}.png`,
+    });
+    const heavyTxt = heavyTrimPayload.clips.find((c) => c.id === "txt-1")!;
+    expect(heavyTxt.text_anim).toEqual({
+      in_animation: "none",
+      in_duration_sec: 0,
+      out_animation: "none",
+      out_duration_sec: 0,
+    });
+  });
+
+  it("sanitizes track_volumes_pct to non-negative ints, keeps hidden video track audio, and cleans up temp PNGs on throw", async () => {
+    const project = makeTestProject();
+    const v1a = project.clips["v1-a"] as VideoClip;
+    v1a.audio.trackVolumesPct = {
+      game: 125.6,
+      mic: -15,
+      discord: Number.NaN,
+    };
+    // Hide V1 while keeping it unmuted: v1-a audio should survive as kind="audio",
+    // v1-b (audioDetached=true) and freeze-1 (no audio) should be omitted.
+    project.tracks["track-v1"].visible = false;
+
+    const payload = await buildTimelineExportPayload(project, {
+      preset: "high_quality",
+      rasterizeTextClip: async (_b, id) => `C:\\Cache\\${id}.png`,
+    });
+
+    const v1aOut = payload.clips.find((c) => c.id === "v1-a");
+    expect(v1aOut?.kind).toBe("audio");
+    expect(v1aOut?.audio?.track_volumes_pct).toEqual({
+      game: 126,
+      mic: 0,
+      discord: 0,
+    });
+    expect(payload.clips.find((c) => c.id === "v1-b")).toBeUndefined();
+    expect(payload.clips.find((c) => c.id === "freeze-1")).toBeUndefined();
+
+    // Temp PNG cleanup on throw
+    const cleanupMock = vi.fn(async () => {});
+    const failingProject = makeTestProject();
+    // Place txt-1 on a lower zIndex so it rasterizes BEFORE a later missing-path failure
+    failingProject.tracks["track-text"].zIndex = -10;
+    failingProject.assets["asset-logo"].filePath = undefined;
+
+    await expect(
+      buildTimelineExportPayload(failingProject, {
+        preset: "high_quality",
+        rasterizeTextClip: async (_b, id) => `C:\\Cache\\tmp_${id}.png`,
+        cleanupTempFiles: cleanupMock,
+      }),
+    ).rejects.toThrow(/no local file path/);
+
+    expect(cleanupMock).toHaveBeenCalledTimes(1);
+    expect(cleanupMock).toHaveBeenCalledWith(["C:\\Cache\\tmp_txt-1.png"]);
   });
 });

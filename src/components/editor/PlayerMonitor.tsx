@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  clamp,
   computeProjectDuration,
   formatSmpteTimecode,
   parseSmpteTimecode,
@@ -92,11 +93,6 @@ const MAG_OPTIONS: ReadonlyArray<{ value: string; label: string; parsed: Preview
   { value: "2", label: "200%", parsed: 2 },
 ];
 
-function clamp(val: number, min: number, max: number): number {
-  if (!Number.isFinite(val)) return min;
-  return Math.max(min, Math.min(max, val));
-}
-
 export function PlayerMonitor({
   project,
   playbackEngine,
@@ -128,6 +124,8 @@ export function PlayerMonitor({
   const monitorRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const skipBlurCommitRef = useRef(false);
+  const isCapturingRef = useRef(false);
 
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 640,
@@ -235,11 +233,13 @@ export function PlayerMonitor({
   };
 
   const handleSnapshotClick = async () => {
-    if (isCapturing) return;
+    if (isCapturingRef.current || isCapturing) return;
+    isCapturingRef.current = true;
     setIsCapturing(true);
     try {
       await onCaptureSnapshot();
     } finally {
+      isCapturingRef.current = false;
       setIsCapturing(false);
     }
   };
@@ -274,6 +274,7 @@ export function PlayerMonitor({
   );
 
   const handleTimecodeFocus = (ev: FocusEvent<HTMLInputElement>) => {
+    skipBlurCommitRef.current = false;
     setIsEditingTc(true);
     setTcDraft(formattedTimecode);
     ev.currentTarget.select();
@@ -288,10 +289,19 @@ export function PlayerMonitor({
     }
   };
 
+  const handleTimecodeBlur = () => {
+    if (skipBlurCommitRef.current) {
+      skipBlurCommitRef.current = false;
+      return;
+    }
+    commitTimecodeDraft();
+  };
+
   const handleTimecodeKeyDown = (ev: ReactKeyboardEvent<HTMLInputElement>) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
       ev.stopPropagation();
+      skipBlurCommitRef.current = true;
       commitTimecodeDraft();
       ev.currentTarget.blur();
       return;
@@ -299,6 +309,7 @@ export function PlayerMonitor({
     if (ev.key === "Escape") {
       ev.preventDefault();
       ev.stopPropagation();
+      skipBlurCommitRef.current = true;
       setIsEditingTc(false);
       ev.currentTarget.blur();
       return;
@@ -447,25 +458,27 @@ export function PlayerMonitor({
       </div>
 
       {/* Bottom Transport Bar (h-10) */}
-      <footer className="flex h-10 shrink-0 items-center justify-between gap-2 border-t border-rule bg-[var(--color-editor-panel-2,var(--color-paper-2))] px-3">
+      <footer className="flex h-10 shrink-0 items-center justify-between gap-1.5 overflow-hidden border-t border-rule bg-[var(--color-editor-panel-2,var(--color-paper-2))] px-2">
         {/* Left: Editable SMPTE Timecode + Duration */}
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex min-w-0 shrink items-center gap-1">
           <input
             type="text"
             aria-label="Playhead SMPTE timecode"
             value={isEditingTc ? tcDraft : formattedTimecode}
             onFocus={handleTimecodeFocus}
             onChange={(e) => setTcDraft(e.target.value)}
-            onBlur={commitTimecodeDraft}
+            onBlur={handleTimecodeBlur}
             onKeyDown={handleTimecodeKeyDown}
-            className="h-6 w-[5.5rem] rounded-none border border-rule bg-paper px-1.5 text-center text-xs font-medium text-[var(--color-editor-accent-blue,var(--color-accent))] tabular-nums hover:border-rule-2 transition-colors"
+            className="h-6 w-[4.75rem] shrink-0 rounded-none border border-rule bg-paper px-1 text-center text-[11px] font-medium text-[var(--color-editor-accent-blue,var(--color-accent))] tabular-nums hover:border-rule-2 transition-colors"
           />
-          <span className="text-xs text-muted">/</span>
-          <span className="text-xs text-muted tabular-nums">{formattedDuration}</span>
+          <span className="hidden text-xs text-muted xl:inline">/</span>
+          <span className="hidden truncate text-[11px] text-muted tabular-nums xl:inline">
+            {formattedDuration}
+          </span>
         </div>
 
         {/* Center: Transport Controls + Shuttle Indicator */}
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             onClick={() => onSeek(0)}
@@ -527,7 +540,7 @@ export function PlayerMonitor({
         </div>
 
         {/* Right: Mute Toggle, Aspect Ratio Selector, Fullscreen Toggle */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
             onClick={onTogglePreviewMute}

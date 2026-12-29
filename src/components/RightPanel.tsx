@@ -24,6 +24,8 @@ export function RightPanel({
 }: RightPanelProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const secondaryAudioRefs = useRef<Record<number, HTMLAudioElement | null>>({});
+  const trimStartSecRef = useRef(selectedClip?.trimStartSec ?? 0);
+  trimStartSecRef.current = selectedClip?.trimStartSec ?? 0;
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [waveform, setWaveform] = useState<number[]>([]);
@@ -72,10 +74,14 @@ export function RightPanel({
   useEffect(() => {
     secondaryAudioRefs.current = {};
     setIsPlaying(false);
-    setCurrentTime(selectedClip?.trimStartSec ?? 0);
-    if (videoRef.current) {
-      videoRef.current.pause();
-      videoRef.current.currentTime = selectedClip?.trimStartSec ?? 0;
+    const initialTime = trimStartSecRef.current;
+    setCurrentTime(initialTime);
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      if (video.readyState >= 1) {
+        video.currentTime = initialTime;
+      }
     }
 
     let cancelled = false;
@@ -100,12 +106,7 @@ export function RightPanel({
     return () => {
       cancelled = true;
     };
-  }, [
-    selectedClip?.id,
-    selectedClip?.filePath,
-    selectedClip?.trimStartSec,
-    selectedClip?.audioTracks,
-  ]);
+  }, [selectedClip?.id, selectedClip?.filePath, selectedClip?.audioTracks]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -134,7 +135,7 @@ export function RightPanel({
 
   const syncSecondaryAudioTime = (targetSec: number) => {
     Object.values(secondaryAudioRefs.current).forEach((audio) => {
-      if (!audio) return;
+      if (!audio || audio.readyState < 1) return;
       if (Math.abs(audio.currentTime - targetSec) > 0.08) {
         audio.currentTime = targetSec;
       }
@@ -157,9 +158,16 @@ export function RightPanel({
     if (!video || !selectedClip?.videoUrl) return;
     if (video.paused) {
       syncSecondaryAudioTime(video.currentTime);
-      void video.play();
-      syncSecondaryAudioPlayback(true);
-      setIsPlaying(true);
+      void video
+        .play()
+        .then(() => {
+          syncSecondaryAudioPlayback(true);
+          setIsPlaying(true);
+        })
+        .catch(() => {
+          syncSecondaryAudioPlayback(false);
+          setIsPlaying(false);
+        });
     } else {
       video.pause();
       syncSecondaryAudioPlayback(false);
@@ -172,7 +180,9 @@ export function RightPanel({
     const duration = selectedClip?.durationSec ?? 0;
     if (!video || duration <= 0) return;
     const targetSec = Math.max(0, Math.min(duration, ratio * duration));
-    video.currentTime = targetSec;
+    if (video.readyState >= 1) {
+      video.currentTime = targetSec;
+    }
     syncSecondaryAudioTime(targetSec);
     setCurrentTime(Math.floor(targetSec));
   };
@@ -290,6 +300,22 @@ export function RightPanel({
                   onPause={() => {
                     syncSecondaryAudioPlayback(false);
                     setIsPlaying(false);
+                  }}
+                  onWaiting={() => {
+                    syncSecondaryAudioPlayback(false);
+                  }}
+                  onStalled={() => {
+                    syncSecondaryAudioPlayback(false);
+                  }}
+                  onPlaying={() => {
+                    syncSecondaryAudioTime(videoRef.current?.currentTime ?? 0);
+                    syncSecondaryAudioPlayback(true);
+                    setIsPlaying(true);
+                  }}
+                  onLoadedMetadata={(e) => {
+                    if (trimStartSecRef.current > 0 && e.currentTarget.currentTime === 0) {
+                      e.currentTarget.currentTime = trimStartSecRef.current;
+                    }
                   }}
                   onSeeked={(e) => {
                     syncSecondaryAudioTime(e.currentTarget.currentTime);

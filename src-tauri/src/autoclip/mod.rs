@@ -6,12 +6,12 @@ pub mod vision;
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -102,18 +102,28 @@ impl Cs2GsiTracker {
     }
 }
 
-/// Tracks Dota 2 kills, killstreaks, deaths, and Roshan state across GSI payloads.
+/// Tracks Dota 2 kills, timed multi-kills, deaths, and Roshan state across GSI payloads.
 #[derive(Debug, Default)]
 pub struct Dota2GsiTracker {
     last_kills: u32,
     last_deaths: u32,
-    last_streak: u32,
     last_roshan_state: String,
+    recent_kill_times: Vec<Instant>,
     initialized: bool,
 }
 
+const DOTA2_MULTIKILL_WINDOW: Duration = Duration::from_secs(18);
+
 impl Dota2GsiTracker {
     pub fn process_json(&mut self, json: &Value) -> Vec<(&'static str, &'static str)> {
+        self.process_json_at(json, Instant::now())
+    }
+
+    pub fn process_json_at(
+        &mut self,
+        json: &Value,
+        now: Instant,
+    ) -> Vec<(&'static str, &'static str)> {
         let mut events = Vec::new();
         let player = json.get("player");
         let kills = player
@@ -122,10 +132,6 @@ impl Dota2GsiTracker {
             .unwrap_or(0) as u32;
         let deaths = player
             .and_then(|p| p.get("deaths"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        let streak = player
-            .and_then(|p| p.get("kill_streak"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
         let roshan = json
@@ -139,24 +145,37 @@ impl Dota2GsiTracker {
             self.initialized = true;
             self.last_kills = kills;
             self.last_deaths = deaths;
-            self.last_streak = streak;
+            self.last_roshan_state = roshan;
+            self.recent_kill_times.clear();
+            return events;
+        }
+
+        // New match reset when kill/death counters drop.
+        if kills < self.last_kills || deaths < self.last_deaths {
+            self.recent_kill_times.clear();
+            self.last_kills = kills;
+            self.last_deaths = deaths;
             self.last_roshan_state = roshan;
             return events;
         }
 
         if kills > self.last_kills {
             let delta = kills - self.last_kills;
-            if streak >= 5 || delta >= 5 {
-                events.push(("rampage", "Rampage"));
-            } else if streak == 4 {
-                events.push(("ultra_kill", "Ultra Kill"));
-            } else if streak == 3 {
-                events.push(("triple_kill", "Triple Kill"));
-            } else if streak == 2 {
-                events.push(("double_kill", "Double Kill"));
+            self.recent_kill_times
+                .retain(|t| now.saturating_duration_since(*t) <= DOTA2_MULTIKILL_WINDOW);
+            for _ in 0..delta {
+                self.recent_kill_times.push(now);
+            }
+            match self.recent_kill_times.len() {
+                k if k >= 5 => events.push(("rampage", "Rampage")),
+                4 => events.push(("ultra_kill", "Ultra Kill")),
+                3 => events.push(("triple_kill", "Triple Kill")),
+                2 => events.push(("double_kill", "Double Kill")),
+                _ => {}
             }
         }
         if deaths > self.last_deaths {
+            self.recent_kill_times.clear();
             events.push(("death", "Eigener Tod"));
         }
         if roshan != self.last_roshan_state && roshan == "respawn_base" {
@@ -165,9 +184,38 @@ impl Dota2GsiTracker {
 
         self.last_kills = kills;
         self.last_deaths = deaths;
-        self.last_streak = streak;
         self.last_roshan_state = roshan;
         events
+    }
+}
+
+/// Stateful wrapper for LoL Live Client Data events with baseline init and match-reset detection.
+#[derive(Debug, Default)]
+pub struct LolEventTracker {
+    last_event_id: i64,
+    initialized: bool,
+}
+
+impl LolEventTracker {
+    pub fn process_json(&mut self, json: &Value) -> Vec<(&'static str, &'static str)> {
+        let Some(events) = json.get("Events").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        let max_id = events
+            .iter()
+            .filter_map(|ev| ev.get("EventID").and_then(|v| v.as_i64()))
+            .max();
+        if !self.initialized {
+            self.initialized = true;
+            self.last_event_id = max_id.unwrap_or(-1);
+            return Vec::new();
+        }
+        if let Some(m) = max_id {
+            if m < self.last_event_id {
+                self.last_event_id = -1;
+            }
+        }
+        parse_lol_events(json, &mut self.last_event_id)
     }
 }
 
@@ -178,12 +226,15 @@ pub fn parse_lol_events(json: &Value, last_event_id: &mut i64) -> Vec<(&'static 
         return out;
     };
 
+    let mut max_seen = *last_event_id;
     for ev in events {
         let id = ev.get("EventID").and_then(|v| v.as_i64()).unwrap_or(-1);
         if id <= *last_event_id {
             continue;
         }
-        *last_event_id = id;
+        if id > max_seen {
+            max_seen = id;
+        }
 
         let name = ev.get("EventName").and_then(|v| v.as_str()).unwrap_or("");
         match name {
@@ -206,7 +257,38 @@ pub fn parse_lol_events(json: &Value, last_event_id: &mut i64) -> Vec<(&'static 
             _ => {}
         }
     }
+    *last_event_id = max_seen;
     out
+}
+
+/// Stateful wrapper for War Thunder `/hudmsg` polling with baseline init and match-reset detection.
+#[derive(Debug, Default)]
+pub struct WarThunderHudTracker {
+    last_id: i64,
+    initialized: bool,
+}
+
+impl WarThunderHudTracker {
+    pub fn process_json(&mut self, json: &Value) -> Vec<(&'static str, &'static str)> {
+        let Some(damage) = json.get("damage").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        let max_id = damage
+            .iter()
+            .filter_map(|ev| ev.get("id").and_then(|v| v.as_i64()))
+            .max();
+        if !self.initialized {
+            self.initialized = true;
+            self.last_id = max_id.unwrap_or(-1);
+            return Vec::new();
+        }
+        if let Some(m) = max_id {
+            if m < self.last_id {
+                self.last_id = -1;
+            }
+        }
+        parse_warthunder_hudmsg(json, &mut self.last_id)
+    }
 }
 
 /// Parses War Thunder local HTTP `/hudmsg` JSON messages (`http://127.0.0.1:8111/hudmsg?lastEvt=0&lastDmg=0`).
@@ -219,26 +301,36 @@ pub fn parse_warthunder_hudmsg(
         return out;
     };
     let mut kills_in_batch = 0u32;
+    let mut max_seen = *last_id;
     for entry in damage {
         let id = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(-1);
         if id <= *last_id {
             continue;
         }
-        *last_id = id;
+        if id > max_seen {
+            max_seen = id;
+        }
         let msg = entry
             .get("msg")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .to_ascii_lowercase();
-        if msg.contains("destroyed") || msg.contains("zerstört") || msg.contains("shot down") {
+            .to_lowercase();
+        // Check death predicates strictly before kill predicates because death strings also contain "destroyed"/"zerstört".
+        if msg.contains("you were destroyed")
+            || msg.contains("you have been destroyed")
+            || msg.contains("wurden zerstört")
+            || msg.contains("wurdest zerstört")
+            || msg.contains("you crashed")
+        {
+            out.push(("death", "Zerstört"));
+        } else if msg.contains("destroyed") || msg.contains("zerstört") || msg.contains("shot down") {
             kills_in_batch += 1;
             out.push(("kill", "Abschuss"));
         } else if msg.contains("critical") || msg.contains("kritisch") {
             out.push(("critical", "Kritischer Treffer"));
-        } else if msg.contains("you were destroyed") || msg.contains("wurden zerstört") {
-            out.push(("death", "Zerstört"));
         }
     }
+    *last_id = max_seen;
     if kills_in_batch >= 2 {
         out.push(("multi_kill", "Multi-Kill"));
     }
@@ -404,6 +496,18 @@ fn find_enabled_trigger(
     Some((rule.name.clone(), rule.clip_duration_sec.clamp(10, 120), cooldown))
 }
 
+fn wait_for_stop(stop_signal: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let (lock, cvar) = stop_signal;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return true;
+    }
+    let (guard, _) = cvar
+        .wait_timeout(guard, timeout)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
 #[derive(Clone)]
 struct TriggerContext {
     app_handle: AppHandle,
@@ -412,6 +516,8 @@ struct TriggerContext {
     metadata: Arc<Mutex<MetadataStore>>,
     probe_cache: Arc<Mutex<ProbeCacheStore>>,
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl TriggerContext {
@@ -492,23 +598,40 @@ impl TriggerContext {
         let capture_arc = Arc::clone(&self.capture);
         let meta_arc = Arc::clone(&self.metadata);
         let probe_cache_arc = Arc::clone(&self.probe_cache);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let stop_signal = Arc::clone(&self.stop_signal);
 
         thread::spawn(move || {
-            if delay > 0 {
-                thread::sleep(Duration::from_secs(u64::from(delay)));
+            if delay > 0 && wait_for_stop(&stop_signal, Duration::from_secs(u64::from(delay))) {
+                return;
+            }
+            if stop_flag.load(Ordering::SeqCst) {
+                return;
             }
             let clips_dir = PathBuf::from(&current_settings.clips_folder);
-            let (saved_path, audio_roles) = {
+            let prepared = {
                 let Ok(mut manager) = capture_arc.lock() else {
                     return;
                 };
-                let roles = manager.active_audio_roles();
-                match manager.save_clip(&clips_dir, duration_sec, &game_name) {
-                    Ok(p) => (p, roles),
+                match manager.prepare_clip_save(&clips_dir, duration_sec, Some(&game_name)) {
+                    Ok(p) => p,
                     Err(err) => {
-                        eprintln!("Clipmaid Auto-Clip save failed ({game_name} · {event_label}): {err}");
+                        eprintln!(
+                            "Clipmaid Auto-Clip prepare failed ({game_name} · {event_label}): {err}"
+                        );
                         return;
                     }
+                }
+            };
+            if stop_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            let audio_roles = prepared.audio_roles.clone();
+            let saved_path = match ReplayBufferManager::execute_prepared_clip_save(&prepared) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Clipmaid Auto-Clip save failed ({game_name} · {event_label}): {err}");
+                    return;
                 }
             };
 
@@ -520,6 +643,7 @@ impl TriggerContext {
                 "gaming",
                 badge,
                 audio_roles,
+                Vec::new(),
                 &meta_arc,
                 &probe_cache_arc,
             ) {
@@ -548,19 +672,142 @@ impl TriggerContext {
     }
 }
 
-fn read_http_post_body(stream: &mut TcpStream) -> Option<(String, String)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut raw = vec![0u8; 65_536];
-    let n = stream.read(&mut raw).ok()?;
-    if n == 0 {
-        return None;
+const MAX_GSI_REQUEST_BYTES: usize = 65_536;
+
+fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
     }
-    raw.truncate(n);
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let (header, body) = text.split_once("\r\n\r\n")?;
-    let first_line = header.lines().next()?;
-    let path = first_line.split_whitespace().nth(1)?.to_string();
-    Some((path, body.to_string()))
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        trimmed
+    };
+    host_only.eq_ignore_ascii_case("127.0.0.1") || host_only.eq_ignore_ascii_case("localhost")
+}
+
+fn read_http_post_body(stream: &mut TcpStream) -> Result<(String, String), (&'static str, &'static str)> {
+    let timeout = Some(Duration::from_millis(500));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    let mut raw: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+
+    // 1. Loop until complete headers (\r\n\r\n) are read, enforcing the 64 KB cap.
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() >= MAX_GSI_REQUEST_BYTES {
+            return Err(("413 Payload Too Large", "Request too large"));
+        }
+        let remaining = MAX_GSI_REQUEST_BYTES - raw.len();
+        let read_len = chunk.len().min(remaining);
+        let n = stream
+            .read(&mut chunk[..read_len])
+            .map_err(|_| ("400 Bad Request", "Read error"))?;
+        if n == 0 {
+            return Err(("400 Bad Request", "Incomplete request headers"));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+
+    let header_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| ("400 Bad Request", "Invalid header encoding"))?;
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next().ok_or(("400 Bad Request", "Missing request line"))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or(("400 Bad Request", "Missing method"))?;
+    let raw_path = parts.next().ok_or(("400 Bad Request", "Missing path"))?;
+    if method != "POST" {
+        return Err(("405 Method Not Allowed", "Only POST allowed"));
+    }
+    let path = raw_path
+        .split_once('?')
+        .map_or(raw_path, |(p, _)| p)
+        .to_string();
+
+    let mut host_header: Option<&str> = None;
+    let mut content_type: Option<&str> = None;
+    let mut content_length: Option<usize> = None;
+
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim();
+        let val = value.trim();
+        if key.eq_ignore_ascii_case("origin") || key.eq_ignore_ascii_case("sec-fetch-site") {
+            return Err(("403 Forbidden", "Cross-origin requests rejected"));
+        } else if key.eq_ignore_ascii_case("host") {
+            host_header = Some(val);
+        } else if key.eq_ignore_ascii_case("content-type") {
+            content_type = Some(val);
+        } else if key.eq_ignore_ascii_case("content-length") {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| ("400 Bad Request", "Invalid Content-Length"))?;
+            content_length = Some(parsed);
+        }
+    }
+
+    match host_header {
+        Some(h) if is_loopback_host_header(h) => {}
+        _ => return Err(("403 Forbidden", "Invalid Host header")),
+    }
+
+    let is_json = content_type.is_some_and(|ct| {
+        let mime = ct.split(';').next().unwrap_or("").trim();
+        mime.eq_ignore_ascii_case("application/json")
+    });
+    if !is_json {
+        return Err(("415 Unsupported Media Type", "Expected application/json"));
+    }
+
+    let body_len = content_length.ok_or(("400 Bad Request", "Missing Content-Length"))?;
+    if body_len > MAX_GSI_REQUEST_BYTES {
+        return Err(("413 Payload Too Large", "Body exceeds 64 KB limit"));
+    }
+
+    let body_start = header_end + 4;
+    if body_start + body_len > MAX_GSI_REQUEST_BYTES {
+        return Err(("413 Payload Too Large", "Request exceeds 64 KB limit"));
+    }
+
+    // 2. Loop reading remaining body bytes until Content-Length is satisfied.
+    while raw.len() - body_start < body_len {
+        let need = body_len - (raw.len() - body_start);
+        let read_len = chunk.len().min(need);
+        let n = stream
+            .read(&mut chunk[..read_len])
+            .map_err(|_| ("400 Bad Request", "Body read error"))?;
+        if n == 0 {
+            return Err(("400 Bad Request", "Incomplete request body"));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+
+    let body = String::from_utf8(raw[body_start..body_start + body_len].to_vec())
+        .map_err(|_| ("400 Bad Request", "Invalid UTF-8 body"))?;
+    Ok((path, body))
 }
 
 fn is_port_open(port: u16) -> bool {
@@ -575,7 +822,7 @@ fn fetch_local_json_via_curl(url: &str) -> Option<Value> {
     let mut cmd = Command::new("curl");
     ffmpeg::configure_no_window(&mut cmd);
     let output = cmd
-        .args(["-s", "-k", "--max-time", "1", url])
+        .args(["-s", "-f", "-k", "--max-time", "1", url])
         .output()
         .ok()?;
     if !output.status.success() || output.stdout.is_empty() {
@@ -600,6 +847,7 @@ fn minecraft_latest_log_path() -> Option<PathBuf> {
 /// Manages background Auto-Clip listeners (local HTTP GSI, API/log pollers, Vision OCR, Voice-Hype).
 pub struct AutoClipManager {
     stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -619,6 +867,7 @@ impl AutoClipManager {
     pub fn new() -> Self {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
             threads: Vec::new(),
         }
     }
@@ -633,6 +882,7 @@ impl AutoClipManager {
     ) {
         self.stop();
         self.stop_flag.store(false, Ordering::SeqCst);
+        *self.stop_signal.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
 
         let ctx = TriggerContext {
             app_handle,
@@ -641,6 +891,8 @@ impl AutoClipManager {
             metadata,
             probe_cache,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            stop_flag: Arc::clone(&self.stop_flag),
+            stop_signal: Arc::clone(&self.stop_signal),
         };
 
         let gsi_port = settings
@@ -650,6 +902,7 @@ impl AutoClipManager {
 
         // 1. Local HTTP GSI listener for CS2 & Dota 2
         let stop_gsi = Arc::clone(&self.stop_flag);
+        let stop_sig_gsi = Arc::clone(&self.stop_signal);
         let ctx_gsi = ctx.clone();
         self.threads.push(thread::spawn(move || {
             let addr = format!("127.0.0.1:{gsi_port}");
@@ -663,29 +916,45 @@ impl AutoClipManager {
 
             while !stop_gsi.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        if let Some((path, body)) = read_http_post_body(&mut stream) {
-                            if let Ok(json) = serde_json::from_str::<Value>(&body) {
-                                if path.starts_with("/dota2") {
+                    Ok((mut stream, _)) => match read_http_post_body(&mut stream) {
+                        Ok((path, body)) => match path.as_str() {
+                            "/dota2" => {
+                                if let Ok(json) = serde_json::from_str::<Value>(&body) {
                                     for (tid, label) in dota.process_json(&json) {
                                         ctx_gsi.maybe_trigger("dota2", tid, label);
                                     }
+                                    send_http_response(&mut stream, "200 OK", "OK");
                                 } else {
+                                    send_http_response(&mut stream, "400 Bad Request", "Invalid JSON");
+                                }
+                            }
+                            "/cs2" => {
+                                if let Ok(json) = serde_json::from_str::<Value>(&body) {
                                     for (tid, label) in cs2.process_json(&json) {
                                         ctx_gsi.maybe_trigger("cs2", tid, label);
                                     }
+                                    send_http_response(&mut stream, "200 OK", "OK");
+                                } else {
+                                    send_http_response(&mut stream, "400 Bad Request", "Invalid JSON");
                                 }
                             }
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
-                            );
+                            _ => {
+                                send_http_response(&mut stream, "404 Not Found", "Unknown endpoint");
+                            }
+                        },
+                        Err((status, msg)) => {
+                            send_http_response(&mut stream, status, msg);
+                        }
+                    },
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if wait_for_stop(&stop_sig_gsi, Duration::from_millis(120)) {
+                            break;
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(120));
-                    }
                     Err(_) => {
-                        thread::sleep(Duration::from_millis(250));
+                        if wait_for_stop(&stop_sig_gsi, Duration::from_millis(250)) {
+                            break;
+                        }
                     }
                 }
             }
@@ -693,15 +962,17 @@ impl AutoClipManager {
 
         // 2. Background poller for LoL, War Thunder, Minecraft log, Vision OCR (BETA), and Voice-Hype (BETA)
         let stop_poll = Arc::clone(&self.stop_flag);
+        let stop_sig_poll = Arc::clone(&self.stop_signal);
         let ctx_poll = ctx;
         self.threads.push(thread::spawn(move || {
-            let mut lol_last_event_id: i64 = -1;
-            let mut wt_last_id: i64 = -1;
+            let mut lol_tracker = LolEventTracker::default();
+            let mut wt_tracker = WarThunderHudTracker::default();
             let mut mc_offset: u64 = minecraft_latest_log_path()
                 .and_then(|p| fs::metadata(p).ok())
                 .map(|m| m.len())
                 .unwrap_or(0);
             let mut ocr_prev_hash: u64 = 0;
+            let mut ocr_session = vision::VisionOcrSession::new();
 
             while !stop_poll.load(Ordering::SeqCst) {
                 let cfg = ctx_poll
@@ -711,7 +982,9 @@ impl AutoClipManager {
                     .unwrap_or_default();
 
                 if !cfg.enabled {
-                    thread::sleep(Duration::from_millis(1500));
+                    if wait_for_stop(&stop_sig_poll, Duration::from_millis(1500)) {
+                        break;
+                    }
                     continue;
                 }
 
@@ -726,7 +999,7 @@ impl AutoClipManager {
                     if let Some(json) =
                         fetch_local_json_via_curl("https://127.0.0.1:2999/liveclientdata/eventdata")
                     {
-                        for (tid, label) in parse_lol_events(&json, &mut lol_last_event_id) {
+                        for (tid, label) in lol_tracker.process_json(&json) {
                             ctx_poll.maybe_trigger("lol", tid, label);
                         }
                     }
@@ -738,13 +1011,13 @@ impl AutoClipManager {
                     if let Some(json) =
                         fetch_local_json_via_curl("http://127.0.0.1:8111/hudmsg?lastEvt=0&lastDmg=0")
                     {
-                        for (tid, label) in parse_warthunder_hudmsg(&json, &mut wt_last_id) {
+                        for (tid, label) in wt_tracker.process_json(&json) {
                             ctx_poll.maybe_trigger("warthunder", tid, label);
                         }
                     }
                 }
 
-                // Minecraft Java latest.log tail
+                // Minecraft Java latest.log tail (raw byte reads so non-UTF-8 lines never stall)
                 if cfg.games.iter().any(|g| g.id == "minecraft" && g.enabled) {
                     if let Some(log_path) = minecraft_latest_log_path() {
                         if let Ok(mut file) = File::open(&log_path) {
@@ -755,15 +1028,30 @@ impl AutoClipManager {
                                 if meta.len() > mc_offset
                                     && file.seek(SeekFrom::Start(mc_offset)).is_ok()
                                 {
-                                    let mut new_text = String::new();
-                                    if file.read_to_string(&mut new_text).is_ok() {
-                                        mc_offset = meta.len();
-                                        for line in new_text.lines() {
-                                            if let Some((tid, label)) =
-                                                parse_minecraft_log_line(line)
-                                            {
-                                                ctx_poll.maybe_trigger("minecraft", tid, label);
+                                    let mut reader = BufReader::new(file);
+                                    let mut line_buf = Vec::new();
+                                    loop {
+                                        line_buf.clear();
+                                        match reader.read_until(b'\n', &mut line_buf) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                // Only advance past complete lines unless at EOF with trailing bytes
+                                                // that won't stall further reads; advancing on '\n' avoids split lines.
+                                                if line_buf.ends_with(b"\n") {
+                                                    mc_offset += n as u64;
+                                                    let line = String::from_utf8_lossy(&line_buf);
+                                                    if let Some((tid, label)) =
+                                                        parse_minecraft_log_line(&line)
+                                                    {
+                                                        ctx_poll.maybe_trigger(
+                                                            "minecraft", tid, label,
+                                                        );
+                                                    }
+                                                } else {
+                                                    break;
+                                                }
                                             }
+                                            Err(_) => break,
                                         }
                                     }
                                 }
@@ -782,7 +1070,7 @@ impl AutoClipManager {
                             .any(|g| g.id == rule_id && g.is_beta && g.enabled)
                         {
                             if let Some((tid, label)) =
-                                vision::capture_and_ocr_hud(rule_id, &mut ocr_prev_hash)
+                                ocr_session.capture_and_ocr_hud(rule_id, &mut ocr_prev_hash)
                             {
                                 ctx_poll.maybe_trigger(rule_id, &tid, &label);
                             }
@@ -790,13 +1078,17 @@ impl AutoClipManager {
                     }
                 }
 
-                thread::sleep(Duration::from_millis(1200));
+                if wait_for_stop(&stop_sig_poll, Duration::from_millis(1200)) {
+                    break;
+                }
             }
         }));
     }
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        *self.stop_signal.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.stop_signal.1.notify_all();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
@@ -844,15 +1136,98 @@ mod tests {
     #[test]
     fn dota2_gsi_detects_streaks_and_roshan() {
         let mut tracker = Dota2GsiTracker::default();
+        let t0 = Instant::now();
         assert!(tracker
-            .process_json(&json!({ "player": { "kills": 0, "deaths": 0, "kill_streak": 0 }, "map": { "roshan_state": "alive" } }))
+            .process_json_at(
+                &json!({ "player": { "kills": 0, "deaths": 0, "kill_streak": 0 }, "map": { "roshan_state": "alive" } }),
+                t0
+            )
             .is_empty());
-        let ev = tracker.process_json(&json!({
-            "player": { "kills": 3, "deaths": 0, "kill_streak": 3 },
-            "map": { "roshan_state": "respawn_base" }
-        }));
+        let ev = tracker.process_json_at(
+            &json!({
+                "player": { "kills": 3, "deaths": 0, "kill_streak": 3 },
+                "map": { "roshan_state": "respawn_base" }
+            }),
+            t0 + Duration::from_secs(5),
+        );
         assert!(ev.contains(&("triple_kill", "Triple Kill")));
         assert!(ev.contains(&("roshan", "Roshan besiegt")));
+
+        // Kill after the multi-kill window expires should not report a fake rampage/ultra_kill
+        // even when kill_streak is high.
+        let ev_late = tracker.process_json_at(
+            &json!({
+                "player": { "kills": 4, "deaths": 0, "kill_streak": 4 },
+                "map": { "roshan_state": "respawn_base" }
+            }),
+            t0 + Duration::from_secs(40),
+        );
+        assert!(ev_late.is_empty());
+    }
+
+    #[test]
+    fn warthunder_distinguishes_kills_from_deaths() {
+        let mut wt_id = -1;
+        let ev = parse_warthunder_hudmsg(
+            &json!({
+                "damage": [
+                    { "id": 1, "msg": "Player destroyed Enemy Tank" },
+                    { "id": 2, "msg": "You were destroyed by Enemy" },
+                    { "id": 3, "msg": "Sie wurden zerstört von Gegner" },
+                    { "id": 4, "msg": "Gegner zerstört" }
+                ]
+            }),
+            &mut wt_id,
+        );
+        assert_eq!(
+            ev,
+            vec![
+                ("kill", "Abschuss"),
+                ("death", "Zerstört"),
+                ("death", "Zerstört"),
+                ("kill", "Abschuss"),
+                ("multi_kill", "Multi-Kill"),
+            ]
+        );
+    }
+
+    #[test]
+    fn lol_and_wt_trackers_baseline_and_reset_on_new_match() {
+        let mut lol = LolEventTracker::default();
+        assert!(lol
+            .process_json(&json!({
+                "Events": [{ "EventID": 10, "EventName": "FirstBlood" }]
+            }))
+            .is_empty());
+        assert_eq!(
+            lol.process_json(&json!({
+                "Events": [
+                    { "EventID": 10, "EventName": "FirstBlood" },
+                    { "EventID": 11, "EventName": "DragonKill" }
+                ]
+            })),
+            vec![("objective", "Dragon Kill")]
+        );
+        // New match resets EventID back to 1
+        assert_eq!(
+            lol.process_json(&json!({
+                "Events": [{ "EventID": 1, "EventName": "FirstBlood" }]
+            })),
+            vec![("first_blood", "First Blood")]
+        );
+
+        let mut wt = WarThunderHudTracker::default();
+        assert!(wt
+            .process_json(&json!({
+                "damage": [{ "id": 50, "msg": "Player destroyed Enemy" }]
+            }))
+            .is_empty());
+        assert_eq!(
+            wt.process_json(&json!({
+                "damage": [{ "id": 1, "msg": "You were destroyed" }]
+            })),
+            vec![("death", "Zerstört")]
+        );
     }
 
     #[test]

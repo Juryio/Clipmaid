@@ -38,10 +38,14 @@ export function OverlayBanner() {
       document.documentElement.dataset.radius = next.radius || "rounded";
       document.documentElement.dataset.border = next.border || "crisp";
       setPayload(next);
-    }).then((fn) => {
-      if (active) unlisten = fn;
-      else fn();
-    });
+    })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch((error) => {
+        console.error("[OverlayBanner] listen failed:", error);
+      });
 
     return () => {
       active = false;
@@ -59,6 +63,15 @@ export function OverlayBanner() {
     ) : (
       <Sparkles className="h-4 w-4 text-accent" aria-hidden="true" />
     );
+
+  const badgeLabel =
+    payload.kind === "screenshot"
+      ? "FOTO"
+      : payload.kind === "record_start"
+        ? "REC"
+        : payload.kind === "record_stop"
+          ? "SAVED"
+          : "CLIP";
 
   return (
     <div className="flex h-screen w-screen items-center justify-center p-2 select-none">
@@ -95,7 +108,7 @@ export function OverlayBanner() {
         </div>
 
         <span className="shrink-0 rounded-lg border border-accent/40 bg-accent-soft px-2 py-0.5 text-[10px] font-semibold tracking-wider text-accent uppercase">
-          CLIP
+          {badgeLabel}
         </span>
 
         {/* Smooth 3.5s countdown glow bar */}

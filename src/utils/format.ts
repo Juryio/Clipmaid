@@ -45,6 +45,7 @@ export const DEFAULT_SETTINGS: ClipmaidSettings = {
   ],
   recording_hotkey: "Alt+R",
   screenshot_hotkey: "F9",
+  bookmark_hotkey: "Alt+B",
   ui_theme: "arctic",
   ui_font: "modern",
   overlay_position: "top-right",
@@ -73,10 +74,12 @@ export function computeWeeklyStreak(clipTimestampsMs: number[]): {
   startOfWeek.setDate(startOfWeek.getDate() - todayIndex);
 
   const clippedDayKeys = new Set(
-    clipTimestampsMs.map((ts) => {
-      const d = new Date(ts);
-      return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-    }),
+    clipTimestampsMs
+      .filter((ts) => Number.isFinite(ts))
+      .map((ts) => {
+        const d = new Date(ts);
+        return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      }),
   );
 
   const days: StreakDay[] = WEEKDAY_LABELS.map((label, idx) => {
@@ -111,30 +114,29 @@ export function computeWeeklyStreak(clipTimestampsMs: number[]): {
 }
 
 export function formatDuration(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
+  const safe = Number.isFinite(totalSeconds)
+    ? Math.max(0, Math.floor(totalSeconds))
+    : 0;
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 export function formatShortTime(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
+  const safe = Number.isFinite(totalSeconds)
+    ? Math.max(0, Math.floor(totalSeconds))
+    : 0;
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
-export function formatTimecode(totalSeconds: number): string {
-  const safe = Math.max(0, totalSeconds);
-  const tenthsTotal = Math.round(safe * 10);
-  const mins = Math.floor(tenthsTotal / 600);
-  const secs = Math.floor((tenthsTotal % 600) / 10);
-  const tenths = tenthsTotal % 10;
-  return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
-}
-
-export function formatRulerTime(totalSeconds: number, showFrames: boolean, fps = 60): string {
-  const safe = Math.max(0, totalSeconds);
+export function formatRulerTime(
+  totalSeconds: number,
+  showFrames: boolean,
+  fps = 60,
+): string {
+  const safe = Number.isFinite(totalSeconds) ? Math.max(0, totalSeconds) : 0;
   const whole = Math.floor(safe);
   const hrs = Math.floor(whole / 3600);
   const mins = Math.floor((whole % 3600) / 60);
@@ -145,13 +147,16 @@ export function formatRulerTime(totalSeconds: number, showFrames: boolean, fps =
       ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}`
       : `${pad(mins)}:${pad(secs)}`;
   if (!showFrames) return base;
-  const f = fps > 0 ? fps : 60;
-  const frames = Math.floor((safe - whole) * f + 1e-6) % Math.max(1, Math.round(f));
+  const f = Number.isFinite(fps) && fps > 0 ? fps : 60;
+  const frames =
+    Math.floor((safe - whole) * f + 1e-6) % Math.max(1, Math.round(f));
   return `${base}:${pad(frames)}`;
 }
 
 export function formatSessionClock(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
+  const safe = Number.isFinite(totalSeconds)
+    ? Math.max(0, Math.floor(totalSeconds))
+    : 0;
   const hrs = Math.floor(safe / 3600);
   const mins = Math.floor((safe % 3600) / 60);
   const secs = safe % 60;
@@ -159,11 +164,12 @@ export function formatSessionClock(totalSeconds: number): string {
 }
 
 export function formatGbGerman(gb: number): string {
-  return gb.toFixed(1).replace(".", ",");
+  const safe = Number.isFinite(gb) ? gb : 0;
+  return safe.toFixed(1).replace(".", ",");
 }
 
 export function formatBytesCompact(bytes: number): string {
-  if (bytes <= 0) return "0 MB";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
   const tb = bytes / 1_099_511_627_776;
   if (tb >= 1) return `${tb.toFixed(2)} TB`;
   const gb = bytes / 1_073_741_824;
@@ -173,6 +179,7 @@ export function formatBytesCompact(bytes: number): string {
 }
 
 export function formatRelativeTime(timestampMs: number): string {
+  if (!Number.isFinite(timestampMs)) return "Gerade eben";
   const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
   if (diffSec < 60) return "Gerade eben";
   const diffMin = Math.floor(diffSec / 60);

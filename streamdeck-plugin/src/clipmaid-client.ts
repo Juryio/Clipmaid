@@ -1,4 +1,47 @@
+import fs from "node:fs";
+import path from "node:path";
+
 export const DEFAULT_PORT = 47621;
+export const TOKEN_HEADER_NAME = "X-Clipmaid-Token";
+
+let cachedToken: string | null | undefined = undefined;
+
+function getTokenFilePath(): string | null {
+  const appData = process.env.APPDATA?.trim();
+  if (!appData) return null;
+  return path.join(appData, "Clipmaid", "streamdeck.token");
+}
+
+export function readAuthToken(forceReload = false): string | null {
+  if (!forceReload && cachedToken !== undefined) {
+    return cachedToken;
+  }
+
+  const tokenPath = getTokenFilePath();
+  if (!tokenPath) {
+    cachedToken = null;
+    return null;
+  }
+
+  try {
+    const token = fs.readFileSync(tokenPath, "utf8").trim();
+    cachedToken = token.length > 0 ? token : null;
+  } catch {
+    cachedToken = null;
+  }
+  return cachedToken;
+}
+
+function buildHeaders(
+  token: string | null,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  if (token) {
+    headers[TOKEN_HEADER_NAME] = token;
+  }
+  return headers;
+}
 
 export type ClipmaidActionName =
   | "save_clip"
@@ -45,15 +88,40 @@ export function normalizePort(port?: number | string): number {
   return DEFAULT_PORT;
 }
 
+async function fetchWithTokenRetry(
+  url: string,
+  init: Omit<RequestInit, "headers"> & { headers?: Record<string, string> },
+): Promise<Response> {
+  const token = readAuthToken(false);
+  const res = await fetch(url, {
+    ...init,
+    headers: buildHeaders(token, init.headers),
+    signal: AbortSignal.timeout(2500),
+  });
+
+  if (res.status === 401) {
+    const refreshedToken = readAuthToken(true);
+    if (refreshedToken && refreshedToken !== token) {
+      return fetch(url, {
+        ...init,
+        headers: buildHeaders(refreshedToken, init.headers),
+        signal: AbortSignal.timeout(2500),
+      });
+    }
+  }
+
+  return res;
+}
+
 export async function getStatus(
   port?: number | string,
 ): Promise<ClipmaidStatus | null> {
   const resolvedPort = normalizePort(port);
   try {
-    const res = await fetch(`http://127.0.0.1:${resolvedPort}/api/status`, {
-      method: "GET",
-      signal: AbortSignal.timeout(2500),
-    });
+    const res = await fetchWithTokenRetry(
+      `http://127.0.0.1:${resolvedPort}/api/status`,
+      { method: "GET" },
+    );
     if (!res.ok) return null;
     const data = (await res.json()) as ClipmaidStatus;
     return data && data.ok === true ? data : null;
@@ -80,12 +148,14 @@ export async function triggerAction(
   }
 
   try {
-    const res = await fetch(`http://127.0.0.1:${resolvedPort}/api/action`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(2500),
-    });
+    const res = await fetchWithTokenRetry(
+      `http://127.0.0.1:${resolvedPort}/api/action`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
     const data = (await res.json().catch(() => null)) as ActionResult | null;
     if (!res.ok) {
       return {

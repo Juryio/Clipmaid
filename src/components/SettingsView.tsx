@@ -203,7 +203,37 @@ interface SettingsViewProps {
   onPickClipsFolder: () => Promise<string | null>;
   onPickCustomSound: () => Promise<string | null>;
   onTestOverlay: () => void;
-  onSave: (next: ClipmaidSettings) => void;
+  onSave: (next: ClipmaidSettings) => void | Promise<void>;
+}
+
+function parseClampedInt(
+  raw: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(parsed)));
+}
+
+let hotkeyPauseRefCount = 0;
+
+function acquireHotkeyPause() {
+  hotkeyPauseRefCount += 1;
+  if (hotkeyPauseRefCount === 1) {
+    void setHotkeysPaused(true);
+  }
+}
+
+function releaseHotkeyPause() {
+  if (hotkeyPauseRefCount <= 0) return;
+  hotkeyPauseRefCount -= 1;
+  if (hotkeyPauseRefCount === 0) {
+    void setHotkeysPaused(false);
+  }
 }
 
 function formatCapturedHotkey(
@@ -217,6 +247,9 @@ function formatCapturedHotkey(
   const code = e.code;
 
   if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.key)) {
+    keyPart = e.key.toUpperCase();
+  } else if (/^[a-zA-Z]$/.test(e.key)) {
+    // Use layout-aware e.key so QWERTZ Y/Z and other non-US layouts bind accurately
     keyPart = e.key.toUpperCase();
   } else if (/^Key[A-Z]$/.test(code)) {
     keyPart = code.slice(3);
@@ -283,8 +316,10 @@ interface HotkeyRecorderProps {
   value: string;
   compact?: boolean;
   isRecording: boolean;
+  duplicateWarning?: string | null;
   onStartRecording: () => void;
   onStopRecording: () => void;
+  onCheckDuplicate?: (combo: string) => string | null;
   onCapture: (combo: string) => void;
   onClear: () => void;
 }
@@ -295,8 +330,10 @@ function HotkeyRecorder({
   value,
   compact = false,
   isRecording,
+  duplicateWarning = null,
   onStartRecording,
   onStopRecording,
+  onCheckDuplicate,
   onCapture,
   onClear,
 }: HotkeyRecorderProps) {
@@ -337,10 +374,18 @@ function HotkeyRecorder({
       return;
     }
 
+    const conflictLabel = onCheckDuplicate?.(combo) ?? null;
+    if (conflictLabel) {
+      setHint(`${combo} ist bereits belegt von: ${conflictLabel}`);
+      return;
+    }
+
     setHint(null);
     onCapture(combo);
     onStopRecording();
   };
+
+  const activeWarning = hint ?? duplicateWarning;
 
   return (
     <div
@@ -354,7 +399,9 @@ function HotkeyRecorder({
         <div className="min-w-0">
           <div className="text-xs font-medium text-ink">{label}</div>
           <div className="mt-0.5 text-[11px] text-muted">{description}</div>
-          {hint && <p className="mt-1 text-[11px] text-warning">{hint}</p>}
+          {activeWarning && (
+            <p className="mt-1 text-[11px] text-warning">{activeWarning}</p>
+          )}
         </div>
       )}
 
@@ -370,7 +417,9 @@ function HotkeyRecorder({
           className={`flex min-w-[200px] items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-xs tabular-nums transition-all outline-none ${
             isRecording
               ? "border-accent bg-accent-soft text-ink shadow-[0_0_16px_color-mix(in_oklab,var(--color-accent)_28%,transparent)]"
-              : "border-rule-2 bg-paper text-ink hover:border-accent"
+              : duplicateWarning
+                ? "border-warning bg-paper text-ink hover:border-warning"
+                : "border-rule-2 bg-paper text-ink hover:border-accent"
           }`}
         >
           <span className="font-mono font-semibold tracking-tight whitespace-nowrap">
@@ -399,7 +448,9 @@ function HotkeyRecorder({
           </button>
         )}
       </div>
-      {compact && hint && <p className="text-[11px] text-warning">{hint}</p>}
+      {compact && activeWarning && (
+        <p className="text-[11px] text-warning">{activeWarning}</p>
+      )}
     </div>
   );
 }
@@ -427,10 +478,104 @@ export function SettingsView({
   const [recordingField, setRecordingField] = useState<string | null>(null);
   const [isPickingFolder, setIsPickingFolder] = useState(false);
   const [isPickingSound, setIsPickingSound] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [dirtyFields, setDirtyFields] = useState<Set<keyof ClipmaidSettings>>(
+    () => new Set(),
+  );
+  const [failedMonitorIds, setFailedMonitorIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [maxStorageDraft, setMaxStorageDraft] = useState(() =>
+    String(settings.max_storage_gb),
+  );
+  const [autoDeleteDraft, setAutoDeleteDraft] = useState(() =>
+    String(settings.auto_delete_days),
+  );
+  const [presetDurationDrafts, setPresetDurationDrafts] = useState<
+    Record<string, string>
+  >(() =>
+    Object.fromEntries(
+      (settings.clip_hotkeys ?? []).map((p) => [p.id, String(p.duration_sec)]),
+    ),
+  );
+
+  const settingsRef = useRef(settings);
+  const dirtyFieldsRef = useRef<Set<keyof ClipmaidSettings>>(new Set());
+  const draftRef = useRef(draft);
+  const onSaveRef = useRef(onSave);
 
   useEffect(() => {
-    setDraft(settings);
+    settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    onSaveRef.current = onSave;
+  }, [onSave]);
+
+  const markDirty = (field: keyof ClipmaidSettings) => {
+    if (!dirtyFieldsRef.current.has(field)) {
+      const next = new Set(dirtyFieldsRef.current);
+      next.add(field);
+      dirtyFieldsRef.current = next;
+      setDirtyFields(next);
+    }
+  };
+
+  const clearDirtyFields = (fields?: Array<keyof ClipmaidSettings>) => {
+    if (!fields) {
+      if (dirtyFieldsRef.current.size === 0) return;
+      const empty = new Set<keyof ClipmaidSettings>();
+      dirtyFieldsRef.current = empty;
+      setDirtyFields(empty);
+      return;
+    }
+    const next = new Set(dirtyFieldsRef.current);
+    let changed = false;
+    for (const f of fields) {
+      if (next.delete(f)) changed = true;
+    }
+    if (changed) {
+      dirtyFieldsRef.current = next;
+      setDirtyFields(next);
+    }
+  };
+
+  // Merge incoming settings without clobbering locally dirty fields
+  useEffect(() => {
+    setDraft((prev) => {
+      const dirty = dirtyFieldsRef.current;
+      if (dirty.size === 0) return settings;
+      const merged: ClipmaidSettings = { ...settings };
+      for (const key of dirty) {
+        Object.assign(merged, { [key]: prev[key] });
+      }
+      return merged;
+    });
+    if (!dirtyFieldsRef.current.has("max_storage_gb")) {
+      setMaxStorageDraft(String(settings.max_storage_gb));
+    }
+    if (!dirtyFieldsRef.current.has("auto_delete_days")) {
+      setAutoDeleteDraft(String(settings.auto_delete_days));
+    }
+    if (!dirtyFieldsRef.current.has("clip_hotkeys")) {
+      setPresetDurationDrafts(
+        Object.fromEntries(
+          (settings.clip_hotkeys ?? []).map((p) => [
+            p.id,
+            String(p.duration_sec),
+          ]),
+        ),
+      );
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    setFailedMonitorIds(new Set());
+  }, [monitorPreviewVersion, monitors]);
 
   // Refresh running Windows audio apps automatically whenever Settings is opened
   useEffect(() => {
@@ -438,14 +583,93 @@ export function SettingsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Pause global Windows hotkeys while recording so currently bound shortcuts can be re-recorded cleanly
+  // Reference-counted pause of global Windows hotkeys while recording
   useEffect(() => {
     if (!recordingField) return;
-    void setHotkeysPaused(true);
+    acquireHotkeyPause();
     return () => {
-      void setHotkeysPaused(false);
+      releaseHotkeyPause();
     };
   }, [recordingField]);
+
+  const persistPatch = async (patch: Partial<ClipmaidSettings>) => {
+    const keys = Object.keys(patch) as Array<keyof ClipmaidSettings>;
+    setDraft((prev) => ({ ...prev, ...patch }));
+    clearDirtyFields(keys);
+    // Merge only the changed fields onto latest persisted settings so dirty fields (e.g. half-typed clips_folder) are never committed accidentally
+    const payload: ClipmaidSettings = { ...settingsRef.current, ...patch };
+    setIsSaving(true);
+    try {
+      await Promise.resolve(onSaveRef.current(payload));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleSaveAll = async () => {
+    const maxStorage = parseClampedInt(
+      maxStorageDraft,
+      draftRef.current.max_storage_gb,
+      20,
+      4000,
+    );
+    const autoDelete = parseClampedInt(
+      autoDeleteDraft,
+      draftRef.current.auto_delete_days,
+      1,
+      365,
+    );
+    setMaxStorageDraft(String(maxStorage));
+    setAutoDeleteDraft(String(autoDelete));
+
+    const payload: ClipmaidSettings = {
+      ...draftRef.current,
+      max_storage_gb: maxStorage,
+      auto_delete_days: autoDelete,
+    };
+    setDraft(payload);
+    clearDirtyFields();
+    setIsSaving(true);
+    try {
+      await Promise.resolve(onSaveRef.current(payload));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleApplyClipsFolder = async () => {
+    const trimmed = draftRef.current.clips_folder.trim();
+    if (!trimmed) return;
+    await persistPatch({ clips_folder: trimmed });
+  };
+
+  const commitMaxStorage = () => {
+    const next = parseClampedInt(
+      maxStorageDraft,
+      draftRef.current.max_storage_gb,
+      20,
+      4000,
+    );
+    setMaxStorageDraft(String(next));
+    if (next !== draftRef.current.max_storage_gb) {
+      markDirty("max_storage_gb");
+      setDraft((prev) => ({ ...prev, max_storage_gb: next }));
+    }
+  };
+
+  const commitAutoDelete = () => {
+    const next = parseClampedInt(
+      autoDeleteDraft,
+      draftRef.current.auto_delete_days,
+      1,
+      365,
+    );
+    setAutoDeleteDraft(String(next));
+    if (next !== draftRef.current.auto_delete_days) {
+      markDirty("auto_delete_days");
+      setDraft((prev) => ({ ...prev, auto_delete_days: next }));
+    }
+  };
 
   const handleHotkeyUpdate = (
     field:
@@ -453,12 +677,15 @@ export function SettingsView({
       | "mic_mute_hotkey"
       | "desktop_capture_hotkey"
       | "recording_hotkey"
-      | "screenshot_hotkey",
+      | "screenshot_hotkey"
+      | "bookmark_hotkey",
     combo: string,
   ) => {
-    const updated = { ...draft, [field]: combo };
-    setDraft(updated);
-    onSave(updated);
+    // Keep hotkeys paused until save_settings finishes to prevent stale hotkey re-registration
+    acquireHotkeyPause();
+    void persistPatch({ [field]: combo }).finally(() => {
+      releaseHotkeyPause();
+    });
   };
 
   const clipPresets = useMemo(
@@ -466,24 +693,109 @@ export function SettingsView({
     [draft.clip_hotkeys],
   );
 
+  const hotkeyBindings = useMemo(() => {
+    const entries: Array<{ key: string; label: string; combo: string }> = [
+      ...clipPresets.map((p) => ({
+        key: `preset:${p.id}`,
+        label: p.label || `${p.duration_sec}s Clip`,
+        combo: p.hotkey.trim(),
+      })),
+      {
+        key: "recording_hotkey",
+        label: "Durchgehende Aufnahme",
+        combo: draft.recording_hotkey.trim(),
+      },
+      {
+        key: "screenshot_hotkey",
+        label: "4K Screenshot",
+        combo: draft.screenshot_hotkey.trim(),
+      },
+      {
+        key: "bookmark_hotkey",
+        label: "Highlight-Lesezeichen",
+        combo: draft.bookmark_hotkey.trim(),
+      },
+      {
+        key: "desktop_capture_hotkey",
+        label: "Replay-Buffer",
+        combo: draft.desktop_capture_hotkey.trim(),
+      },
+      {
+        key: "mic_mute_hotkey",
+        label: "Mikrofon stumm / aktiv",
+        combo: draft.mic_mute_hotkey.trim(),
+      },
+    ];
+    return entries;
+  }, [
+    clipPresets,
+    draft.recording_hotkey,
+    draft.screenshot_hotkey,
+    draft.bookmark_hotkey,
+    draft.desktop_capture_hotkey,
+    draft.mic_mute_hotkey,
+  ]);
+
+  const checkDuplicateHotkey = (
+    selfKey: string,
+    combo: string,
+  ): string | null => {
+    const normalized = combo.trim().toUpperCase();
+    if (!normalized) return null;
+    for (const entry of hotkeyBindings) {
+      if (entry.key !== selfKey && entry.combo.toUpperCase() === normalized) {
+        return entry.label;
+      }
+    }
+    return null;
+  };
+
+  const getDuplicateWarning = (selfKey: string, combo: string): string | null => {
+    const conflict = checkDuplicateHotkey(selfKey, combo);
+    return conflict ? `Konflikt: bereits belegt von ${conflict}` : null;
+  };
+
   const updateClipPreset = (
     id: string,
     patch: Partial<ClipHotkeyPreset>,
     persist = true,
   ) => {
-    const nextPresets = clipPresets.map((p) =>
+    const basePresets = persist
+      ? (settingsRef.current.clip_hotkeys ?? [])
+      : (draftRef.current.clip_hotkeys ?? []);
+    const nextPresets = basePresets.map((p) =>
       p.id === id ? { ...p, ...patch } : p,
     );
-    const updated = { ...draft, clip_hotkeys: nextPresets };
-    setDraft(updated);
-    if (persist) onSave(updated);
+    if (persist) {
+      acquireHotkeyPause();
+      void persistPatch({ clip_hotkeys: nextPresets }).finally(() => {
+        releaseHotkeyPause();
+      });
+    } else {
+      markDirty("clip_hotkeys");
+      setDraft((prev) => ({
+        ...prev,
+        clip_hotkeys: (prev.clip_hotkeys ?? []).map((p) =>
+          p.id === id ? { ...p, ...patch } : p,
+        ),
+      }));
+    }
+  };
+
+  const commitPresetDuration = (preset: ClipHotkeyPreset) => {
+    const raw = presetDurationDrafts[preset.id] ?? String(preset.duration_sec);
+    const val = parseClampedInt(raw, preset.duration_sec, 5, 600);
+    setPresetDurationDrafts((prev) => ({ ...prev, [preset.id]: String(val) }));
+    if (val !== preset.duration_sec) {
+      updateClipPreset(preset.id, { duration_sec: val, label: `${val}s Clip` });
+    }
   };
 
   const removeClipPreset = (id: string) => {
-    const nextPresets = clipPresets.filter((p) => p.id !== id);
-    const updated = { ...draft, clip_hotkeys: nextPresets };
-    setDraft(updated);
-    onSave(updated);
+    const nextPresets = (settingsRef.current.clip_hotkeys ?? []).filter(
+      (p) => p.id !== id,
+    );
+    void persistPatch({ clip_hotkeys: nextPresets });
   };
 
   const addClipPreset = () => {
@@ -493,9 +805,15 @@ export function SettingsView({
       hotkey: "",
       duration_sec: 45,
     };
-    const updated = { ...draft, clip_hotkeys: [...clipPresets, newPreset] };
-    setDraft(updated);
-    onSave(updated);
+    const nextPresets = [
+      ...(settingsRef.current.clip_hotkeys ?? []),
+      newPreset,
+    ];
+    setPresetDurationDrafts((prev) => ({
+      ...prev,
+      [newPreset.id]: String(newPreset.duration_sec),
+    }));
+    void persistPatch({ clip_hotkeys: nextPresets });
   };
 
   const handlePickFolderClick = async () => {
@@ -503,9 +821,7 @@ export function SettingsView({
     try {
       const picked = await onPickClipsFolder();
       if (picked) {
-        const updated = { ...draft, clips_folder: picked };
-        setDraft(updated);
-        onSave(updated);
+        await persistPatch({ clips_folder: picked });
       }
     } finally {
       setIsPickingFolder(false);
@@ -517,9 +833,7 @@ export function SettingsView({
     try {
       const picked = await onPickCustomSound();
       if (picked) {
-        const updated = { ...draft, custom_clip_sound_path: picked };
-        setDraft(updated);
-        onSave(updated);
+        await persistPatch({ custom_clip_sound_path: picked });
       }
     } finally {
       setIsPickingSound(false);
@@ -536,9 +850,7 @@ export function SettingsView({
   const handleSelectDrive = (drive: DriveInfo) => {
     const basePath = drive.path.replace(/[\\/]+$/, "");
     const nextFolder = `${basePath}\\Clipmaid`;
-    const updated = { ...draft, clips_folder: nextFolder };
-    setDraft(updated);
-    onSave(updated);
+    void persistPatch({ clips_folder: nextFolder });
   };
 
   const trackedApps = useMemo(
@@ -548,13 +860,12 @@ export function SettingsView({
 
   const toggleTrackedApp = (processName: string) => {
     const lower = processName.toLowerCase();
-    const exists = trackedApps.some((a) => a.toLowerCase() === lower);
+    const baseApps = settingsRef.current.tracked_audio_apps ?? [];
+    const exists = baseApps.some((a) => a.toLowerCase() === lower);
     const nextApps = exists
-      ? trackedApps.filter((a) => a.toLowerCase() !== lower)
-      : [...trackedApps, processName];
-    const updated = { ...draft, tracked_audio_apps: nextApps };
-    setDraft(updated);
-    onSave(updated);
+      ? baseApps.filter((a) => a.toLowerCase() !== lower)
+      : [...baseApps, processName];
+    void persistPatch({ tracked_audio_apps: nextApps });
   };
 
   const offlineTrackedApps = useMemo(() => {
@@ -569,10 +880,24 @@ export function SettingsView({
   const clipsUsed = storageStats?.used_bytes ?? 0;
   const otherUsed = Math.max(0, diskTotal - diskFree - clipsUsed);
   const diskUsedPct =
-    diskTotal > 0 ? Math.round(((diskTotal - diskFree) / diskTotal) * 100) : 0;
-  const clipsPct = diskTotal > 0 ? (clipsUsed / diskTotal) * 100 : 0;
-  const otherPct = diskTotal > 0 ? (otherUsed / diskTotal) * 100 : 0;
+    diskTotal > 0
+      ? Math.min(100, Math.round(((diskTotal - diskFree) / diskTotal) * 100))
+      : 0;
+  const clipsPct =
+    diskTotal > 0
+      ? Math.min(
+          100,
+          Math.max(clipsUsed > 0 ? 1 : 0, (clipsUsed / diskTotal) * 100),
+        )
+      : 0;
+  const otherPct =
+    diskTotal > 0
+      ? Math.min(Math.max(0, 100 - clipsPct), (otherUsed / diskTotal) * 100)
+      : 0;
   const possibleClipsCount = Math.floor(diskFree / (200 * 1_048_576));
+  const isDirty = dirtyFields.size > 0;
+  const isFolderDirty =
+    draft.clips_folder.trim() !== settings.clips_folder.trim();
 
   const currentDriveLetter = useMemo(() => {
     const match = draft.clips_folder.trim().match(/^([A-Za-z]:)/);
@@ -596,14 +921,26 @@ export function SettingsView({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onSave(draft)}
-          className="inline-flex h-10 items-center gap-2 rounded-xl bg-accent px-5 text-xs font-semibold text-accent-ink transition-colors hover:bg-accent-2"
-        >
-          <Save className="h-4 w-4" aria-hidden="true" />
-          Änderungen speichern
-        </button>
+        <div className="flex items-center gap-3">
+          {isDirty && !isSaving && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-warning">
+              <span
+                aria-hidden="true"
+                className="h-2 w-2 rounded-full bg-warning"
+              />
+              Ungespeicherte Änderungen
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={isSaving}
+            onClick={() => void handleSaveAll()}
+            className="inline-flex h-10 items-center gap-2 rounded-xl bg-accent px-5 text-xs font-semibold text-accent-ink transition-colors hover:bg-accent-2 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <Save className="h-4 w-4" aria-hidden="true" />
+            {isSaving ? "Speichere…" : "Änderungen speichern"}
+          </button>
+        </div>
       </div>
 
       {/* Full-width responsive bento grid */}
@@ -661,13 +998,9 @@ export function SettingsView({
                     <button
                       key={monitor.id}
                       type="button"
+                      aria-pressed={isSelected}
                       onClick={() => {
-                        const updated = {
-                          ...draft,
-                          selected_monitor_id: monitor.id,
-                        };
-                        setDraft(updated);
-                        onSave(updated);
+                        void persistPatch({ selected_monitor_id: monitor.id });
                       }}
                       className={`group flex flex-col overflow-hidden rounded-2xl border text-left transition-colors ${
                         isSelected
@@ -676,10 +1009,17 @@ export function SettingsView({
                       }`}
                     >
                       <div className="relative aspect-video w-full overflow-hidden bg-frame">
-                        {previewUrl ? (
+                        {previewUrl && !failedMonitorIds.has(monitor.id) ? (
                           <img
                             src={previewUrl}
                             alt={monitor.name}
+                            onError={() =>
+                              setFailedMonitorIds((prev) => {
+                                const next = new Set(prev);
+                                next.add(monitor.id);
+                                return next;
+                              })
+                            }
                             className="h-full w-full object-cover"
                           />
                         ) : (
@@ -715,9 +1055,11 @@ export function SettingsView({
               <input
                 type="checkbox"
                 checked={draft.capture_cursor}
-                onChange={(e) =>
-                  setDraft({ ...draft, capture_cursor: e.target.checked })
-                }
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  markDirty("capture_cursor");
+                  setDraft((prev) => ({ ...prev, capture_cursor: checked }));
+                }}
                 className="h-4 w-4 rounded border border-muted bg-paper accent-accent"
               />
               <MousePointer className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
@@ -728,9 +1070,14 @@ export function SettingsView({
               <input
                 type="checkbox"
                 checked={draft.record_microphone}
-                onChange={(e) =>
-                  setDraft({ ...draft, record_microphone: e.target.checked })
-                }
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  markDirty("record_microphone");
+                  setDraft((prev) => ({
+                    ...prev,
+                    record_microphone: checked,
+                  }));
+                }}
                 className="h-4 w-4 rounded border border-muted bg-paper accent-accent"
               />
               <Mic className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
@@ -756,13 +1103,12 @@ export function SettingsView({
 
               <button
                 type="button"
+                aria-pressed={draft.autostart_with_windows}
                 onClick={() => {
-                  const updated = {
-                    ...draft,
-                    autostart_with_windows: !draft.autostart_with_windows,
-                  };
-                  setDraft(updated);
-                  onSave(updated);
+                  void persistPatch({
+                    autostart_with_windows:
+                      !settingsRef.current.autostart_with_windows,
+                  });
                 }}
                 className={`inline-flex h-9 items-center gap-2 rounded-xl border px-4 text-xs font-medium transition-colors ${
                   draft.autostart_with_windows
@@ -846,6 +1192,7 @@ export function SettingsView({
                   <button
                     key={`${session.process_name}-${session.pid}`}
                     type="button"
+                    aria-pressed={isTracked}
                     onClick={() => toggleTrackedApp(session.process_name)}
                     className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all ${
                       isTracked
@@ -942,9 +1289,11 @@ export function SettingsView({
             Audiogerät (Game / System)
             <select
               value={draft.game_audio_device}
-              onChange={(e) =>
-                setDraft({ ...draft, game_audio_device: e.target.value })
-              }
+              onChange={(e) => {
+                const value = e.target.value;
+                markDirty("game_audio_device");
+                setDraft((prev) => ({ ...prev, game_audio_device: value }));
+              }}
               className="mt-1.5 w-full rounded-xl border border-rule-2 bg-paper px-3 py-2 text-xs text-ink"
             >
               <option value="default">Standardabspielgerät von Windows</option>
@@ -962,9 +1311,11 @@ export function SettingsView({
             Chatgerät (Discord / Voice)
             <select
               value={draft.chat_audio_device}
-              onChange={(e) =>
-                setDraft({ ...draft, chat_audio_device: e.target.value })
-              }
+              onChange={(e) => {
+                const value = e.target.value;
+                markDirty("chat_audio_device");
+                setDraft((prev) => ({ ...prev, chat_audio_device: value }));
+              }}
               className="mt-1.5 w-full rounded-xl border border-rule-2 bg-paper px-3 py-2 text-xs text-ink"
             >
               <option value="default">
@@ -984,9 +1335,11 @@ export function SettingsView({
             Mikrofonanschluss
             <select
               value={draft.mic_audio_device}
-              onChange={(e) =>
-                setDraft({ ...draft, mic_audio_device: e.target.value })
-              }
+              onChange={(e) => {
+                const value = e.target.value;
+                markDirty("mic_audio_device");
+                setDraft((prev) => ({ ...prev, mic_audio_device: value }));
+              }}
               className="mt-1.5 w-full rounded-xl border border-rule-2 bg-paper px-3 py-2 text-xs text-ink"
             >
               <option value="default">Standardmikrofon von Windows</option>
@@ -1041,6 +1394,7 @@ export function SettingsView({
                     <button
                       key={drive.letter}
                       type="button"
+                      aria-pressed={isActive}
                       onClick={() => handleSelectDrive(drive)}
                       className={`flex flex-col gap-1.5 rounded-xl border px-3 py-2.5 text-left transition-all ${
                         isActive
@@ -1090,11 +1444,11 @@ export function SettingsView({
               <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-rule-2">
                 <div
                   className="h-full origin-left bg-success transition-transform"
-                  style={{ width: `${Math.max(clipsUsed > 0 ? 1 : 0, clipsPct)}%` }}
+                  style={{ width: `${Math.min(100, clipsPct)}%` }}
                 />
                 <div
                   className="h-full origin-left bg-accent transition-transform"
-                  style={{ width: `${otherPct}%` }}
+                  style={{ width: `${Math.min(100, otherPct)}%` }}
                 />
               </div>
 
@@ -1123,11 +1477,29 @@ export function SettingsView({
               <input
                 type="text"
                 value={draft.clips_folder}
-                onChange={(e) =>
-                  setDraft({ ...draft, clips_folder: e.target.value })
-                }
+                onChange={(e) => {
+                  const value = e.target.value;
+                  markDirty("clips_folder");
+                  setDraft((prev) => ({ ...prev, clips_folder: value }));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && isFolderDirty) {
+                    void handleApplyClipsFolder();
+                  }
+                }}
                 className="min-w-0 flex-1 rounded-xl border border-rule-2 bg-paper px-3 py-2 text-xs tabular-nums text-ink"
               />
+              {isFolderDirty && (
+                <button
+                  type="button"
+                  disabled={isSaving || !draft.clips_folder.trim()}
+                  onClick={() => void handleApplyClipsFolder()}
+                  className="inline-flex h-[36px] shrink-0 items-center gap-1.5 rounded-xl bg-accent px-3 text-xs font-medium text-accent-ink transition-colors hover:bg-accent-2 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  Anwenden
+                </button>
+              )}
               <button
                 type="button"
                 disabled={isPickingFolder}
@@ -1147,10 +1519,18 @@ export function SettingsView({
                 type="number"
                 min={20}
                 max={4000}
-                value={draft.max_storage_gb}
-                onChange={(e) =>
-                  setDraft({ ...draft, max_storage_gb: Number(e.target.value) })
-                }
+                step={1}
+                value={maxStorageDraft}
+                onChange={(e) => {
+                  markDirty("max_storage_gb");
+                  setMaxStorageDraft(e.target.value);
+                }}
+                onBlur={commitMaxStorage}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  }
+                }}
                 className="mt-1.5 w-full rounded-xl border border-rule-2 bg-paper px-3 py-2 text-xs tabular-nums text-ink"
               />
             </label>
@@ -1161,13 +1541,18 @@ export function SettingsView({
                 type="number"
                 min={1}
                 max={365}
-                value={draft.auto_delete_days}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    auto_delete_days: Number(e.target.value),
-                  })
-                }
+                step={1}
+                value={autoDeleteDraft}
+                onChange={(e) => {
+                  markDirty("auto_delete_days");
+                  setAutoDeleteDraft(e.target.value);
+                }}
+                onBlur={commitAutoDelete}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  }
+                }}
                 className="mt-1.5 w-full rounded-xl border border-rule-2 bg-paper px-3 py-2 text-xs tabular-nums text-ink"
               />
             </label>
@@ -1215,22 +1600,24 @@ export function SettingsView({
                         type="number"
                         min={5}
                         max={600}
-                        value={preset.duration_sec}
+                        step={1}
+                        value={
+                          presetDurationDrafts[preset.id] ??
+                          String(preset.duration_sec)
+                        }
                         onChange={(e) => {
-                          const val = Math.max(
-                            5,
-                            Math.min(600, Number(e.target.value) || 5),
-                          );
-                          updateClipPreset(
-                            preset.id,
-                            {
-                              duration_sec: val,
-                              label: `${val}s Clip`,
-                            },
-                            false,
-                          );
+                          const raw = e.target.value;
+                          setPresetDurationDrafts((prev) => ({
+                            ...prev,
+                            [preset.id]: raw,
+                          }));
                         }}
-                        onBlur={() => onSave(draft)}
+                        onBlur={() => commitPresetDuration(preset)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.currentTarget.blur();
+                          }
+                        }}
                         className="w-20 rounded-xl border border-rule-2 bg-paper px-2.5 py-1.5 text-xs font-semibold tabular-nums text-ink"
                       />
                       <span className="text-xs text-muted">Sek.</span>
@@ -1241,12 +1628,16 @@ export function SettingsView({
                         <button
                           key={sec}
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            setPresetDurationDrafts((prev) => ({
+                              ...prev,
+                              [preset.id]: String(sec),
+                            }));
                             updateClipPreset(preset.id, {
                               duration_sec: sec,
                               label: `${sec}s Clip`,
-                            })
-                          }
+                            });
+                          }}
                           className={`rounded-lg border px-2 py-1 text-[11px] tabular-nums transition-colors ${
                             preset.duration_sec === sec
                               ? "border-accent bg-accent-soft font-semibold text-accent"
@@ -1266,8 +1657,15 @@ export function SettingsView({
                       compact
                       value={preset.hotkey}
                       isRecording={isRec}
+                      duplicateWarning={getDuplicateWarning(
+                        recKey,
+                        preset.hotkey,
+                      )}
                       onStartRecording={() => setRecordingField(recKey)}
                       onStopRecording={() => setRecordingField(null)}
+                      onCheckDuplicate={(combo) =>
+                        checkDuplicateHotkey(recKey, combo)
+                      }
                       onCapture={(combo) =>
                         updateClipPreset(preset.id, { hotkey: combo })
                       }
@@ -1299,8 +1697,15 @@ export function SettingsView({
               description="Startet oder stoppt eine fortlaufende Bildschirm-Aufnahme als MP4"
               value={draft.recording_hotkey}
               isRecording={recordingField === "recording_hotkey"}
+              duplicateWarning={getDuplicateWarning(
+                "recording_hotkey",
+                draft.recording_hotkey,
+              )}
               onStartRecording={() => setRecordingField("recording_hotkey")}
               onStopRecording={() => setRecordingField(null)}
+              onCheckDuplicate={(combo) =>
+                checkDuplicateHotkey("recording_hotkey", combo)
+              }
               onCapture={(combo) =>
                 handleHotkeyUpdate("recording_hotkey", combo)
               }
@@ -1312,8 +1717,15 @@ export function SettingsView({
               description="Macht ein 4K-PNG des Monitors und kopiert es direkt in deine Zwischenablage"
               value={draft.screenshot_hotkey}
               isRecording={recordingField === "screenshot_hotkey"}
+              duplicateWarning={getDuplicateWarning(
+                "screenshot_hotkey",
+                draft.screenshot_hotkey,
+              )}
               onStartRecording={() => setRecordingField("screenshot_hotkey")}
               onStopRecording={() => setRecordingField(null)}
+              onCheckDuplicate={(combo) =>
+                checkDuplicateHotkey("screenshot_hotkey", combo)
+              }
               onCapture={(combo) =>
                 handleHotkeyUpdate("screenshot_hotkey", combo)
               }
@@ -1321,14 +1733,41 @@ export function SettingsView({
             />
 
             <HotkeyRecorder
+              label="Highlight-Lesezeichen"
+              description="Setzt während Aufnahme oder Replay eine Highlight-Marke für den Editor"
+              value={draft.bookmark_hotkey}
+              isRecording={recordingField === "bookmark_hotkey"}
+              duplicateWarning={getDuplicateWarning(
+                "bookmark_hotkey",
+                draft.bookmark_hotkey,
+              )}
+              onStartRecording={() => setRecordingField("bookmark_hotkey")}
+              onStopRecording={() => setRecordingField(null)}
+              onCheckDuplicate={(combo) =>
+                checkDuplicateHotkey("bookmark_hotkey", combo)
+              }
+              onCapture={(combo) =>
+                handleHotkeyUpdate("bookmark_hotkey", combo)
+              }
+              onClear={() => handleHotkeyUpdate("bookmark_hotkey", "")}
+            />
+
+            <HotkeyRecorder
               label="Replay-Buffer starten / beenden"
               description="Schaltet den dauerhaften Replay-Buffer im Hintergrund ein oder aus"
               value={draft.desktop_capture_hotkey}
               isRecording={recordingField === "desktop_capture_hotkey"}
+              duplicateWarning={getDuplicateWarning(
+                "desktop_capture_hotkey",
+                draft.desktop_capture_hotkey,
+              )}
               onStartRecording={() =>
                 setRecordingField("desktop_capture_hotkey")
               }
               onStopRecording={() => setRecordingField(null)}
+              onCheckDuplicate={(combo) =>
+                checkDuplicateHotkey("desktop_capture_hotkey", combo)
+              }
               onCapture={(combo) =>
                 handleHotkeyUpdate("desktop_capture_hotkey", combo)
               }
@@ -1340,8 +1779,15 @@ export function SettingsView({
               description="Schaltet dein Mikrofon während laufender Aufnahmen stumm oder wieder ein"
               value={draft.mic_mute_hotkey}
               isRecording={recordingField === "mic_mute_hotkey"}
+              duplicateWarning={getDuplicateWarning(
+                "mic_mute_hotkey",
+                draft.mic_mute_hotkey,
+              )}
               onStartRecording={() => setRecordingField("mic_mute_hotkey")}
               onStopRecording={() => setRecordingField(null)}
+              onCheckDuplicate={(combo) =>
+                checkDuplicateHotkey("mic_mute_hotkey", combo)
+              }
               onCapture={(combo) => handleHotkeyUpdate("mic_mute_hotkey", combo)}
               onClear={() => handleHotkeyUpdate("mic_mute_hotkey", "")}
             />
@@ -1374,10 +1820,9 @@ export function SettingsView({
                   <button
                     key={theme.id}
                     type="button"
+                    aria-pressed={isSelected}
                     onClick={() => {
-                      const updated = { ...draft, ui_theme: theme.id };
-                      setDraft(updated);
-                      onSave(updated);
+                      void persistPatch({ ui_theme: theme.id });
                     }}
                     className={`flex flex-col gap-2 rounded-xl border p-3 text-left transition-all ${
                       isSelected
@@ -1427,10 +1872,9 @@ export function SettingsView({
                     <button
                       key={opt.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => {
-                        const updated = { ...draft, ui_radius: opt.id };
-                        setDraft(updated);
-                        onSave(updated);
+                        void persistPatch({ ui_radius: opt.id });
                       }}
                       className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                         active
@@ -1458,13 +1902,9 @@ export function SettingsView({
                     <button
                       key={opt.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => {
-                        const updated = {
-                          ...draft,
-                          ui_border_style: opt.id,
-                        };
-                        setDraft(updated);
-                        onSave(updated);
+                        void persistPatch({ ui_border_style: opt.id });
                       }}
                       className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                         active
@@ -1492,10 +1932,9 @@ export function SettingsView({
                     <button
                       key={opt.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => {
-                        const updated = { ...draft, ui_density: opt.id };
-                        setDraft(updated);
-                        onSave(updated);
+                        void persistPatch({ ui_density: opt.id });
                       }}
                       className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                         active
@@ -1524,10 +1963,9 @@ export function SettingsView({
                   <button
                     key={font.id}
                     type="button"
+                    aria-pressed={isSelected}
                     onClick={() => {
-                      const updated = { ...draft, ui_font: font.id };
-                      setDraft(updated);
-                      onSave(updated);
+                      void persistPatch({ ui_font: font.id });
                     }}
                     className={`flex flex-col gap-1 rounded-xl border p-3 text-left transition-all ${
                       isSelected
@@ -1589,12 +2027,7 @@ export function SettingsView({
                   <button
                     type="button"
                     onClick={() => {
-                      const updated = {
-                        ...draft,
-                        custom_clip_sound_path: "",
-                      };
-                      setDraft(updated);
-                      onSave(updated);
+                      void persistPatch({ custom_clip_sound_path: "" });
                     }}
                     className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-rule-2 bg-paper px-3 text-xs font-medium text-muted transition-colors hover:border-accent hover:text-ink"
                   >
@@ -1605,13 +2038,11 @@ export function SettingsView({
 
                 <button
                   type="button"
+                  aria-pressed={draft.sound_enabled}
                   onClick={() => {
-                    const updated = {
-                      ...draft,
-                      sound_enabled: !draft.sound_enabled,
-                    };
-                    setDraft(updated);
-                    onSave(updated);
+                    void persistPatch({
+                      sound_enabled: !settingsRef.current.sound_enabled,
+                    });
                   }}
                   className={`inline-flex h-8 items-center gap-2 rounded-xl border px-3.5 text-xs font-medium transition-colors ${
                     draft.sound_enabled
@@ -1638,10 +2069,9 @@ export function SettingsView({
                     <button
                       key={pos.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => {
-                        const updated = { ...draft, overlay_position: pos.id };
-                        setDraft(updated);
-                        onSave(updated);
+                        void persistPatch({ overlay_position: pos.id });
                       }}
                       className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
                         active
@@ -1671,9 +2101,7 @@ export function SettingsView({
         <AutoClipSettingsSection
           config={draft.auto_clip_config}
           onChange={(next) => {
-            const updated = { ...draft, auto_clip_config: next };
-            setDraft(updated);
-            onSave(updated);
+            void persistPatch({ auto_clip_config: next });
           }}
         />
 

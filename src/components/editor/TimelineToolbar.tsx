@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeftToLine,
   ArrowRightToLine,
@@ -128,30 +128,68 @@ function ToolbarIconButton({
 const CURSOR_MODE_LABELS: Record<CursorMode, string> = {
   select: "Select (A)",
   blade: "Blade (B)",
-  "select-left": "Select Left ([)",
-  "select-right": "Select Right (])",
+  "select-left": "Select Left Tool",
+  "select-right": "Select Right Tool",
 };
 
 export function TimelineToolbar(props: TimelineToolbarProps) {
   const [cursorMenuOpen, setCursorMenuOpen] = useState(false);
+  const cursorMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!cursorMenuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (
+        cursorMenuRef.current &&
+        !cursorMenuRef.current.contains(e.target as Node)
+      ) {
+        setCursorMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setCursorMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [cursorMenuOpen]);
+
+  const safeMinPps =
+    Number.isFinite(props.minPps) && props.minPps > 0 ? props.minPps : 1;
+  const safeMaxPps =
+    Number.isFinite(props.maxPps) && props.maxPps > safeMinPps
+      ? props.maxPps
+      : safeMinPps;
+  const safePps =
+    Number.isFinite(props.pixelsPerSecond) && props.pixelsPerSecond > 0
+      ? props.pixelsPerSecond
+      : safeMinPps;
 
   const zoomSliderRatio =
-    props.maxPps > props.minPps
+    safeMaxPps > safeMinPps
       ? Math.max(
           0,
           Math.min(
             1,
-            Math.log(Math.max(props.minPps, props.pixelsPerSecond) / props.minPps) /
-              Math.log(props.maxPps / props.minPps),
+            Math.log(Math.max(safeMinPps, safePps) / safeMinPps) /
+              Math.log(safeMaxPps / safeMinPps),
           ),
         )
       : 0.5;
 
   const handleSliderInput = (ratio: number) => {
+    if (!Number.isFinite(ratio)) return;
     const clamped = Math.max(0, Math.min(1, ratio));
     const nextPps =
-      props.minPps * Math.pow(props.maxPps / Math.max(0.1, props.minPps), clamped);
-    props.onZoomChange(nextPps);
+      safeMinPps * Math.pow(safeMaxPps / Math.max(0.1, safeMinPps), clamped);
+    if (Number.isFinite(nextPps) && nextPps > 0) {
+      props.onZoomChange(nextPps);
+    }
   };
 
   return (
@@ -162,7 +200,7 @@ export function TimelineToolbar(props: TimelineToolbarProps) {
     >
       {/* Left Group: Cursor Mode + Undo / Redo */}
       <div className="flex shrink-0 items-center gap-1">
-        <div className="relative flex items-center">
+        <div ref={cursorMenuRef} className="relative flex items-center">
           <button
             type="button"
             title={CURSOR_MODE_LABELS[props.cursorMode]}
@@ -213,8 +251,8 @@ export function TimelineToolbar(props: TimelineToolbarProps) {
                 [
                   { id: "select", label: "Select (A)" },
                   { id: "blade", label: "Blade Split (B)" },
-                  { id: "select-left", label: "Select Leftward ([)" },
-                  { id: "select-right", label: "Select Rightward (])" },
+                  { id: "select-left", label: "Select Leftward Tool" },
+                  { id: "select-right", label: "Select Rightward Tool" },
                 ] as const
               ).map((item) => (
                 <button
@@ -519,7 +557,7 @@ export function TimelineToolbar(props: TimelineToolbarProps) {
         <input
           type="range"
           aria-label="Timeline Zoom"
-          title={`Zoom: ${Math.round(props.pixelsPerSecond)} px/s`}
+          title={`Zoom: ${Math.round(safePps)} px/s`}
           min={0}
           max={1}
           step={0.01}

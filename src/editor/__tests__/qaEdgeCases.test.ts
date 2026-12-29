@@ -934,3 +934,220 @@ describe("QA Edge Cases: Empty timeline, clamping, reverse >120s, and locked tra
     expect(rippled.clips[linkedAudioId].startTime).toBeCloseTo(6, 5);
   });
 });
+
+describe("QA Edge Cases: Wave 3 commands.ts regression tests (CM-0038..0041, CM-0081)", () => {
+  it("CM-0038: keeps ALL extracted audio tracks (A1 and A2+) synced across magnet, trim, ripple, delete, and speed edits", () => {
+    const { project: p0, clipIds } = setupMainTrackClips([5, 5, 5]);
+    const [c1, c2, c3] = clipIds;
+    let p = extractAudio(p0, c2);
+    p = extractAudio(p, c3);
+
+    const c2A1 = p.tracks["A1"].clipIds.find((id) => p.clips[id].startTime === 5)!;
+    const c2A2 = p.tracks["A2"].clipIds.find((id) => p.clips[id].startTime === 5)!;
+    const c3A1 = p.tracks["A1"].clipIds.find((id) => p.clips[id].startTime === 10)!;
+    const c3A2 = p.tracks["A2"].clipIds.find((id) => p.clips[id].startTime === 10)!;
+
+    expect(p.clips[c2A1].linkedClipId).toBe(c2);
+    expect(p.clips[c2A2].linkedClipId).toBe(c2);
+    expect(p.clips[c3A1].linkedClipId).toBe(c3);
+    expect(p.clips[c3A2].linkedClipId).toBe(c3);
+
+    // 1. rippleTrimLeft on c1 shifts c2/c3 and ALL of their A1/A2 audio
+    p = rippleTrimLeft(p, c1, 1, { linkage: true });
+    expect(p.clips[c2].startTime).toBeCloseTo(4, 5);
+    expect(p.clips[c2A1].startTime).toBeCloseTo(4, 5);
+    expect(p.clips[c2A2].startTime).toBeCloseTo(4, 5);
+    expect(p.clips[c3A1].startTime).toBeCloseTo(9, 5);
+    expect(p.clips[c3A2].startTime).toBeCloseTo(9, 5);
+
+    // 2. rippleTrimRight on c1 shifts c2/c3 and ALL of their A1/A2 audio
+    p = rippleTrimRight(p, c1, 2, { linkage: true });
+    expect(p.clips[c2].startTime).toBeCloseTo(2, 5);
+    expect(p.clips[c2A1].startTime).toBeCloseTo(2, 5);
+    expect(p.clips[c2A2].startTime).toBeCloseTo(2, 5);
+    expect(p.clips[c3A1].startTime).toBeCloseTo(7, 5);
+    expect(p.clips[c3A2].startTime).toBeCloseTo(7, 5);
+
+    // 3. trimClipEdge on c2 trims its own A1/A2 AND shifts c3's A1/A2
+    p = trimClipEdge(p, c2, "right", 6, { magnet: true, linkage: true });
+    expect(p.clips[c2].duration).toBeCloseTo(4, 5);
+    expect(p.clips[c2A1].duration).toBeCloseTo(4, 5);
+    expect(p.clips[c2A2].duration).toBeCloseTo(4, 5);
+    expect(p.clips[c3].startTime).toBeCloseTo(6, 5);
+    expect(p.clips[c3A1].startTime).toBeCloseTo(6, 5);
+    expect(p.clips[c3A2].startTime).toBeCloseTo(6, 5);
+
+    // 4. Speed change on c2 updates its own A1/A2 speed/duration AND shifts c3's A1/A2
+    p = updateClipProperties(p, c2, { speed: 2 }, { magnet: true, linkage: true });
+    expect(p.clips[c2].duration).toBeCloseTo(2, 5);
+    expect((p.clips[c2A1] as AudioClip).speed).toBe(2);
+    expect((p.clips[c2A2] as AudioClip).speed).toBe(2);
+    expect(p.clips[c2A1].duration).toBeCloseTo(2, 5);
+    expect(p.clips[c2A2].duration).toBeCloseTo(2, 5);
+    expect(p.clips[c3].startTime).toBeCloseTo(4, 5);
+    expect(p.clips[c3A1].startTime).toBeCloseTo(4, 5);
+    expect(p.clips[c3A2].startTime).toBeCloseTo(4, 5);
+
+    // 5. applyMainTrackMagnet with gap shifts BOTH A1 and A2
+    const gapped = moveClips(p, [c3], 3, undefined, {
+      magnet: false,
+      linkage: true,
+      preventOverlap: true,
+    });
+    expect(gapped.clips[c3].startTime).toBeCloseTo(7, 5);
+    expect(gapped.clips[c3A1].startTime).toBeCloseTo(7, 5);
+    expect(gapped.clips[c3A2].startTime).toBeCloseTo(7, 5);
+    const magnetized = applyMainTrackMagnet(gapped, { linkage: true });
+    expect(magnetized.clips[c3].startTime).toBeCloseTo(4, 5);
+    expect(magnetized.clips[c3A1].startTime).toBeCloseTo(4, 5);
+    expect(magnetized.clips[c3A2].startTime).toBeCloseTo(4, 5);
+
+    // 6. deleteClips ripple on c2 shifts c3 and BOTH A1 and A2
+    const deleted = deleteClips(magnetized, [c2], {
+      ripple: true,
+      magnet: false,
+      linkage: true,
+    });
+    expect(deleted.clips[c3].startTime).toBeCloseTo(2, 5);
+    expect(deleted.clips[c3A1].startTime).toBeCloseTo(2, 5);
+    expect(deleted.clips[c3A2].startTime).toBeCloseTo(2, 5);
+  });
+
+  it("CM-0039: assigns a fresh shared groupId to right-hand halves when splitting grouped clips", () => {
+    let p = createInitialProject({ canvas: { fps: FPS } });
+    const vAsset = makeVideoAsset("grp-v", 10);
+    p = addMediaAsset(p, vAsset);
+    p = addClipFromAsset(p, vAsset.id);
+    p = extractAudio(p, p.tracks["V1"].clipIds[0]);
+
+    const a1Id = p.tracks["A1"].clipIds[0];
+    const a2Id = p.tracks["A2"].clipIds[0];
+    const originalGroupId = p.clips[a1Id].groupId;
+    expect(originalGroupId).toBeTruthy();
+    expect(p.clips[a2Id].groupId).toBe(originalGroupId);
+
+    // Single clip split gives right half a different groupId
+    const singleSplit = splitClip(p, a1Id, 4);
+    const [sLeftId, sRightId] = singleSplit.tracks["A1"].clipIds;
+    expect(singleSplit.clips[sLeftId].groupId).toBe(originalGroupId);
+    expect(singleSplit.clips[sRightId].groupId).toBeTruthy();
+    expect(singleSplit.clips[sRightId].groupId).not.toBe(originalGroupId);
+
+    // splitAllAtTime remaps both right halves from the same original groupId to a shared new groupId
+    const allSplit = splitAllAtTime(p, 4);
+    const [a1L, a1R] = allSplit.tracks["A1"].clipIds;
+    const [a2L, a2R] = allSplit.tracks["A2"].clipIds;
+    expect(allSplit.clips[a1L].groupId).toBe(originalGroupId);
+    expect(allSplit.clips[a2L].groupId).toBe(originalGroupId);
+    expect(allSplit.clips[a1R].groupId).toBeTruthy();
+    expect(allSplit.clips[a1R].groupId).not.toBe(originalGroupId);
+    expect(allSplit.clips[a1R].groupId).toBe(allSplit.clips[a2R].groupId);
+  });
+
+  it("CM-0040: never double-shifts surviving linked audio clips when ripple-deleting V1 and A1 together", () => {
+    const { project: p0, clipIds } = setupMainTrackClips([5, 5, 5]);
+    const [c1, c2, c3] = clipIds;
+    let p = extractAudio(p0, c2);
+    p = extractAudio(p, c3);
+
+    const c2A1 = p.tracks["A1"].clipIds.find((id) => p.clips[id].startTime === 5)!;
+    const c2A2 = p.tracks["A2"].clipIds.find((id) => p.clips[id].startTime === 5)!;
+    const c3A1 = p.tracks["A1"].clipIds.find((id) => p.clips[id].startTime === 10)!;
+    const c3A2 = p.tracks["A2"].clipIds.find((id) => p.clips[id].startTime === 10)!;
+
+    // Delete c2 + c2A1 (and c2A2 via group) with ripple + linkage
+    const res = deleteClips(p, [c2, c2A1], {
+      ripple: true,
+      magnet: false,
+      linkage: true,
+    });
+    expect(res.clips[c2A1]).toBeUndefined();
+    expect(res.clips[c2A2]).toBeUndefined();
+    expect(res.clips[c1].startTime).toBe(0);
+    expect(res.clips[c3].startTime).toBeCloseTo(5, 5);
+    expect(res.clips[c3A1].startTime).toBeCloseTo(5, 5);
+    expect(res.clips[c3A2].startTime).toBeCloseTo(5, 5);
+  });
+
+  it("CM-0041: shifts linked audio clips in insertFreezeFrame for both inside-clip (Case 1) and edge (Case 2)", () => {
+    const { project: p0, clipIds } = setupMainTrackClips([6, 6]);
+    const [c1, c2] = clipIds;
+    const p = extractAudio(p0, c2);
+    const c2A1 = p.tracks["A1"].clipIds[0];
+    const c2A2 = p.tracks["A2"].clipIds[0];
+
+    // Case 1: freeze inside c1 at t=3 for 2s -> c2 and its linked A1/A2 shift 6 -> 8
+    const case1 = insertFreezeFrame(p, c1, 3, 2);
+    expect(case1.clips[c2].startTime).toBeCloseTo(8, 5);
+    expect(case1.clips[c2A1].startTime).toBeCloseTo(8, 5);
+    expect(case1.clips[c2A2].startTime).toBeCloseTo(8, 5);
+
+    // Case 2: freeze at c1 end edge t=6 for 1.5s -> c2 and its linked A1/A2 shift 6 -> 7.5
+    const case2 = insertFreezeFrame(p, c1, 6, 1.5);
+    expect(case2.clips[c2].startTime).toBeCloseTo(7.5, 5);
+    expect(case2.clips[c2A1].startTime).toBeCloseTo(7.5, 5);
+    expect(case2.clips[c2A2].startTime).toBeCloseTo(7.5, 5);
+  });
+
+  it("CM-0081: clamps sourceOut > sourceIn, resolves moveClips overlaps incrementally, guards NaN speed, and shifts linked audio on V1 insert", () => {
+    let p = createInitialProject({ canvas: { fps: FPS } });
+    const vAsset = makeVideoAsset("v-edge", 10);
+    const aAsset = makeAudioAsset("a-edge", 10);
+    p = addMediaAsset(p, vAsset);
+    p = addMediaAsset(p, aAsset);
+
+    // sourceIn >= asset.durationSec still produces valid sourceOut > sourceIn
+    p = addClipFromAsset(p, vAsset.id, { sourceIn: 20, sourceOut: 20 });
+    const vEdgeId = p.tracks["V1"].clipIds[0];
+    const vEdge = p.clips[vEdgeId] as VideoClip;
+    expect(vEdge.sourceOut).toBeGreaterThan(vEdge.sourceIn);
+    expect(vEdge.duration).toBeGreaterThan(0);
+
+    p = addClipFromAsset(p, aAsset.id, { sourceIn: 15, sourceOut: 15 });
+    const aEdgeId = p.tracks["A1"].clipIds[0];
+    const aEdge = p.clips[aEdgeId] as AudioClip;
+    expect(aEdge.sourceOut).toBeGreaterThan(aEdge.sourceIn);
+    expect(aEdge.duration).toBeGreaterThan(0);
+
+    // NaN / Infinity speed is ignored cleanly
+    const beforeDur = p.clips[vEdgeId].duration;
+    const afterNaN = updateClipProperties(p, vEdgeId, { speed: Number.NaN });
+    expect(afterNaN.clips[vEdgeId].duration).toBe(beforeDur);
+    const afterInf = updateClipProperties(p, vEdgeId, { speed: Number.POSITIVE_INFINITY });
+    expect(afterInf.clips[vEdgeId].duration).toBe(beforeDur);
+
+    // Inserting onto V1 shifts linked audio of displaced clips
+    let pIns = createInitialProject({ canvas: { fps: FPS } });
+    const v5 = makeVideoAsset("v5", 5);
+    pIns = addMediaAsset(pIns, v5);
+    pIns = addClipFromAsset(pIns, v5.id);
+    const origId = pIns.tracks["V1"].clipIds[0];
+    pIns = extractAudio(pIns, origId);
+    const origA1 = pIns.tracks["A1"].clipIds[0];
+    const origA2 = pIns.tracks["A2"].clipIds[0];
+    pIns = addClipFromAsset(pIns, v5.id, { startTime: 0, magnet: false });
+    expect(pIns.clips[origId].startTime).toBeCloseTo(5, 5);
+    expect(pIns.clips[origA1].startTime).toBeCloseTo(5, 5);
+    expect(pIns.clips[origA2].startTime).toBeCloseTo(5, 5);
+
+    // Multi-clip moveClips overlap resolution does not stack two moved clips on the same slot
+    let pMov = createInitialProject({ canvas: { fps: FPS } });
+    pMov = addTextClip(pMov, 0, { duration: 4 });
+    pMov = addTextClip(pMov, 5, { duration: 2 });
+    pMov = addTextClip(pMov, 8, { duration: 2 });
+    const [tStatic, tMove1, tMove2] = pMov.tracks["T1"].clipIds;
+    pMov = moveClips(pMov, [tMove1, tMove2], -5, undefined, {
+      magnet: false,
+      linkage: false,
+      preventOverlap: true,
+    });
+    const m1 = pMov.clips[tMove1];
+    const m2 = pMov.clips[tMove2];
+    const st = pMov.clips[tStatic];
+    const overlapsM1M2 =
+      m1.startTime < m2.startTime + m2.duration - 1e-5 &&
+      m1.startTime + m1.duration > m2.startTime + 1e-5;
+    expect(overlapsM1M2).toBe(false);
+    expect(m1.startTime).toBeGreaterThanOrEqual(st.startTime + st.duration - 1e-5);
+  });
+});

@@ -8,6 +8,7 @@ pub enum HotkeyAction {
     ToggleMicMute,
     ToggleManualRecording,
     TakeScreenshot,
+    AddBookmark,
 }
 
 impl HotkeyAction {
@@ -19,6 +20,7 @@ impl HotkeyAction {
             HotkeyAction::ToggleMicMute => "toggle_mic_mute".to_string(),
             HotkeyAction::ToggleManualRecording => "toggle_manual_recording".to_string(),
             HotkeyAction::TakeScreenshot => "take_screenshot".to_string(),
+            HotkeyAction::AddBookmark => "add_bookmark".to_string(),
         }
     }
 }
@@ -51,7 +53,12 @@ pub fn parse_single_hotkey(raw: &str) -> Option<ParsedHotkey> {
             "shift" | "umschalt" => modifiers |= MOD_SHIFT_BIT,
             "win" | "super" | "meta" | "cmd" => modifiers |= MOD_WIN_BIT,
             _ => {
-                vk = parse_virtual_key(&lower);
+                // Reject strings containing unknown/extra key tokens (e.g. "F8/Alt+C").
+                let code = parse_virtual_key(&lower)?;
+                if vk.is_some() {
+                    return None;
+                }
+                vk = Some(code);
             }
         }
     }
@@ -63,10 +70,79 @@ pub fn parse_single_hotkey(raw: &str) -> Option<ParsedHotkey> {
 }
 
 /// Parses a slash-separated hotkey list like `"F8 / Alt+C"` into all valid combos.
+/// Preserves slash keys (`"/"`, `"num/"`, `"Ctrl+/"`, `"Ctrl+num/"`) instead of
+/// blindly splitting every `'/'`.
 pub fn parse_hotkey_list(raw: &str) -> Vec<ParsedHotkey> {
-    raw.split('/')
-        .filter_map(|part| parse_single_hotkey(part.trim()))
-        .collect()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // Primary separator in Clipmaid settings is whitespace-padded " / ".
+    // Split on that first so keys like "num/", "/", and "Ctrl+/" stay intact.
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i > start && i + 1 < bytes.len() {
+            let prev_ws = bytes[i - 1].is_ascii_whitespace();
+            let next_ws = bytes[i + 1].is_ascii_whitespace();
+            if prev_ws && next_ws {
+                let seg = trimmed[start..i].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+
+    let mut out = Vec::new();
+    for part in parts {
+        if let Some(hk) = parse_single_hotkey(part) {
+            out.push(hk);
+        } else if part.contains('/') {
+            // Fallback for unspaced lists like "F8/Alt+C" while still keeping
+            // "num/" and "+/" intact.
+            let mut sub_start = 0;
+            let pbytes = part.as_bytes();
+            let mut j = 0;
+            while j < pbytes.len() {
+                if pbytes[j] == b'/' {
+                    let before = part[sub_start..j].trim_end();
+                    let lower_before = before.to_ascii_lowercase();
+                    let is_key_slash =
+                        lower_before.is_empty() || lower_before.ends_with("num") || lower_before.ends_with('+');
+                    if !is_key_slash {
+                        if let Some(hk) = parse_single_hotkey(before) {
+                            out.push(hk);
+                        }
+                        sub_start = j + 1;
+                    }
+                }
+                j += 1;
+            }
+            let rem = part[sub_start..].trim();
+            if !rem.is_empty() {
+                if let Some(hk) = parse_single_hotkey(rem) {
+                    out.push(hk);
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn parse_virtual_key(token: &str) -> Option<u32> {
@@ -135,9 +211,10 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
 #[cfg(target_os = "windows")]
 mod imp {
     use std::collections::HashMap;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{mpsc, Arc};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tauri::{AppHandle, Emitter};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -153,7 +230,8 @@ mod imp {
     use crate::settings::ClipmaidSettings;
 
     pub struct HotkeysManager {
-        thread_id: Option<u32>,
+        thread_id: Arc<AtomicU32>,
+        stop_flag: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
 
@@ -166,7 +244,8 @@ mod imp {
     impl HotkeysManager {
         pub fn new() -> Self {
             Self {
-                thread_id: None,
+                thread_id: Arc::new(AtomicU32::new(0)),
+                stop_flag: Arc::new(AtomicBool::new(false)),
                 handle: None,
             }
         }
@@ -179,7 +258,12 @@ mod imp {
                 return;
             }
 
-            let (tx, rx) = mpsc::channel::<u32>();
+            let thread_id = Arc::new(AtomicU32::new(0));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let thread_id_worker = Arc::clone(&thread_id);
+            let stop_flag_worker = Arc::clone(&stop_flag);
+            let (tx, rx) = mpsc::channel::<()>();
+
             let handle = thread::Builder::new()
                 .name("clipmaid-global-hotkeys".to_string())
                 .spawn(move || unsafe {
@@ -188,10 +272,20 @@ mod imp {
                     let _ = PeekMessageW(&mut dummy, HWND::default(), 0, 0, PM_NOREMOVE);
 
                     let tid = GetCurrentThreadId();
-                    let _ = tx.send(tid);
+                    thread_id_worker.store(tid, Ordering::SeqCst);
+                    let _ = tx.send(());
+
+                    // Dekker-style handshake with stop(): SeqCst store above + SeqCst load here
+                    // guarantees either we exit before GetMessageW or stop() sees our tid.
+                    if stop_flag_worker.load(Ordering::SeqCst) {
+                        return;
+                    }
 
                     let mut registered: HashMap<i32, HotkeyAction> = HashMap::new();
                     for (idx, (hotkey, action)) in bindings.into_iter().enumerate() {
+                        if stop_flag_worker.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let id = (idx as i32) + 1;
                         if RegisterHotKey(
                             HWND::default(),
@@ -205,12 +299,19 @@ mod imp {
                         }
                     }
 
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-                        if msg.message == WM_HOTKEY {
-                            let id = msg.wParam.0 as i32;
-                            if let Some(action) = registered.get(&id) {
-                                let _ = app_handle.emit("clipmaid://hotkey", action.event_payload());
+                    if !stop_flag_worker.load(Ordering::SeqCst) {
+                        let mut msg = MSG::default();
+                        loop {
+                            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
+                            if ret.0 <= 0 {
+                                break;
+                            }
+                            if msg.message == WM_HOTKEY {
+                                let id = msg.wParam.0 as i32;
+                                if let Some(action) = registered.get(&id) {
+                                    let _ =
+                                        app_handle.emit("clipmaid://hotkey", action.event_payload());
+                                }
                             }
                         }
                     }
@@ -221,22 +322,43 @@ mod imp {
                 });
 
             if let Ok(join_handle) = handle {
-                if let Ok(tid) = rx.recv_timeout(Duration::from_secs(2)) {
-                    self.thread_id = Some(tid);
-                }
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+                self.thread_id = thread_id;
+                self.stop_flag = stop_flag;
                 self.handle = Some(join_handle);
             }
         }
 
         pub fn stop(&mut self) {
-            if let Some(tid) = self.thread_id.take() {
+            self.stop_flag.store(true, Ordering::SeqCst);
+
+            let tid = self.thread_id.load(Ordering::SeqCst);
+            if tid != 0 {
                 unsafe {
                     let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
             }
+
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !handle.is_finished() && Instant::now() < deadline {
+                    // Retry posting WM_QUIT in case the thread published its ID after our initial read.
+                    let current_tid = self.thread_id.load(Ordering::SeqCst);
+                    if current_tid != 0 {
+                        unsafe {
+                            let _ = PostThreadMessageW(current_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    eprintln!("[clipmaid] hotkeys thread did not exit within 2s; detaching");
+                }
             }
+
+            self.thread_id.store(0, Ordering::SeqCst);
         }
     }
 
@@ -280,6 +402,11 @@ mod imp {
         for hk in parse_hotkey_list(&settings.screenshot_hotkey) {
             if seen.insert((hk.modifiers, hk.vk)) {
                 out.push((hk, HotkeyAction::TakeScreenshot));
+            }
+        }
+        for hk in parse_hotkey_list(&settings.bookmark_hotkey) {
+            if seen.insert((hk.modifiers, hk.vk)) {
+                out.push((hk, HotkeyAction::AddBookmark));
             }
         }
         out
@@ -334,5 +461,33 @@ mod tests {
 
         assert!(parse_single_hotkey("").is_none());
         assert!(parse_single_hotkey("Ctrl+Alt").is_none());
+    }
+
+    #[test]
+    fn parses_slash_and_numpad_divide_hotkeys() {
+        let num_div = parse_hotkey_list("num/");
+        assert_eq!(num_div.len(), 1);
+        assert_eq!(num_div[0].vk, 0x6F); // VK_DIVIDE
+
+        let slash = parse_hotkey_list("/");
+        assert_eq!(slash.len(), 1);
+        assert_eq!(slash[0].vk, 0xBF); // VK_OEM_2
+
+        let combo = parse_hotkey_list("Ctrl+num/ / Alt+/");
+        assert_eq!(combo.len(), 2);
+        assert_eq!(combo[0].vk, 0x6F);
+        assert_eq!(combo[0].modifiers, MOD_CONTROL_BIT | MOD_NOREPEAT_BIT);
+        assert_eq!(combo[1].vk, 0xBF);
+        assert_eq!(combo[1].modifiers, MOD_ALT_BIT | MOD_NOREPEAT_BIT);
+
+        let mixed = parse_hotkey_list("num/ / /");
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].vk, 0x6F);
+        assert_eq!(mixed[1].vk, 0xBF);
+
+        let unspaced = parse_hotkey_list("F8/Alt+C");
+        assert_eq!(unspaced.len(), 2);
+        assert_eq!(unspaced[0].vk, 0x77);
+        assert_eq!(unspaced[1].vk, b'C' as u32);
     }
 }

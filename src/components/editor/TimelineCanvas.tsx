@@ -23,6 +23,37 @@ import { formatRulerTime } from "../../utils/format";
 
 const DEFAULT_RULER_HEIGHT = 28;
 const DEFAULT_TRACK_GAP = 4;
+const MAX_TILE_REQUESTS_PER_PASS = 16;
+
+interface PendingTileRequest {
+  assetId: string;
+  filePath: string;
+  interval: ReturnType<typeof selectFilmstripLodInterval>;
+  sourceTime: number;
+  key: string;
+  visible: boolean;
+}
+
+function resolvePalette(el: Element): ResolvedPalette {
+  const styles = getComputedStyle(el);
+  return {
+    bgPanel: readToken(styles, "--color-editor-bg", "--color-frame", "--color-paper"),
+    bgPanel2: readToken(styles, "--color-editor-panel-2", "--color-paper-2"),
+    bgLaneAlt: readToken(styles, "--color-editor-panel", "--color-paper"),
+    rule: readToken(styles, "--color-rule"),
+    rule2: readToken(styles, "--color-rule-2"),
+    ink: readToken(styles, "--color-ink"),
+    muted: readToken(styles, "--color-muted"),
+    accent: readToken(styles, "--color-editor-accent", "--color-accent"),
+    accentBlue: readToken(styles, "--color-editor-accent-blue", "--color-accent-2"),
+    accentMagenta: readToken(styles, "--color-editor-accent-magenta", "--color-accent"),
+    accentSoft: readToken(styles, "--color-accent-soft"),
+    waveformAudio: readToken(styles, "--color-editor-clip-audio-border", "--color-track-chat", "--color-accent"),
+    waveformEmbedded: readToken(styles, "--color-editor-accent-blue", "--color-ink-2"),
+    playhead: readToken(styles, "--color-editor-playhead", "--color-ink"),
+    markerCyan: readToken(styles, "--color-editor-clip-audio-border", "--color-track-chat", "--color-accent-2"),
+  };
+}
 
 export interface TrackLayoutRow {
   track: Track;
@@ -120,6 +151,7 @@ export function TimelineCanvas({
 }: TimelineCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawRafRef = useRef<number | null>(null);
+  const paletteRef = useRef<ResolvedPalette | null>(null);
   const propsRef = useRef({
     project,
     rows,
@@ -188,8 +220,8 @@ export function TimelineCanvas({
       trackGapPx: trackGap,
     } = propsRef.current;
 
-    const width = Math.max(1, Math.floor(vpW));
-    const height = Math.max(1, Math.floor(vpH));
+    const width = Math.max(1, Math.floor(Number.isFinite(vpW) ? vpW : 1));
+    const height = Math.max(1, Math.floor(Number.isFinite(vpH) ? vpH : 1));
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const targetW = Math.floor(width * dpr);
     const targetH = Math.floor(height * dpr);
@@ -199,24 +231,10 @@ export function TimelineCanvas({
       canvas.height = targetH;
     }
 
-    const styles = getComputedStyle(canvas);
-    const palette: ResolvedPalette = {
-      bgPanel: readToken(styles, "--color-editor-bg", "--color-frame", "--color-paper"),
-      bgPanel2: readToken(styles, "--color-editor-panel-2", "--color-paper-2"),
-      bgLaneAlt: readToken(styles, "--color-editor-panel", "--color-paper"),
-      rule: readToken(styles, "--color-rule"),
-      rule2: readToken(styles, "--color-rule-2"),
-      ink: readToken(styles, "--color-ink"),
-      muted: readToken(styles, "--color-muted"),
-      accent: readToken(styles, "--color-editor-accent", "--color-accent"),
-      accentBlue: readToken(styles, "--color-editor-accent-blue", "--color-accent-2"),
-      accentMagenta: readToken(styles, "--color-editor-accent-magenta", "--color-accent"),
-      accentSoft: readToken(styles, "--color-accent-soft"),
-      waveformAudio: readToken(styles, "--color-editor-clip-audio-border", "--color-track-chat", "--color-accent"),
-      waveformEmbedded: readToken(styles, "--color-editor-accent-blue", "--color-ink-2"),
-      playhead: readToken(styles, "--color-editor-playhead", "--color-ink"),
-      markerCyan: readToken(styles, "--color-editor-clip-audio-border", "--color-track-chat", "--color-accent-2"),
-    };
+    if (!paletteRef.current) {
+      paletteRef.current = resolvePalette(canvas);
+    }
+    const palette = paletteRef.current;
 
     ctx.save();
     ctx.scale(dpr, dpr);
@@ -225,15 +243,23 @@ export function TimelineCanvas({
     ctx.fillStyle = palette.bgPanel;
     ctx.fillRect(0, 0, width, height);
 
-    const safePps = Math.max(1, pps);
-    const visStartSec = Math.max(0, sLeft / safePps);
-    const visEndSec = (sLeft + width) / safePps;
+    const safePps = Number.isFinite(pps) && pps > 0 ? Math.max(1, pps) : 1;
+    const safeScrollLeft = Number.isFinite(sLeft) ? Math.max(0, sLeft) : 0;
+    const safeScrollTop = Number.isFinite(sTop) ? Math.max(0, sTop) : 0;
+    const safePlayheadSec = Number.isFinite(phSec) ? Math.max(0, phSec) : 0;
+    const safeAxisSec = axisSec !== null && Number.isFinite(axisSec) ? Math.max(0, axisSec) : null;
+    const safeInSec = inSec !== null && Number.isFinite(inSec) ? Math.max(0, inSec) : null;
+    const safeOutSec = outSec !== null && Number.isFinite(outSec) ? Math.max(0, outSec) : null;
+    const visStartSec = Math.max(0, safeScrollLeft / safePps);
+    const visEndSec = (safeScrollLeft + width) / safePps;
     // ±0.5x horizontal overscan window
     const overscanSec = (width * 0.5) / safePps;
     const overscanStartSec = Math.max(0, visStartSec - overscanSec);
     const overscanEndSec = visEndSec + overscanSec;
 
     const activeTileKeys = new Set<string>();
+    const queuedTileKeys = new Set<string>();
+    const tileRequests: PendingTileRequest[] = [];
     const preferredTileInterval = selectFilmstripLodInterval(safePps, 64);
 
     // 2. Track lane backgrounds & clip media (filmstrips / waveforms)
@@ -244,7 +270,7 @@ export function TimelineCanvas({
 
     for (let rowIdx = 0; rowIdx < trackRows.length; rowIdx++) {
       const row = trackRows[rowIdx];
-      const laneY = rulerH + row.topPx - sTop;
+      const laneY = rulerH + row.topPx - safeScrollTop;
       if (laneY + row.heightPx < rulerH || laneY > height) continue;
 
       if (rowIdx % 2 === 1) {
@@ -278,14 +304,17 @@ export function TimelineCanvas({
               laneY,
               row.heightPx,
               safePps,
-              sLeft,
+              safeScrollLeft,
               width,
+              visStartSec,
+              visEndSec,
               overscanStartSec,
               overscanEndSec,
               preferredTileInterval,
               cache,
               activeTileKeys,
-              scheduleRedraw,
+              queuedTileKeys,
+              tileRequests,
             );
           }
           if (!clip.audioDetached && asset && asset.audioStreams.length > 0) {
@@ -299,7 +328,7 @@ export function TimelineCanvas({
               laneY + row.heightPx - 16,
               14,
               safePps,
-              sLeft,
+              safeScrollLeft,
               width,
               palette.waveformEmbedded,
               0.7,
@@ -318,12 +347,15 @@ export function TimelineCanvas({
               laneY,
               row.heightPx,
               safePps,
-              sLeft,
+              safeScrollLeft,
               width,
+              visStartSec,
+              visEndSec,
               preferredTileInterval,
               cache,
               activeTileKeys,
-              scheduleRedraw,
+              queuedTileKeys,
+              tileRequests,
             );
           }
         } else if (clip.kind === "audio") {
@@ -339,7 +371,7 @@ export function TimelineCanvas({
               laneY + 4,
               Math.max(12, row.heightPx - 8),
               safePps,
-              sLeft,
+              safeScrollLeft,
               width,
               palette.waveformAudio,
               0.85,
@@ -352,11 +384,11 @@ export function TimelineCanvas({
     }
 
     // In/Out subtle track tint
-    if (inSec !== null || outSec !== null) {
-      const rangeStart = inSec ?? 0;
-      const rangeEnd = outSec ?? visEndSec;
+    if (safeInSec !== null || safeOutSec !== null) {
+      const rangeStart = safeInSec ?? 0;
+      const rangeEnd = safeOutSec ?? visEndSec;
       if (rangeEnd > rangeStart) {
-        const rx = timeToPx(rangeStart, safePps) - sLeft;
+        const rx = timeToPx(rangeStart, safePps) - safeScrollLeft;
         const rw = timeToPx(rangeEnd - rangeStart, safePps);
         ctx.save();
         ctx.globalAlpha = 0.08;
@@ -370,17 +402,45 @@ export function TimelineCanvas({
 
     cache.cancelStaleTileRequests(activeTileKeys);
 
+    // Prioritize visible viewport tiles before overscan tiles and cap requests per draw pass
+    if (tileRequests.length > 0) {
+      let dispatched = 0;
+      const dispatch = (req: PendingTileRequest) => {
+        if (dispatched >= MAX_TILE_REQUESTS_PER_PASS) return;
+        dispatched++;
+        void cache
+          .requestTile(req.assetId, req.interval, req.sourceTime, async (signal, bucketTs) => {
+            const tile = await getClipFilmstripLod(req.filePath, req.interval, bucketTs);
+            if (!tile?.tile_url || signal.aborted) return undefined;
+            const resp = await fetch(tile.tile_url, { signal });
+            if (!resp.ok || signal.aborted) return undefined;
+            const blob = await resp.blob();
+            if (signal.aborted) return undefined;
+            return await createImageBitmap(blob);
+          })
+          .then((bmp) => {
+            if (bmp) scheduleRedraw();
+          });
+      };
+      for (const req of tileRequests) {
+        if (req.visible) dispatch(req);
+      }
+      for (const req of tileRequests) {
+        if (!req.visible) dispatch(req);
+      }
+    }
+
     // 3. Time Ruler
     ctx.fillStyle = palette.bgPanel2;
     ctx.fillRect(0, 0, width, rulerH);
     ctx.fillStyle = palette.rule;
     ctx.fillRect(0, rulerH - 1, width, 1);
 
-    if (inSec !== null || outSec !== null) {
-      const rStart = inSec ?? 0;
-      const rEnd = outSec ?? visEndSec;
+    if (safeInSec !== null || safeOutSec !== null) {
+      const rStart = safeInSec ?? 0;
+      const rEnd = safeOutSec ?? visEndSec;
       if (rEnd > rStart) {
-        const rx = timeToPx(rStart, safePps) - sLeft;
+        const rx = timeToPx(rStart, safePps) - safeScrollLeft;
         const rw = timeToPx(rEnd - rStart, safePps);
         ctx.save();
         ctx.globalAlpha = 0.25;
@@ -402,7 +462,7 @@ export function TimelineCanvas({
 
     for (let idx = firstMajorIdx; idx <= lastMajorIdx; idx++) {
       const t = idx * majorSec;
-      const x = Math.round(timeToPx(t, safePps) - sLeft);
+      const x = Math.round(timeToPx(t, safePps) - safeScrollLeft);
       if (x >= -60 && x <= width + 60) {
         ctx.fillStyle = palette.rule2;
         ctx.fillRect(x, rulerH - 11, 1, 10);
@@ -412,7 +472,7 @@ export function TimelineCanvas({
 
       for (let m = 1; m < minorDivs; m++) {
         const mt = t + m * minorSec;
-        const mx = Math.round(timeToPx(mt, safePps) - sLeft);
+        const mx = Math.round(timeToPx(mt, safePps) - safeScrollLeft);
         if (mx >= 0 && mx <= width) {
           ctx.fillStyle = palette.rule;
           ctx.fillRect(mx, rulerH - 6, 1, 5);
@@ -422,7 +482,7 @@ export function TimelineCanvas({
 
     // 4. Markers on Ruler
     for (const marker of proj.markers) {
-      const mx = Math.round(timeToPx(marker.timeSec, safePps) - sLeft);
+      const mx = Math.round(timeToPx(marker.timeSec, safePps) - safeScrollLeft);
       if (mx < -12 || mx > width + 12) continue;
       const col = resolveMarkerColor(marker, palette);
       const isSelected = marker.id === selMarkerId;
@@ -454,8 +514,8 @@ export function TimelineCanvas({
     }
 
     // 5. Preview Axis (Hover Guide)
-    if (axisSec !== null) {
-      const ax = Math.round(timeToPx(axisSec, safePps) - sLeft) + 0.5;
+    if (safeAxisSec !== null) {
+      const ax = Math.round(timeToPx(safeAxisSec, safePps) - safeScrollLeft) + 0.5;
       if (ax >= 0 && ax <= width) {
         ctx.save();
         ctx.strokeStyle = palette.accentMagenta;
@@ -470,7 +530,7 @@ export function TimelineCanvas({
     }
 
     // 6. Playhead Triangle + Hairline
-    const px = Math.round(timeToPx(phSec, safePps) - sLeft);
+    const px = Math.round(timeToPx(safePlayheadSec, safePps) - safeScrollLeft);
     if (px >= -10 && px <= width + 10) {
       ctx.save();
       ctx.fillStyle = palette.playhead;
@@ -490,12 +550,33 @@ export function TimelineCanvas({
     ctx.restore();
   }, [scheduleRedraw]);
 
+  // Invalidate cached CSS palette tokens on theme/attribute changes
+  useEffect(() => {
+    const invalidatePalette = () => {
+      paletteRef.current = null;
+      scheduleRedraw();
+    };
+    const observer = new MutationObserver(invalidatePalette);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme", "style"],
+    });
+    const mql = window.matchMedia?.("(prefers-color-scheme: dark)");
+    mql?.addEventListener?.("change", invalidatePalette);
+    return () => {
+      observer.disconnect();
+      mql?.removeEventListener?.("change", invalidatePalette);
+    };
+  }, [scheduleRedraw]);
+
   useEffect(() => {
     drawNow();
   }, [
     drawNow,
     project,
     rows,
+    rulerHeightPx,
+    trackGapPx,
     playheadSec,
     previewAxisSec,
     inPointSec,
@@ -506,6 +587,7 @@ export function TimelineCanvas({
     scrollTopPx,
     viewportWidthPx,
     viewportHeightPx,
+    mediaCache,
   ]);
 
   useEffect(() => {
@@ -540,12 +622,15 @@ function prewarmAndDrawVideoFilmstrip(
   pps: number,
   scrollLeftPx: number,
   viewportWidthPx: number,
+  visStartSec: number,
+  visEndSec: number,
   overscanStartSec: number,
   overscanEndSec: number,
   preferredInterval: ReturnType<typeof selectFilmstripLodInterval>,
   cache: MediaCache,
   activeTileKeys: Set<string>,
-  onTileLoaded: () => void,
+  queuedTileKeys: Set<string>,
+  tileRequests: PendingTileRequest[],
 ): void {
   const clipX = timeToPx(clip.startTime, pps) - scrollLeftPx;
   const clipW = timeToPx(clip.duration, pps);
@@ -560,7 +645,7 @@ function prewarmAndDrawVideoFilmstrip(
   const speed = clip.speed > 0 ? clip.speed : 1;
   const timelineStepSec = Math.max(preferredInterval / speed, tileDrawW / pps);
 
-  // First prewarm across the ±0.5x overscan window
+  // Collect tile requests across ±0.5x overscan window, marking visible viewport priority
   const clipOverscanStart = Math.max(clip.startTime, overscanStartSec);
   const clipOverscanEnd = Math.min(clip.startTime + clip.duration, overscanEndSec);
   const firstStepIdx = Math.floor((clipOverscanStart - clip.startTime) / timelineStepSec);
@@ -568,6 +653,7 @@ function prewarmAndDrawVideoFilmstrip(
 
   for (let i = firstStepIdx; i <= lastStepIdx; i++) {
     const localTime = Math.max(0, Math.min(clip.duration, i * timelineStepSec));
+    const timelineTime = clip.startTime + localTime;
     const sourceTime = clip.reversed
       ? Math.max(0, Math.min(assetDurationSec, clip.sourceOut - localTime * speed))
       : Math.max(0, Math.min(assetDurationSec, clip.sourceIn + localTime * speed));
@@ -576,20 +662,20 @@ function prewarmAndDrawVideoFilmstrip(
     const key = formatFilmstripTileKey(assetId, preferredInterval, bucket);
     activeTileKeys.add(key);
 
-    if (!cache.getTile(assetId, preferredInterval, sourceTime)) {
-      void cache
-        .requestTile(assetId, preferredInterval, sourceTime, async (signal, bucketTs) => {
-          const tile = await getClipFilmstripLod(filePath, preferredInterval, bucketTs);
-          if (!tile?.tile_url || signal.aborted) return undefined;
-          const resp = await fetch(tile.tile_url, { signal });
-          if (!resp.ok || signal.aborted) return undefined;
-          const blob = await resp.blob();
-          if (signal.aborted) return undefined;
-          return await createImageBitmap(blob);
-        })
-        .then((bmp) => {
-          if (bmp) onTileLoaded();
-        });
+    if (
+      !queuedTileKeys.has(key) &&
+      !cache.getTile(assetId, preferredInterval, sourceTime) &&
+      !cache.isTileFailed(assetId, preferredInterval, sourceTime)
+    ) {
+      queuedTileKeys.add(key);
+      tileRequests.push({
+        assetId,
+        filePath,
+        interval: preferredInterval,
+        sourceTime,
+        key,
+        visible: timelineTime >= visStartSec && timelineTime <= visEndSec,
+      });
     }
   }
 
@@ -628,31 +714,38 @@ function drawFreezeFilmstrip(
   pps: number,
   scrollLeftPx: number,
   viewportWidthPx: number,
+  visStartSec: number,
+  visEndSec: number,
   preferredInterval: ReturnType<typeof selectFilmstripLodInterval>,
   cache: MediaCache,
   activeTileKeys: Set<string>,
-  onTileLoaded: () => void,
+  queuedTileKeys: Set<string>,
+  tileRequests: PendingTileRequest[],
 ): void {
   const bucket = quantizeTimestampBucket(clip.freezeSourceTime, preferredInterval);
-  activeTileKeys.add(formatFilmstripTileKey(assetId, preferredInterval, bucket));
+  const exactKey = formatFilmstripTileKey(assetId, preferredInterval, bucket);
+  activeTileKeys.add(exactKey);
+
+  const exact = cache.getTile(assetId, preferredInterval, clip.freezeSourceTime);
+  if (
+    !exact &&
+    !queuedTileKeys.has(exactKey) &&
+    !cache.isTileFailed(assetId, preferredInterval, clip.freezeSourceTime)
+  ) {
+    queuedTileKeys.add(exactKey);
+    const clipEnd = clip.startTime + clip.duration;
+    tileRequests.push({
+      assetId,
+      filePath,
+      interval: preferredInterval,
+      sourceTime: clip.freezeSourceTime,
+      key: exactKey,
+      visible: clipEnd >= visStartSec && clip.startTime <= visEndSec,
+    });
+  }
 
   const best = cache.getBestAvailableTile(assetId, clip.freezeSourceTime, preferredInterval);
-  if (!best) {
-    void cache
-      .requestTile(assetId, preferredInterval, clip.freezeSourceTime, async (signal, bucketTs) => {
-        const tile = await getClipFilmstripLod(filePath, preferredInterval, bucketTs);
-        if (!tile?.tile_url || signal.aborted) return undefined;
-        const resp = await fetch(tile.tile_url, { signal });
-        if (!resp.ok || signal.aborted) return undefined;
-        const blob = await resp.blob();
-        if (signal.aborted) return undefined;
-        return await createImageBitmap(blob);
-      })
-      .then((bmp) => {
-        if (bmp) onTileLoaded();
-      });
-    return;
-  }
+  if (!best) return;
 
   const clipX = timeToPx(clip.startTime, pps) - scrollLeftPx;
   const clipW = timeToPx(clip.duration, pps);
@@ -695,7 +788,7 @@ function drawClipWaveform(
 ): void {
   const preferredSpp = selectWaveformLodLevel(pps);
   const entry = cache.getBestAvailableWaveform(assetId, streamIndex, preferredSpp);
-  if (!entry && filePath) {
+  if (!entry && filePath && !cache.isWaveformFailed(assetId, streamIndex, preferredSpp)) {
     void cache
       .requestWaveform(assetId, streamIndex, preferredSpp, async () => {
         const data = await getClipWaveformLod(filePath, streamIndex, preferredSpp);

@@ -16,14 +16,15 @@ export type SaveClipSettings = {
 export class SaveClipAction extends SingletonAction<SaveClipSettings> {
   override async onKeyDown(ev: KeyDownEvent<SaveClipSettings>): Promise<void> {
     const duration = Number(ev.payload.settings?.durationSec ?? 0);
+    const port = ev.payload.settings?.port;
     const result = await triggerAction("save_clip", {
-      port: ev.payload.settings?.port,
+      port,
       durationSec: duration >= 1 && duration <= 600 ? duration : undefined,
     });
 
     if (result.ok) {
       await ev.action.showOk();
-      void statusPoller.refreshNow();
+      void statusPoller.refreshNow(port);
     } else {
       await ev.action.showAlert();
     }

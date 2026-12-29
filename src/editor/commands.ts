@@ -92,7 +92,10 @@ function sortTrackClipIds(
 
 function sortTrackOrder(tracks: Record<string, Track>): string[] {
   return Object.values(tracks)
-    .sort((a, b) => b.zIndex - a.zIndex)
+    .sort((a, b) => {
+      if (b.zIndex !== a.zIndex) return b.zIndex - a.zIndex;
+      return a.id.localeCompare(b.id);
+    })
     .map((t) => t.id);
 }
 
@@ -464,10 +467,14 @@ export function addClipFromAsset(
     }
     if (targetTrack.locked) return project;
 
-    const sIn = Math.max(0, options.sourceIn ?? 0);
+    const safeAssetDur = Math.max(
+      minDur,
+      Number.isFinite(asset.durationSec) ? asset.durationSec : minDur,
+    );
+    const sIn = Math.max(0, Math.min(safeAssetDur - minDur, options.sourceIn ?? 0));
     const sOut = Math.min(
-      asset.durationSec,
-      Math.max(sIn + minDur, options.sourceOut ?? asset.durationSec),
+      safeAssetDur,
+      Math.max(sIn + minDur, options.sourceOut ?? safeAssetDur),
     );
     const dur = snapToFrame(Math.max(minDur, sOut - sIn), fps);
 
@@ -635,10 +642,14 @@ export function addClipFromAsset(
   }
   if (targetTrack.locked) return project;
 
-  const sIn = Math.max(0, options.sourceIn ?? 0);
+  const safeAssetDur = Math.max(
+    minDur,
+    Number.isFinite(asset.durationSec) ? asset.durationSec : minDur,
+  );
+  const sIn = Math.max(0, Math.min(safeAssetDur - minDur, options.sourceIn ?? 0));
   const sOut = Math.min(
-    asset.durationSec,
-    Math.max(sIn + minDur, options.sourceOut ?? asset.durationSec),
+    safeAssetDur,
+    Math.max(sIn + minDur, options.sourceOut ?? safeAssetDur),
   );
   const dur = snapToFrame(Math.max(minDur, sOut - sIn), fps);
 
@@ -678,12 +689,34 @@ export function addClipFromAsset(
     hasOverlapOnTrack(targetTrack, nextClips, startTime, dur)
   ) {
     // Shift colliding and subsequent V1 clips right to make space for insert
+    const shiftedLinkedIds = new Set<string>();
     for (const cid of targetTrack.clipIds) {
       const existing = nextClips[cid];
       if (existing && existing.startTime + existing.duration > startTime + 1e-5) {
         nextClips[cid] = {
           ...existing,
-          startTime: existing.startTime + dur,
+          startTime: snapToFrame(existing.startTime + dur, fps),
+        };
+        for (const lid of findLinkedClipIds(project.clips, cid)) {
+          if (shiftedLinkedIds.has(lid)) continue;
+          const linked = nextClips[lid];
+          if (!linked || linked.trackId === targetTrack.id) continue;
+          const lTrack = nextTracks[linked.trackId];
+          if (lTrack?.locked) continue;
+          nextClips[lid] = {
+            ...linked,
+            startTime: snapToFrame(linked.startTime + dur, fps),
+          };
+          shiftedLinkedIds.add(lid);
+        }
+      }
+    }
+    if (shiftedLinkedIds.size > 0) {
+      for (const tid of Object.keys(nextTracks)) {
+        const t = nextTracks[tid];
+        nextTracks[tid] = {
+          ...t,
+          clipIds: sortTrackClipIds(t.clipIds, nextClips),
         };
       }
     }
@@ -879,6 +912,7 @@ export function applyMainTrackMagnet(
   let cursor = 0;
   let movedAny = false;
 
+  const shiftedLinkedIds = new Set<string>();
   for (const cid of sortedIds) {
     const clip = nextClips[cid];
     if (!clip) continue;
@@ -891,7 +925,7 @@ export function applyMainTrackMagnet(
       if (options.linkage) {
         const linkedTargets = findLinkedClipIds(project.clips, cid);
         for (const lid of linkedTargets) {
-          if (lid === cid) continue;
+          if (lid === cid || shiftedLinkedIds.has(lid)) continue;
           const linked = nextClips[lid];
           if (!linked || linked.trackId === mainTrack.id) continue;
           const lTrack = project.tracks[linked.trackId];
@@ -900,6 +934,7 @@ export function applyMainTrackMagnet(
             ...linked,
             startTime: Math.max(0, snapToFrame(linked.startTime + delta, fps)),
           };
+          shiftedLinkedIds.add(lid);
         }
       }
     }
@@ -971,19 +1006,31 @@ function findLinkedClipIds(
   clips: Record<string, Clip>,
   clipId: string,
 ): string[] {
-  const result = new Set<string>();
   const source = clips[clipId];
   if (!source) return [];
 
-  if (source.linkedClipId && clips[source.linkedClipId]) {
-    result.add(source.linkedClipId);
-  }
-  for (const c of Object.values(clips)) {
-    if (c.linkedClipId === clipId) {
-      result.add(c.id);
+  const visited = new Set<string>([clipId]);
+  const queue: string[] = [clipId];
+
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const current = clips[currentId];
+    if (!current) continue;
+
+    if (current.linkedClipId && clips[current.linkedClipId] && !visited.has(current.linkedClipId)) {
+      visited.add(current.linkedClipId);
+      queue.push(current.linkedClipId);
+    }
+    for (const c of Object.values(clips)) {
+      if (c.linkedClipId === currentId && !visited.has(c.id)) {
+        visited.add(c.id);
+        queue.push(c.id);
+      }
     }
   }
-  return Array.from(result);
+
+  visited.delete(clipId);
+  return Array.from(visited);
 }
 
 function expandSelectionWithGroupsAndLinks(
@@ -1117,21 +1164,26 @@ export function moveClips(
       if (!tr) continue;
       if (tr.role === "main" && options.magnet) continue;
 
-      const movedOnTrack = tr.clipIds.filter((id) => movableIds.has(id));
+      const movedOnTrack = sortTrackClipIds(
+        tr.clipIds.filter((id) => movableIds.has(id)),
+        nextClips,
+      );
+      const unresolvedIds = new Set(movedOnTrack);
       for (const mid of movedOnTrack) {
         const mc = nextClips[mid];
         if (!mc) continue;
-        if (hasOverlapOnTrack(tr, nextClips, mc.startTime, mc.duration, movableIds)) {
+        if (hasOverlapOnTrack(tr, nextClips, mc.startTime, mc.duration, unresolvedIds)) {
           const resolved = resolveNonOverlappingStart(
             tr,
             nextClips,
             mc.startTime,
             mc.duration,
-            movableIds,
+            unresolvedIds,
             fps,
           );
           nextClips[mid] = { ...mc, startTime: resolved };
         }
+        unresolvedIds.delete(mid);
       }
     }
   }
@@ -1166,6 +1218,7 @@ function splitSingleClipInternal(
   project: ProjectState,
   clipId: string,
   splitTimeSec: Seconds,
+  rightGroupId?: string,
 ): { project: ProjectState; leftId: string; rightId: string } | null {
   const clip = project.clips[clipId];
   if (!clip) return null;
@@ -1178,7 +1231,10 @@ function splitSingleClipInternal(
 
   const nextClips = { ...project.clips };
   const leftClip: Clip = { ...split.left };
-  const rightClip: Clip = { ...split.right };
+  const rightClip: Clip = {
+    ...split.right,
+    groupId: clip.groupId ? (rightGroupId ?? makeId("grp")) : undefined,
+  };
 
   // Keep link on the half overlapping the linked clip, clear on the other if not matched
   if (clip.linkedClipId) {
@@ -1270,9 +1326,19 @@ export function splitAllAtTime(
 
   let next = project;
   const splitMap = new Map<string, { leftId: string; rightId: string }>();
+  const rightGroupMap = new Map<string, string>();
 
   for (const id of targetIds) {
-    const res = splitSingleClipInternal(next, id, splitAt);
+    const originalGroupId = project.clips[id]?.groupId;
+    let mappedRightGroupId: string | undefined;
+    if (originalGroupId) {
+      mappedRightGroupId = rightGroupMap.get(originalGroupId);
+      if (!mappedRightGroupId) {
+        mappedRightGroupId = makeId("grp");
+        rightGroupMap.set(originalGroupId, mappedRightGroupId);
+      }
+    }
+    const res = splitSingleClipInternal(next, id, splitAt, mappedRightGroupId);
     if (res) {
       next = res.project;
       splitMap.set(id, { leftId: res.leftId, rightId: res.rightId });
@@ -1374,6 +1440,34 @@ export function trimClipEdge(
     };
   }
 
+  const shiftedLinkedIds = new Set<string>();
+
+  if (options.linkage && clip.kind === "video") {
+    for (const linkedId of findLinkedClipIds(project.clips, clipId)) {
+      if (shiftedLinkedIds.has(linkedId)) continue;
+      const linked = nextClips[linkedId];
+      if (!linked || linked.trackId === track.id || linked.kind !== "audio") continue;
+      const lTrack = project.tracks[linked.trackId];
+      if (lTrack?.locked) continue;
+      const lAsset = project.assets[linked.assetId];
+      const lTrimmed = computeEdgeTrim(
+        linked,
+        edge,
+        constrainedBoundary,
+        fps,
+        lAsset?.durationSec ?? Infinity,
+      );
+      nextClips[linkedId] = {
+        ...linked,
+        startTime: isMainMagnet && edge === "left" ? linked.startTime : lTrimmed.startTime,
+        duration: lTrimmed.duration,
+        sourceIn: lTrimmed.sourceIn ?? linked.sourceIn,
+        sourceOut: lTrimmed.sourceOut ?? linked.sourceOut,
+      };
+      shiftedLinkedIds.add(linkedId);
+    }
+  }
+
   if (isMainMagnet && Math.abs(durationDelta) > 1e-6) {
     for (let i = clipIndex + 1; i < track.clipIds.length; i++) {
       const subId = track.clipIds[i];
@@ -1385,6 +1479,7 @@ export function trimClipEdge(
       };
       if (options.linkage) {
         for (const linkedId of findLinkedClipIds(project.clips, subId)) {
+          if (shiftedLinkedIds.has(linkedId)) continue;
           const linked = nextClips[linkedId];
           if (!linked || linked.trackId === track.id) continue;
           const lTrack = project.tracks[linked.trackId];
@@ -1393,6 +1488,7 @@ export function trimClipEdge(
             ...linked,
             startTime: Math.max(0, snapToFrame(linked.startTime + durationDelta, fps)),
           };
+          shiftedLinkedIds.add(linkedId);
         }
       }
     }
@@ -1467,6 +1563,33 @@ export function rippleTrimLeft(
     };
   }
 
+  const shiftedLinkedIds = new Set<string>();
+  if (options.linkage && clip.kind === "video") {
+    for (const linkedId of findLinkedClipIds(project.clips, clipId)) {
+      if (shiftedLinkedIds.has(linkedId)) continue;
+      const linked = nextClips[linkedId];
+      if (!linked || linked.trackId === track.id || linked.kind !== "audio") continue;
+      const lTrack = project.tracks[linked.trackId];
+      if (lTrack?.locked) continue;
+      const lAsset = project.assets[linked.assetId];
+      const lTrimmed = computeEdgeTrim(
+        linked,
+        "left",
+        snappedPlayhead,
+        fps,
+        lAsset?.durationSec ?? Infinity,
+      );
+      nextClips[linkedId] = {
+        ...linked,
+        startTime: linked.startTime,
+        duration: lTrimmed.duration,
+        sourceIn: lTrimmed.sourceIn ?? linked.sourceIn,
+        sourceOut: lTrimmed.sourceOut ?? linked.sourceOut,
+      };
+      shiftedLinkedIds.add(linkedId);
+    }
+  }
+
   for (let i = clipIndex + 1; i < track.clipIds.length; i++) {
     const subId = track.clipIds[i];
     const sub = nextClips[subId];
@@ -1477,6 +1600,7 @@ export function rippleTrimLeft(
     };
     if (options.linkage && track.role === "main") {
       for (const linkedId of findLinkedClipIds(project.clips, subId)) {
+        if (shiftedLinkedIds.has(linkedId)) continue;
         const linked = nextClips[linkedId];
         if (!linked || linked.trackId === track.id) continue;
         const lTrack = project.tracks[linked.trackId];
@@ -1485,6 +1609,7 @@ export function rippleTrimLeft(
           ...linked,
           startTime: Math.max(0, snapToFrame(linked.startTime - removedDuration, fps)),
         };
+        shiftedLinkedIds.add(linkedId);
       }
     }
   }
@@ -1556,6 +1681,32 @@ export function rippleTrimRight(
     };
   }
 
+  const shiftedLinkedIds = new Set<string>();
+  if (options.linkage && clip.kind === "video") {
+    for (const linkedId of findLinkedClipIds(project.clips, clipId)) {
+      if (shiftedLinkedIds.has(linkedId)) continue;
+      const linked = nextClips[linkedId];
+      if (!linked || linked.trackId === track.id || linked.kind !== "audio") continue;
+      const lTrack = project.tracks[linked.trackId];
+      if (lTrack?.locked) continue;
+      const lAsset = project.assets[linked.assetId];
+      const lTrimmed = computeEdgeTrim(
+        linked,
+        "right",
+        snappedPlayhead,
+        fps,
+        lAsset?.durationSec ?? Infinity,
+      );
+      nextClips[linkedId] = {
+        ...linked,
+        duration: lTrimmed.duration,
+        sourceIn: lTrimmed.sourceIn ?? linked.sourceIn,
+        sourceOut: lTrimmed.sourceOut ?? linked.sourceOut,
+      };
+      shiftedLinkedIds.add(linkedId);
+    }
+  }
+
   for (let i = clipIndex + 1; i < track.clipIds.length; i++) {
     const subId = track.clipIds[i];
     const sub = nextClips[subId];
@@ -1566,6 +1717,7 @@ export function rippleTrimRight(
     };
     if (options.linkage && track.role === "main") {
       for (const linkedId of findLinkedClipIds(project.clips, subId)) {
+        if (shiftedLinkedIds.has(linkedId)) continue;
         const linked = nextClips[linkedId];
         if (!linked || linked.trackId === track.id) continue;
         const lTrack = project.tracks[linked.trackId];
@@ -1574,6 +1726,7 @@ export function rippleTrimRight(
           ...linked,
           startTime: Math.max(0, snapToFrame(linked.startTime - removedDuration, fps)),
         };
+        shiftedLinkedIds.add(linkedId);
       }
     }
   }
@@ -1651,12 +1804,20 @@ export function deleteClips(
   }
 
   if (options.ripple) {
-    for (const [tid, removedList] of trackDeletions.entries()) {
+    const shiftedClipIds = new Set<string>();
+    const orderedDeletions = Array.from(trackDeletions.entries()).sort(([aId], [bId]) => {
+      const aMain = nextTracks[aId]?.role === "main" ? 0 : 1;
+      const bMain = nextTracks[bId]?.role === "main" ? 0 : 1;
+      return aMain - bMain;
+    });
+
+    for (const [tid, removedList] of orderedDeletions) {
       const tr = nextTracks[tid];
       if (!tr || tr.locked) continue;
       const sortedRemoved = [...removedList].sort((a, b) => a.startTime - b.startTime);
 
       for (const sid of tr.clipIds) {
+        if (shiftedClipIds.has(sid)) continue;
         const surviving = nextClips[sid];
         if (!surviving) continue;
         let shiftLeft = 0;
@@ -1670,8 +1831,10 @@ export function deleteClips(
             ...surviving,
             startTime: Math.max(0, snapToFrame(surviving.startTime - shiftLeft, fps)),
           };
+          shiftedClipIds.add(sid);
           if (options.linkage && tr.role === "main") {
             for (const lid of findLinkedClipIds(project.clips, sid)) {
+              if (shiftedClipIds.has(lid)) continue;
               const linked = nextClips[lid];
               if (!linked || linked.trackId === tr.id) continue;
               const lTrack = nextTracks[linked.trackId];
@@ -1680,6 +1843,7 @@ export function deleteClips(
                 ...linked,
                 startTime: Math.max(0, snapToFrame(linked.startTime - shiftLeft, fps)),
               };
+              shiftedClipIds.add(lid);
             }
           }
         }
@@ -1792,8 +1956,9 @@ export function insertFreezeFrame(
     const freezeClip = createFreeze(at);
     nextClips[freezeId] = freezeClip;
 
-    // Shift rightClip and all subsequent clips on track by freezeDur
+    // Shift rightClip and all subsequent clips on track (plus their linked audio) by freezeDur
     const updatedTrack = afterSplit.tracks[track.id];
+    const shiftedLinkedIds = new Set<string>();
     for (const cid of updatedTrack.clipIds) {
       const c = nextClips[cid];
       if (!c) continue;
@@ -1803,17 +1968,37 @@ export function insertFreezeFrame(
             ...c,
             startTime: snapToFrame(c.startTime + freezeDur, fps),
           };
+          for (const lid of findLinkedClipIds(afterSplit.clips, cid)) {
+            if (shiftedLinkedIds.has(lid)) continue;
+            const linked = nextClips[lid];
+            if (!linked || linked.trackId === track.id) continue;
+            const lTrack = afterSplit.tracks[linked.trackId];
+            if (lTrack?.locked) continue;
+            nextClips[lid] = {
+              ...linked,
+              startTime: snapToFrame(linked.startTime + freezeDur, fps),
+            };
+            shiftedLinkedIds.add(lid);
+          }
         }
       }
     }
 
-    const nextTracks = {
-      ...afterSplit.tracks,
-      [track.id]: {
-        ...updatedTrack,
-        clipIds: sortTrackClipIds([...updatedTrack.clipIds, freezeId], nextClips),
-      },
-    };
+    const nextTracks: Record<string, Track> = { ...afterSplit.tracks };
+    for (const tid of Object.keys(nextTracks)) {
+      const t = nextTracks[tid];
+      if (tid === track.id) {
+        nextTracks[tid] = {
+          ...t,
+          clipIds: sortTrackClipIds([...t.clipIds, freezeId], nextClips),
+        };
+      } else if (shiftedLinkedIds.size > 0) {
+        nextTracks[tid] = {
+          ...t,
+          clipIds: sortTrackClipIds(t.clipIds, nextClips),
+        };
+      }
+    }
 
     return pruneAndClampTransitions({
       ...afterSplit,
@@ -1826,6 +2011,7 @@ export function insertFreezeFrame(
   const nextClips = { ...project.clips };
   const insertAtStart = at < clip.startTime + minDur;
   const freezeStart = insertAtStart ? clip.startTime : clipEnd;
+  const shiftedLinkedIds = new Set<string>();
 
   for (const cid of track.clipIds) {
     const c = nextClips[cid];
@@ -1835,17 +2021,37 @@ export function insertFreezeFrame(
         ...c,
         startTime: snapToFrame(c.startTime + freezeDur, fps),
       };
+      for (const lid of findLinkedClipIds(project.clips, cid)) {
+        if (shiftedLinkedIds.has(lid)) continue;
+        const linked = nextClips[lid];
+        if (!linked || linked.trackId === track.id) continue;
+        const lTrack = project.tracks[linked.trackId];
+        if (lTrack?.locked) continue;
+        nextClips[lid] = {
+          ...linked,
+          startTime: snapToFrame(linked.startTime + freezeDur, fps),
+        };
+        shiftedLinkedIds.add(lid);
+      }
     }
   }
 
   nextClips[freezeId] = createFreeze(freezeStart);
-  const nextTracks = {
-    ...project.tracks,
-    [track.id]: {
-      ...track,
-      clipIds: sortTrackClipIds([...track.clipIds, freezeId], nextClips),
-    },
-  };
+  const nextTracks: Record<string, Track> = { ...project.tracks };
+  for (const tid of Object.keys(nextTracks)) {
+    const t = nextTracks[tid];
+    if (tid === track.id) {
+      nextTracks[tid] = {
+        ...t,
+        clipIds: sortTrackClipIds([...t.clipIds, freezeId], nextClips),
+      };
+    } else if (shiftedLinkedIds.size > 0) {
+      nextTracks[tid] = {
+        ...t,
+        clipIds: sortTrackClipIds(t.clipIds, nextClips),
+      };
+    }
+  }
 
   return pruneAndClampTransitions({
     ...project,
@@ -1936,7 +2142,7 @@ export function extractAudio(
       speed: clip.speed,
       keepPitch: clip.keepPitch,
       reversed: clip.reversed,
-      linkedClipId: i === 0 ? clip.id : undefined,
+      linkedClipId: clip.id,
       audio: baseAudio,
       keyframes: cloneKeyframes(
         clip.keyframes.volumeDb ? { volumeDb: clip.keyframes.volumeDb } : {},
@@ -2264,7 +2470,13 @@ export function duplicateClips(
 ): ProjectState {
   const clips = clipIds
     .map((id) => project.clips[id])
-    .filter((c): c is Clip => Boolean(c));
+    .filter((c): c is Clip => Boolean(c))
+    .sort((a, b) => {
+      if (Math.abs(a.startTime - b.startTime) > 1e-6) {
+        return a.startTime - b.startTime;
+      }
+      return a.id.localeCompare(b.id);
+    });
   if (clips.length === 0) return project;
 
   const maxEnd = Math.max(...clips.map((c) => c.startTime + c.duration));
@@ -2488,8 +2700,14 @@ export function updateClipProperties(
   }
 
   let durationDelta = 0;
-  if (patch.speed !== undefined && (updated.kind === "video" || updated.kind === "audio")) {
+  let newSpeedApplied: number | null = null;
+  if (
+    patch.speed !== undefined &&
+    Number.isFinite(patch.speed) &&
+    (updated.kind === "video" || updated.kind === "audio")
+  ) {
     const newSpeed = Math.min(4.0, Math.max(0.25, patch.speed));
+    newSpeedApplied = newSpeed;
     const oldDur = updated.duration;
     const rawNewDur = (updated.sourceOut - updated.sourceIn) / newSpeed;
     const newDur = snapToFrame(Math.max(minDur, rawNewDur), fps);
@@ -2521,6 +2739,40 @@ export function updateClipProperties(
     [clipId]: updated,
   };
 
+  const shiftedLinkedIds = new Set<string>();
+  if (options.linkage && newSpeedApplied !== null && clip.kind === "video") {
+    for (const lid of findLinkedClipIds(project.clips, clipId)) {
+      if (shiftedLinkedIds.has(lid)) continue;
+      const linked = nextClips[lid];
+      if (!linked || linked.trackId === track.id || linked.kind !== "audio") continue;
+      const lTrack = project.tracks[linked.trackId];
+      if (lTrack?.locked) continue;
+      const lOldDur = linked.duration;
+      const lNewDur = snapToFrame(
+        Math.max(minDur, (linked.sourceOut - linked.sourceIn) / newSpeedApplied),
+        fps,
+      );
+      const lRatio = lOldDur > 1e-6 ? lNewDur / lOldDur : 1;
+      const lScaledKeyframes: KeyframeMap = {};
+      for (const prop of Object.keys(linked.keyframes) as AnimatableProperty[]) {
+        const list = linked.keyframes[prop];
+        if (list && list.length > 0) {
+          lScaledKeyframes[prop] = list.map((kf) => ({
+            ...kf,
+            localTime: Math.min(lNewDur, Math.max(0, kf.localTime * lRatio)),
+          }));
+        }
+      }
+      nextClips[lid] = {
+        ...linked,
+        speed: newSpeedApplied,
+        duration: lNewDur,
+        keyframes: lScaledKeyframes,
+      };
+      shiftedLinkedIds.add(lid);
+    }
+  }
+
   if (
     track.role === "main" &&
     (options.magnet ?? true) &&
@@ -2537,6 +2789,7 @@ export function updateClipProperties(
       };
       if (options.linkage) {
         for (const lid of findLinkedClipIds(project.clips, subId)) {
+          if (shiftedLinkedIds.has(lid)) continue;
           const linked = nextClips[lid];
           if (!linked || linked.trackId === track.id) continue;
           const lTrack = project.tracks[linked.trackId];
@@ -2545,6 +2798,7 @@ export function updateClipProperties(
             ...linked,
             startTime: Math.max(0, snapToFrame(linked.startTime + durationDelta, fps)),
           };
+          shiftedLinkedIds.add(lid);
         }
       }
     }
